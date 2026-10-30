@@ -88,12 +88,12 @@ class _Map:
 class PCCache:
     """halo.Cache look-alike over one retail PC cache."""
 
-    def __init__(self, name):
+    def __init__(self, name, folder=None, defs=None):
         self.name = name
-        self.path = PC_MAPS / (name + '.map')
+        self.path = Path(folder if folder is not None else PC_MAPS) / (name + '.map')
         if not self.path.is_file():
             raise FileNotFoundError('Owned PC cache not found: %s (set HCE_GBA_PC_MAPS)' % self.path)
-        self.defs = halo.definitions()
+        self.defs = defs if defs is not None else halo.definitions()
         self.map = _Map(self.path)
         self.by_name = {(t.group_name, t.name): t for t in self.map.tags}
         self._fields = {}

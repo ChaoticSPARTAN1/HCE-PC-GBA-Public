@@ -7,6 +7,8 @@ Override with environment variables when the folders move:
 
   HCE_GBA_XBOX_MAPS      folder holding ui.map, beavercreek.map, ...
   HCE_GBA_INVADER_DEFS   invader/src/tag/hek/definition
+  HCE_GBA_PC_MAPS        retail PC v7 maps (ui.map, bitmaps.map, the PC MP maps)
+  HCE_GBA_PC_HEK_TAGS    optional extracted PC HEK tags (map card fallback)
 """
 import json
 import os
@@ -50,9 +52,11 @@ PC_V5_MAPS = _setting('HCE_GBA_PC_V5_MAPS', 'pc_v5_maps',
                       PROJECTS / 'Halo64-PC-Expansion/source/build/xbox/disc/maps')
 DEFINITIONS = _setting('HCE_GBA_INVADER_DEFS', 'invader_definitions',
                        PROJECTS / 'Halo64/dependencies/invader/src/tag/hek/definition')
-# The user's PC install's extracted HEK UI tags (the six PC-only multiplayer map cards).
+# Optional fallback for the six PC-only multiplayer map cards: the user's PC install's
+# extracted HEK UI tags (only used when PC_MAPS has no ui.map + bitmaps.map).
 PC_HEK_TAGS = _setting('HCE_GBA_PC_HEK_TAGS', 'pc_hek_tags', PROJECTS / 'Halo64-PC-Expansion/assets/tags-pc-ui')
-# Retail PC v7 caches (optional; only the fuel rod gun's sounds), read by audio/pcmap.py.
+# Retail PC v7 caches (optional): the fuel rod gun's sounds (audio/pcmap.py) and, from ui.map +
+# bitmaps.map, the six PC-only multiplayer map cards (pc_bitmap.py).
 PC_MAPS = _setting('HCE_GBA_PC_MAPS', 'pc_maps', XBOX_MAPS.parent.parent / 'pc' / 'maps')
 
 

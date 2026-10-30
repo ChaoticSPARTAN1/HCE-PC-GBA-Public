@@ -36,7 +36,7 @@ ROM_ORDER = ['beavercreek', 'hangemhigh', 'chillout', 'prisoner', 'wizard', 'dam
              'gephyrophobia', 'deathisland', 'infinity']
 # Maps whose sky tag has no usable panorama model (indoor, or a flat gradient sky): no sky bake.
 SKY_SKIP = {'chillout', 'damnation', 'ratrace', 'putput'}
-DEFAULTS = dict(xbox_maps='', pc_v5_maps='', pc_maps='', invader_definitions='', make='',
+DEFAULTS = dict(xbox_maps='', pc_v5_maps='', pc_maps='', pc_hek_tags='', invader_definitions='', make='',
                 maps=['beavercreek'], rom_map='beavercreek', stages=dict(extract=True, bake=True, audio=True, cook=True, make=True),
                 sd_copy=False, sd_folder='')
 
@@ -119,7 +119,9 @@ def validate(s):
     for n in PC_NAMES:
         maps.setdefault(n, dict(path=None, status='no PC (v5) folder', origin='pc v5', bytes=None))
     pc = s.get('pc_maps')
-    if pc:
+    if pc and not Path(pc).is_dir():
+        warnings.append('The PC retail maps folder does not exist.')
+    elif pc:
         found = 0
         for n in PC_NAMES:
             p = Path(pc) / (n + '.map')
@@ -131,6 +133,12 @@ def validate(s):
                     warnings.append('PC retail %s: %s' % (n, e))
         if not found:
             warnings.append('The PC retail maps folder has no valid v7 multiplayer caches.')
+        for need in ('ui.map', 'bitmaps.map'):
+            if not (Path(pc) / need).is_file():
+                warnings.append('The PC retail maps folder has no %s (needed for the six PC map previews).' % need)
+    hek = s.get('pc_hek_tags')
+    if hek and not Path(hek).is_dir():
+        warnings.append('The PC HEK tags folder does not exist.')
     defs = s.get('invader_definitions')
     if not defs or not (Path(defs) / 'bitmap.json').is_file():
         errors.append('Choose the Invader tag definition folder (invader/src/tag/hek/definition, holds bitmap.json).')
@@ -143,6 +151,7 @@ def validate(s):
         dka = Path(os.environ.get('DEVKITARM', r'C:\msys64\opt\devkitpro\devkitARM'))
         if not (dka / 'bin' / 'arm-none-eabi-gcc.exe').is_file():
             errors.append('devkitARM not found at %s (set DEVKITARM).' % dka)
+    preview_status(s, maps, warnings)
     available = [n for n, _, _ in mapcache.MULTIPLAYER if maps.get(n, {}).get('status') == 'ok']
     chosen = [m for m in s.get('maps', []) if m in available]
     if not chosen:
@@ -153,7 +162,74 @@ def validate(s):
         sd = s.get('sd_folder')
         if not sd or not Path(sd).is_dir():
             errors.append('The SD copy folder does not exist.')
-    return dict(ok=not errors, errors=errors, warnings=warnings, maps=maps, available=available)
+    extra = [str(Path(pc) / n) for n in ('ui.map', 'bitmaps.map') if pc and (Path(pc) / n).is_file()]
+    return dict(ok=not errors, errors=errors, warnings=warnings, maps=maps, available=available, extra_sources=extra)
+
+
+def _definitions(s):
+    defs = s.get('invader_definitions')
+    if not defs or not (Path(defs) / 'bitmap.json').is_file():
+        return None
+    sys.path.insert(0, str(ROOT / 'tools' / 'bake'))
+    from cc0 import tagdefs
+    return tagdefs.TagDefinitions(Path(defs))
+
+
+def preview_status(s, maps, warnings):
+    """Set maps[name]['preview'] ('ok' / 'missing') and ['preview_source'] for all 19 maps.
+
+    Xbox maps: the plates of the Xbox ui.map. The six PC maps: the 21-plate
+    mp_map_grafix of the retail PC ui.map + bitmaps.map (pc_maps), else of the
+    optional HEK tag (pc_hek_tags); the same order tools/bake/bake_map_cards.py
+    uses. Only headers, tag records and resource tables are read (read-only).
+    """
+    ui_ok = maps.get('ui', {}).get('status') == 'ok'
+    for n in XBOX_NAMES:
+        maps.setdefault(n, dict(path=None, status='missing', origin='xbox', bytes=None))
+        maps[n].update(preview='ok' if ui_ok else 'missing', preview_source='Xbox ui.map' if ui_ok else 'needs the Xbox ui.map')
+    for n in PC_NAMES:
+        maps[n].update(preview='missing', preview_source='no PC retail ui.map + bitmaps.map (or HEK tag)')
+    try:
+        sys.path.insert(0, str(ROOT / 'tools' / 'bake'))
+        import bake_map_cards
+        defs = _definitions(s)
+    except Exception as e:      # reported, never fatal to validation
+        warnings.append('PC map previews not checked: %s' % e)
+        return
+    if defs is None:
+        for n in PC_NAMES:
+            maps[n]['preview_source'] = 'needs the Invader definitions'
+        return
+    plates = bake_map_cards.PC_PLATES
+    pc, hek = s.get('pc_maps'), s.get('pc_hek_tags')
+    if pc and (Path(pc) / 'ui.map').is_file():
+        try:
+            mapcache.validate(Path(pc) / 'ui.map', 'ui', versions=(7,), multiplayer=False)
+            import pc_bitmap
+            got = pc_bitmap.check_plates(Path(pc), bake_map_cards.PC_TAG_NAME, defs)
+            for n in PC_NAMES:
+                state = got[plates[n]] if plates[n] < len(got) else 'plate %d missing' % plates[n]
+                if state == 'ok':
+                    maps[n].update(preview='ok', preview_source='PC retail ui.map + bitmaps.map')
+                else:
+                    maps[n]['preview_source'] = 'PC retail: ' + state
+        except (OSError, ValueError, KeyError, mapcache.CacheError) as e:
+            warnings.append('PC retail map previews: %s' % e)
+    todo = [n for n in PC_NAMES if maps[n]['preview'] != 'ok']
+    if todo and hek:
+        tag = Path(hek) / bake_map_cards.PC_TAG
+        if tag.is_file():
+            try:
+                import hek_bitmap
+                count = len(hek_bitmap.read_bitmap_tag(tag, defs))
+                for n in todo:
+                    if plates[n] < count:
+                        maps[n].update(preview='ok', preview_source='PC HEK tag (fallback)')
+            except (OSError, ValueError, KeyError) as e:
+                warnings.append('PC HEK tag previews: %s' % e)
+    missing = [n for n in PC_NAMES if maps[n]['preview'] != 'ok']
+    if missing:
+        warnings.append('No menu preview for %s: set the PC retail maps folder (ui.map + bitmaps.map).' % ', '.join(missing))
 
 
 # -------------------------------------------------------------------- running
@@ -194,7 +270,8 @@ def tool_env(s):
     env['HCE_GBA_MUSIC_SOURCE'] = 'cache'
     env['HCE_GBA_INSTALLER_CONFIG'] = str(SETTINGS)
     for key, var in (('xbox_maps', 'HCE_GBA_XBOX_MAPS'), ('pc_v5_maps', 'HCE_GBA_PC_V5_MAPS'),
-                     ('pc_maps', 'HCE_GBA_PC_MAPS'), ('invader_definitions', 'HCE_GBA_INVADER_DEFS')):
+                     ('pc_maps', 'HCE_GBA_PC_MAPS'), ('pc_hek_tags', 'HCE_GBA_PC_HEK_TAGS'),
+                     ('invader_definitions', 'HCE_GBA_INVADER_DEFS')):
         if s.get(key):
             env[var] = str(Path(s[key]))
         else:
@@ -230,6 +307,9 @@ def snapshot(report):
         if m.get('path') and m['status'] == 'ok':
             st = Path(m['path']).stat()
             out[m['path']] = (st.st_size, st.st_mtime_ns)
+    for p in report.get('extra_sources', []):       # PC retail ui.map / bitmaps.map (map previews)
+        st = Path(p).stat()
+        out[p] = (st.st_size, st.st_mtime_ns)
     return out
 
 

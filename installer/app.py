@@ -25,7 +25,7 @@ class App:
         self.result = None
         self.page = 0
         root.title('HCE+PC GBA - Build from your own backups')
-        root.geometry('760x560')
+        root.geometry('760x620')
         root.minsize(680, 500)
         style = ttk.Style(root)
         if 'vista' in style.theme_names():
@@ -51,7 +51,7 @@ class App:
         self.cancel_btn.pack(side='right', padx=(0, 18))
 
         self.vars = {k: tk.StringVar(value=self.s.get(k, '')) for k in
-                     ('xbox_maps', 'pc_v5_maps', 'pc_maps', 'invader_definitions', 'make', 'sd_folder', 'rom_map')}
+                     ('xbox_maps', 'pc_v5_maps', 'pc_maps', 'pc_hek_tags', 'invader_definitions', 'make', 'sd_folder', 'rom_map')}
         self.sd_copy = tk.BooleanVar(value=bool(self.s.get('sd_copy')))
         self.stage_vars = {k: tk.BooleanVar(value=self.s.get('stages', {}).get(k, True)) for k, _ in STAGE_LABELS}
         self.map_vars = {}
@@ -79,7 +79,7 @@ class App:
     def folder_row(self, parent, key, label, hint, file=False):
         f = ttk.Frame(parent)
         f.pack(fill='x', pady=4)
-        ttk.Label(f, text=label, width=24).pack(side='left')
+        ttk.Label(f, text=label, width=24, wraplength=165).pack(side='left')
         e = ttk.Entry(f, textvariable=self.vars[key])
         e.pack(side='left', fill='x', expand=True)
 
@@ -103,9 +103,14 @@ class App:
                      'Nothing derived from them leaves this computer\'s assets-local/ and build/ folders.')
         self.folder_row(self.body, 'xbox_maps', 'Xbox maps folder', 'Required: ui.map, beavercreek.map and the other Xbox multiplayer maps (cache v5).')
         self.folder_row(self.body, 'pc_v5_maps', 'PC maps (v5 copies)', 'Optional: Invader-normalized v5 copies of the six PC maps (also fuel rod / flamethrower art).')
-        self.folder_row(self.body, 'pc_maps', 'PC retail maps (v7)', 'Optional: retail PC maps, only for the fuel rod gun sounds.')
+        self.folder_row(self.body, 'pc_maps', 'PC retail maps (v7)', 'Optional: your retail PC maps folder. Used for the fuel rod gun '
+                        'sounds and, from ui.map + bitmaps.map, the menu previews of the six PC maps.')
         self.folder_row(self.body, 'invader_definitions', 'Invader definitions', 'Required: invader/src/tag/hek/definition from an Invader source checkout (tag layouts, read only).')
         self.folder_row(self.body, 'make', 'MSYS make', 'Required to build: C:\\msys64\\usr\\bin\\make.exe (devkitARM must be installed).', file=True)
+        ttk.Label(self.body, text='Advanced', style='Sub.TLabel').pack(anchor='w', pady=(6, 0))
+        self.folder_row(self.body, 'pc_hek_tags', 'PC HEK tags folder (optional fallback)',
+                        'Only needed if the PC retail folder lacks ui.map + bitmaps.map: extracted PC HEK tags holding '
+                        'ui\\shell\\bitmaps\\mp_map_grafix.bitmap (the six PC map previews).')
         self.result_box = ttk.Frame(self.body)
         self.result_box.pack(fill='both', expand=True, pady=(PAD, 0))
         self.status.config(text='Next validates the folders.')
@@ -126,8 +131,9 @@ class App:
             cb.grid(row=i % 10, column=(i // 10) * 2, sticky='w', padx=(0, 8), pady=1)
             if not ok:
                 cb.state(['disabled'])
-            ttk.Label(grid, text='ok' if ok else m.get('status', 'missing'), style='Ok.TLabel' if ok else 'Bad.TLabel',
-                      wraplength=200).grid(row=i % 10, column=(i // 10) * 2 + 1, sticky='w', padx=(0, 24))
+            preview = 'preview: %s' % m.get('preview', 'missing')
+            ttk.Label(grid, text=('ok' if ok else m.get('status', 'missing')) + ' / ' + preview,
+                      style='Ok.TLabel' if ok else 'Bad.TLabel', wraplength=200).grid(row=i % 10, column=(i // 10) * 2 + 1, sticky='w', padx=(0, 24))
         f = ttk.Frame(self.body)
         f.pack(fill='x', pady=PAD)
         ttk.Label(f, text='Default map', width=24).pack(side='left')

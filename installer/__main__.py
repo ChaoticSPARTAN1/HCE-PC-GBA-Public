@@ -1,7 +1,7 @@
 """HCE+PC GBA owned-media installer.
 
     python -m installer                      # GUI wizard
-    python -m installer --xbox-maps <drive>:\\backup\\maps [--pc-v5-maps ...] [--pc-maps ...]
+    python -m installer --xbox-maps <drive>:\\backup\\maps [--pc-v5-maps ...] [--pc-maps ...] [--pc-hek-tags ...]
                         [--definitions ...] [--maps beavercreek,bloodgulch|all] [--rom-map beavercreek]
                         [--skip extract,bake,audio,cook,make] [--sd-folder <drive>:\\GBASYS\\games\\GBA]
                         (--validate | --plan | --build)
@@ -22,7 +22,7 @@ from installer import core  # noqa: E402
 
 def apply_args(s, a):
     for key, value in (('xbox_maps', a.xbox_maps), ('pc_v5_maps', a.pc_v5_maps), ('pc_maps', a.pc_maps),
-                       ('invader_definitions', a.definitions), ('make', a.make)):
+                       ('pc_hek_tags', a.pc_hek_tags), ('invader_definitions', a.definitions), ('make', a.make)):
         if value is not None:
             s[key] = str(Path(value))
     if a.maps:
@@ -44,7 +44,10 @@ def cli(a):
         s['maps'] = [m for m in s['maps'] if m in core.validate(dict(s, maps=s['maps']))['available']]
     report = core.validate(s)
     for name, m in report['maps'].items():
-        print('  %-15s %-6s %s' % (name, m['origin'], m['status']))
+        line = '  %-15s %-6s %s' % (name, m['origin'], m['status'])
+        if 'preview' in m:
+            line = '%-40s preview: %s (%s)' % (line, m['preview'], m['preview_source'])
+        print(line)
     for w in report['warnings']:
         print('warning:', w)
     for e in report['errors']:
@@ -77,7 +80,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog='python -m installer', description='Build the HCE+PC GBA ROM from your own backups.')
     ap.add_argument('--xbox-maps')
     ap.add_argument('--pc-v5-maps')
-    ap.add_argument('--pc-maps', help='retail PC v7 maps (optional; fuel rod gun sounds)')
+    ap.add_argument('--pc-maps', help='retail PC v7 maps folder (optional): fuel rod gun sounds and, from ui.map + '
+                    'bitmaps.map, the six PC map previews')
+    ap.add_argument('--pc-hek-tags', help='extracted PC HEK tags folder (optional fallback for the six PC map previews)')
     ap.add_argument('--definitions', help='Invader tag definition folder')
     ap.add_argument('--make', help='MSYS make.exe')
     ap.add_argument('--maps', help='comma list or "all"')

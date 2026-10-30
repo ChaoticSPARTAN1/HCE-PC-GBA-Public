@@ -1,6 +1,8 @@
 """Read the images of an owned Halo PC HEK bitmap tag file (big-endian tag layout).
 
-Used only for the PC-exclusive multiplayer map cards: the Xbox ui.map (and its
+Used only for the PC-exclusive multiplayer map cards, as the optional fallback
+when the retail PC ui.map + bitmaps.map are not available (pc_bitmap.py is the
+primary reader; bake_map_cards.py tries it first): the Xbox ui.map (and its
 normalized PC v5 copy) carry 14 `mp_map_grafix` plates, while the user's PC
 install's HEK tag of the same bitmap carries 21 (the six PC maps too). Tag body
 fields are big-endian; block data follows the struct in field order; pixel data
@@ -30,9 +32,9 @@ def _swap_record(defs, kind, raw):
     return bytes(raw)
 
 
-def read_bitmap_tag(path):
+def read_bitmap_tag(path, defs=None):
     """Return a list of PIL RGBA images, one per bitmap in the HEK tag file."""
-    defs = halo.definitions()
+    defs = defs if defs is not None else halo.definitions()
     data = Path(path).read_bytes()
     if len(data) < HEADER + defs.size('Bitmap') or data[HEADER - 4:HEADER] != b'blam':
         raise ValueError('not a HEK tag file: %s' % path)

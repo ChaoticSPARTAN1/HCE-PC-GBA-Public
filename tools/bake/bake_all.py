@@ -96,7 +96,7 @@ def main(argv):
         import bake_menu
         bake_menu.main()
     if 'map_cards' in wanted:
-        print('== map cards (ui.map plates + the PC HEK plates for the six PC maps)')
+        print('== map cards (ui.map plates + the PC retail ui.map/bitmaps.map plates, or HEK tag, for the six PC maps)')
         import bake_map_cards
         bake_map_cards.main()
     if 'sky' in wanted:
