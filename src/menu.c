@@ -1,0 +1,686 @@
+// Front end: title -> main menu -> Quick Battle setup / controls / credits.
+#include "engine.h"
+#include "hud.h"
+#include "art_data.h"
+#include "sfx_data.h"
+#include "link.h"
+#include "net.h"
+#include "motion.h"
+#include "controls.h"
+#include "map.h"
+
+#define C_WHITE  (MENU_TEXT_BASE + 0)
+#define C_CYAN   (MENU_TEXT_BASE + 1)
+#define C_GREY   (MENU_TEXT_BASE + 2)
+#define C_DARK   (MENU_TEXT_BASE + 3)
+#define C_YELLOW (MENU_TEXT_BASE + 4)
+
+static int page_sel;   // page being drawn
+
+void music_play(void);
+void music_update(void);
+void music_stop(void);
+void sfx_event(int event, s32 dist_q8, int prio);
+
+// Baked animated background, ~10 fps; shares its palette with the text colours.
+static const u8 *anim_frame(void) {
+    return &menu_anim_bitmap[((vblank_count / 6) % MENU_ANIM_FRAMES) * 240 * 160];
+}
+
+static u16 *menu_page(void) { return (u16 *)(page_sel ? VRAM_PAGE1 : VRAM); }
+static void menu_show(void) {
+    video_wait_vblank();
+    if (page_sel) REG_DISPCNT |= DCNT_PAGE; else REG_DISPCNT &= ~DCNT_PAGE;
+    page_sel ^= 1;
+}
+
+static void menu_video(const u16 *pal) {
+    video_init_menu(pal);
+}
+
+static void fill_rect(u16 *pg, int x, int y, int w, int h, u8 c) {
+    u16 cc = c | (c << 8);
+    for (int yy = y; yy < y + h; yy++) for (int xx = x & ~1; xx < x + w; xx += 2) pg[(yy * 240 + xx) >> 1] = cc;
+}
+
+static void wait_tick(void) { video_wait_vblank(); video_wait_vblank(); music_update(); input_frame(); }
+
+static void title_screen(void) {
+    menu_video(menu_anim_pal);
+    music_play();
+    for (int t = 0;; t++) {
+        u16 *pg = menu_page();
+        dma3_copy32(pg, anim_frame(), 240 * 160 / 4);
+        if ((t / 15) & 1) text_draw_center(pg, 128, "PRESS START", C_WHITE);
+        menu_show();
+        wait_tick();
+        if (key_hit & (KEY_START | KEY_A)) { sfx(SFX_MENU_OK, 0); return; }
+    }
+}
+
+// Xbox main-menu list: Halo-blue items at the source rows over the animated
+// ring scene; the focused row gets the lit bar and white text.
+static int list_menu(const char *title, const char *const *items, int n, const u8 *disabled, int *sel) {
+    menu_video(menu_anim_pal);
+    (void)title;
+    for (;;) {
+        u16 *pg = menu_page();
+        dma3_copy32(pg, anim_frame(), 240 * 160 / 4);
+        for (int i = 0; i < n; i++) {
+            int y = MENU_ITEM_Y + i * MENU_ITEM_DY;
+            int w = text_width(items[i]) + 6;
+            if (w < MENU_HL_W) w = MENU_HL_W;
+            if (i == *sel) fill_rect(pg, MENU_HL_X, y - 2, w, MENU_HL_H - 1, C_DARK);
+            text_draw(pg, MENU_ITEM_X, y, items[i], disabled && disabled[i] ? C_GREY : (i == *sel ? C_WHITE : C_CYAN));
+        }
+        if (disabled && disabled[*sel]) text_draw_center(pg, 148, "NOT IN THIS BUILD YET", C_GREY);
+        menu_show();
+        wait_tick();
+        if (key_hit & KEY_UP) { *sel = (*sel + n - 1) % n; sfx(SFX_MENU_MOVE, 0); }
+        if (key_hit & KEY_DOWN) { *sel = (*sel + 1) % n; sfx(SFX_MENU_MOVE, 0); }
+        if (key_hit & KEY_B) { sfx_event(EV_MENU_BACK, 0, 3); return -1; }
+        if (key_hit & (KEY_A | KEY_START)) {
+            if (disabled && disabled[*sel]) sfx_event(EV_MENU_ERROR, 0, 3);
+            else { sfx(SFX_MENU_OK, 0); return *sel; }
+        }
+    }
+}
+
+// Map card: the cooked 96x64 preview (menu palette), else a dark plate.
+static void draw_map_card(u16 *pg, int mx, int my, int m) {
+    const u8 *pv = map_table[m]->preview;
+    if (!pv) {
+        fill_rect(pg, mx, my, 96, 64, C_DARK);
+        text_draw(pg, mx + (96 - text_width("NO PREVIEW")) / 2, my + 28, "NO PREVIEW", C_GREY);
+        return;
+    }
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 96; x += 2)
+            pg[((my + y) * 240 + mx + x) >> 1] = pv[y * 96 + x] | (pv[y * 96 + x + 1] << 8);
+}
+
+// Map name in at most two lines of a w-pixel column (split at the last space that fits).
+static void draw_map_name(u16 *pg, int x, int y, int w, const char *s, u8 col) {
+    char a[24]; int n = 0, cut = -1;
+    while (s[n] && n < 23) { a[n] = s[n]; n++; }
+    a[n] = 0;
+    if (text_width(a) <= w) { text_draw(pg, x, y, a, col); return; }
+    for (int i = 0; i < n; i++) if (a[i] == ' ') { a[i] = 0; if (text_width(a) <= w) cut = i; a[i] = ' '; }
+    if (cut < 0) { text_draw(pg, x, y, a, col); return; }
+    a[cut] = 0;
+    text_draw(pg, x, y, a, col);
+    text_draw(pg, x, y + 10, a + cut + 1, col);
+}
+
+// Starting weapons (game.c weapon ids), short names for the setup column.
+#define NUM_WEAPONS 10
+static const char *const gun_names[NUM_WEAPONS + 1] = { "PISTOL", "AR", "SNIPER", "ROCKETS", "NEEDLER", "PL.RIFLE",
+                                                         "SHOTGUN", "PL.PISTOL", "FUEL ROD", "FLAMER", "NONE" };
+
+__attribute__((noinline)) static int quick_battle(void) {
+    static const char *const diffs[4] = { "EASY", "NORMAL", "HEROIC", "LEGENDARY" };
+    static const u8 limits[5] = { 5, 10, 15, 25, 50 };
+    enum { ROWS = 8, R_START = 8 };
+    int sel = R_START;
+    int li = 2;
+    for (int i = 0; i < 5; i++) if (limits[i] == setup.score_limit) li = i;
+    menu_video(menu_pal);
+    for (;;) {
+        u16 *pg = menu_page();
+        dma3_copy32(pg, menu_bitmap, 240 * 160 / 4);
+        text_draw(pg, 16, 12, "QUICK BATTLE", C_YELLOW);
+        fill_rect(pg, 16, 23, 208, 1, C_CYAN);
+        if (setup.map >= MAP_COUNT) setup.map = 0;
+        draw_map_card(pg, 128, 30, setup.map);
+        fill_rect(pg, 128, 96, 96, 1, C_CYAN);
+        draw_map_name(pg, 128, 100, 96, map_table[setup.map]->name, C_WHITE);
+        text_draw(pg, 128, 122, "2-4 PLAYERS", C_GREY);
+        char b[16];
+        // STARTING WEAPONS: GUN 1 / GUN 2 (default assault rifle + pistol; GUN 2 may be NONE)
+        // SUICIDE: the suicide penalty (CE Slayer: a suicide or fall costs a kill), saved in the profile
+        const char *labels[ROWS] = { "MAP", "GAME", "BOTS", "SKILL", "SCORE", "GUN 1", "GUN 2", "SUICIDE" };
+        const char *vals[ROWS];
+        char mb[12]; fmt_int(mb, setup.map + 1);
+        { int k = 0; while (mb[k]) k++; const char *of = " OF "; for (int j = 0; of[j]; j++) mb[k++] = of[j]; fmt_int(mb + k, MAP_COUNT); }
+        vals[0] = mb; vals[1] = "SLAYER";
+        fmt_int(b, setup.bots); vals[2] = b;
+        vals[3] = diffs[setup.difficulty];
+        char s2[8]; fmt_int(s2, limits[li]); vals[4] = s2;
+        vals[5] = gun_names[setup.loadout[0] < NUM_WEAPONS ? setup.loadout[0] : 1];
+        vals[6] = gun_names[setup.loadout[1] < NUM_WEAPONS ? setup.loadout[1] : NUM_WEAPONS];
+        vals[7] = setup.suicide_penalty ? "ON" : "OFF";
+        for (int i = 0; i < ROWS; i++) {
+            int y = 28 + i * 11;
+            if (i == sel) fill_rect(pg, 6, y - 2, 118, 11, C_DARK);
+            text_draw(pg, 10, y, labels[i], i == sel ? C_WHITE : C_GREY);
+            text_draw(pg, i == 7 ? 74 : i >= 5 ? 58 : 56, y, vals[i], i == 1 ? C_GREY : C_CYAN);
+        }
+        if (sel == 7) text_draw_center(pg, 135, setup.suicide_penalty ? "SUICIDE PENALTY: ON (-1)" : "SUICIDE PENALTY: OFF", C_GREY);
+        int sy = 122;
+        if (sel == R_START) fill_rect(pg, 6, sy - 4, 118, 16, C_DARK);
+        text_draw(pg, 18, sy, "START GAME", sel == R_START ? C_YELLOW : C_WHITE);
+        text_draw(pg, 10, 146, "A START  B BACK  <> CHANGE", C_GREY);
+        menu_show();
+        wait_tick();
+        // The game type is fixed in this slice (row 1); the map and rows 2..8 are selectable.
+        if (key_hit & KEY_UP) { sel = sel == 0 ? R_START : sel == 2 ? 0 : sel - 1; sfx(SFX_MENU_MOVE, 0); }
+        if (key_hit & KEY_DOWN) { sel = sel == R_START ? 0 : sel == 0 ? 2 : sel + 1; sfx(SFX_MENU_MOVE, 0); }
+        int d = (key_hit & KEY_RIGHT) ? 1 : (key_hit & KEY_LEFT) ? -1 : 0;
+        if (d) {
+            if (sel == 0) setup.map = (setup.map + d + MAP_COUNT) % MAP_COUNT;
+            if (sel == 2) { int v = setup.bots + d; if (v >= 1 && v <= 3) setup.bots = v; }
+            if (sel == 3) { int v = setup.difficulty + d; if (v >= 0 && v <= 3) setup.difficulty = v; }
+            if (sel == 4) { int v = li + d; if (v >= 0 && v <= 4) li = v; }
+            if (sel == 5) {                    // GUN 1 cycles the 10 weapons, skipping GUN 2's
+                int v = setup.loadout[0] < NUM_WEAPONS ? setup.loadout[0] : 1;
+                do v = (v + d + NUM_WEAPONS) % NUM_WEAPONS; while (v == setup.loadout[1]);
+                setup.loadout[0] = v;
+            }
+            if (sel == 6) {                    // GUN 2: the 10 weapons or NONE (index 10 = 255)
+                int v = setup.loadout[1] < NUM_WEAPONS ? setup.loadout[1] : NUM_WEAPONS;
+                do v = (v + d + NUM_WEAPONS + 1) % (NUM_WEAPONS + 1); while (v == setup.loadout[0]);
+                setup.loadout[1] = v == NUM_WEAPONS ? 255 : v;
+            }
+            if (sel == 7) setup.suicide_penalty ^= 1;
+            setup.score_limit = limits[li];
+            sfx(SFX_MENU_MOVE, 0);
+        }
+        if ((key_hit & (KEY_B | KEY_START)) || ((key_hit & KEY_A) && sel == R_START)) {
+            if (profile.suicide_penalty != setup.suicide_penalty) { profile.suicide_penalty = setup.suicide_penalty; profile_save(); }
+        }
+        if (key_hit & KEY_B) { sfx_event(EV_MENU_BACK, 0, 3); return 0; }
+        if ((key_hit & KEY_START) || ((key_hit & KEY_A) && sel == R_START)) { sfx(SFX_MENU_OK, 0); return 1; }
+    }
+}
+
+// Player profile, like the original: rotating soldier preview recoloured
+// live, armour colour and an 11-character name, saved to SRAM. The preview is
+// OBJ sprites (8 facings, one resident at a time) over the menu bitmap.
+static void preview_facing(int f) {
+    dma3_copy32((void *)OBJ_TILES, &profile_preview_tiles[f * 96 * 8], 96 * 8);
+}
+
+__attribute__((noinline)) static void name_keyboard(char *name) {
+    static const char keys[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-. ";
+    const int cols = 10, nkeys = sizeof(keys) - 1, total = nkeys + 2;   // + DEL, DONE
+    int sel = 0, len = 0;
+    while (name[len]) len++;
+    for (;;) {
+        u16 *pg = menu_page();
+        dma3_copy32(pg, anim_frame(), 240 * 160 / 4);
+        text_draw(pg, 96, 62, "NAME", C_YELLOW);
+        fill_rect(pg, 134, 60, 96, 12, C_DARK);
+        text_draw(pg, 136, 62, name, C_WHITE);
+        if ((vblank_count >> 4) & 1) text_draw(pg, 136 + len * 8, 62, "_", C_CYAN);
+        for (int k = 0; k < total; k++) {
+            int x = 92 + (k % cols) * 14, y = 82 + (k / cols) * 14;
+            const char *lab; char one[2] = { 0, 0 };
+            if (k < nkeys) { one[0] = keys[k] == ' ' ? '_' : keys[k]; lab = one; }
+            else lab = k == nkeys ? "DEL" : "DONE";
+            if (k == sel) fill_rect(pg, x - 2, y - 2, k < nkeys ? 12 : text_width(lab) + 4, 12, C_DARK);
+            text_draw(pg, x, y, lab, k == sel ? C_WHITE : C_CYAN);
+        }
+        text_draw_center(pg, 148, "A TYPE  B DELETE  START DONE", C_GREY);
+        menu_show();
+        wait_tick();
+        if (key_hit & KEY_LEFT) { sel = (sel + total - 1) % total; sfx(SFX_MENU_MOVE, 0); }
+        if (key_hit & KEY_RIGHT) { sel = (sel + 1) % total; sfx(SFX_MENU_MOVE, 0); }
+        if (key_hit & KEY_UP) { sel = (sel + total - cols) % total; sfx(SFX_MENU_MOVE, 0); }
+        if (key_hit & KEY_DOWN) { sel = (sel + cols) % total; sfx(SFX_MENU_MOVE, 0); }
+        if ((key_hit & KEY_B) || ((key_hit & KEY_A) && sel == nkeys)) {
+            if (len) { name[--len] = 0; sfx_event(EV_MENU_BACK, 0, 3); }
+        } else if ((key_hit & KEY_START) || ((key_hit & KEY_A) && sel == nkeys + 1)) {
+            if (len) { sfx(SFX_MENU_OK, 0); return; }
+            sfx_event(EV_MENU_ERROR, 0, 3);
+        } else if ((key_hit & KEY_A) && sel < nkeys) {
+            if (len < 11) { name[len++] = keys[sel]; name[len] = 0; sfx(SFX_MENU_MOVE, 0); }
+            else sfx_event(EV_MENU_ERROR, 0, 3);
+        }
+    }
+}
+
+__attribute__((noinline)) static void profile_page(void) {
+    menu_video(menu_anim_pal);
+    REG_DISPCNT |= DCNT_OBJ | DCNT_OBJ_1D;
+    for (int i = 0; i < 16; i++) PAL_OBJ[i] = profile_preview_pal[i];
+    PlayerProfile edit = profile;
+    int row = 0, facing = -1;
+    for (;;) {
+        int f = (vblank_count / 10) & 7;                // turn the preview like the original
+        if (f != facing) { facing = f; preview_facing(f); }
+        armor_ramp(edit.armor, &PAL_OBJ[1]);           // keys 1..3 take the chosen colour
+        OAM[0] = 62 | (0 << 14); OAM[1] = 16 | (3 << 14); OAM[2] = 512;        // 64x64 top (bitmap modes: tiles from 512)
+        OAM[4] = 126 | (1 << 14); OAM[5] = 16 | (3 << 14); OAM[6] = 576;        // 64x32 legs (wide)
+        for (int i = 2; i < 128; i++) OAM[i * 4] = 0x0200;
+        u16 *pg = menu_page();
+        dma3_copy32(pg, anim_frame(), 240 * 160 / 4);
+        text_draw(pg, 96, 64, "PLAYER PROFILE", C_YELLOW);
+        static const char *const rows[3] = { "NAME", "COLOR", "SAVE" };
+        for (int r = 0; r < 3; r++) {
+            int y = 82 + r * 18;
+            if (r == row) fill_rect(pg, 92, y - 3, 144, 14, C_DARK);
+            text_draw(pg, 96, y, rows[r], r == row ? C_WHITE : C_CYAN);
+        }
+        text_draw(pg, 144, 82, edit.name, C_WHITE);
+        text_draw(pg, 144, 100, "<", C_CYAN);
+        text_draw(pg, 156, 100, armor_names[edit.armor], C_WHITE);
+        text_draw(pg, 156 + text_width(armor_names[edit.armor]) + 4, 100, ">", C_CYAN);
+        text_draw_center(pg, 148, "A SELECT  B BACK", C_GREY);
+        menu_show();
+        wait_tick();
+        if (key_hit & KEY_UP) { row = (row + 2) % 3; sfx(SFX_MENU_MOVE, 0); }
+        if (key_hit & KEY_DOWN) { row = (row + 1) % 3; sfx(SFX_MENU_MOVE, 0); }
+        if (row == 1 && (key_hit & KEY_LEFT)) { edit.armor = (edit.armor + ARMOR_COLOURS - 1) % ARMOR_COLOURS; sfx(SFX_MENU_MOVE, 0); }
+        if (row == 1 && (key_hit & KEY_RIGHT)) { edit.armor = (edit.armor + 1) % ARMOR_COLOURS; sfx(SFX_MENU_MOVE, 0); }
+        if ((key_hit & KEY_A) && row == 0) { sfx(SFX_MENU_OK, 0); name_keyboard(edit.name); }
+        if ((key_hit & KEY_A) && row == 2) { profile = edit; profile_save(); sfx(SFX_MENU_OK, 0); break; }
+        if (key_hit & KEY_B) { sfx_event(EV_MENU_BACK, 0, 3); break; }
+    }
+    for (int i = 0; i < 128; i++) OAM[i * 4] = 0x0200;
+    REG_DISPCNT &= ~DCNT_OBJ;
+}
+
+static void text_page(const char *title, const char *const *lines, int n) {
+    menu_video(menu_pal);
+    u16 *pg = menu_page();
+    dma3_copy32(pg, menu_bitmap, 240 * 160 / 4);
+    text_draw(pg, 16, 16, title, C_YELLOW);
+    fill_rect(pg, 16, 27, 208, 1, C_CYAN);
+    int dy = n > 10 ? 9 : 11, y0 = n > 10 ? 34 : 38;
+    for (int i = 0; i < n; i++) text_draw(pg, 16, y0 + i * dy, lines[i], lines[i][0] == '-' ? C_GREY : C_WHITE);
+    text_draw_center(pg, 146, "B BACK", C_GREY);
+    menu_show();
+    for (;;) { wait_tick(); if (key_hit & (KEY_A | KEY_B | KEY_START)) { sfx(SFX_MENU_MOVE, 0); return; } }
+}
+
+// Settings -> CONTROLS: live options (applied as they change, saved on B),
+// sensor detection, CALIBRATE (hold START) and the button guide.
+__attribute__((noinline)) static void controls_page(void) {
+    menu_video(menu_pal);
+    int row = 0, hold = 0, dirty = 0;
+    const char *note = 0; u32 note_vb = 0;
+    for (;;) {
+        if (profile.motion_mode != MOTION_OFF) motion_sample();     // live readout
+        u16 *pg = menu_page();
+        dma3_copy32(pg, menu_bitmap, 240 * 160 / 4);
+        text_draw(pg, 16, 6, "CONTROLS", C_YELLOW);
+        fill_rect(pg, 16, 16, 208, 1, C_CYAN);
+        for (int r = 0; r < CR_ROWS; r++) {
+            int y = 20 + r * 9, sel = r == row;
+            if (sel) fill_rect(pg, 6, y - 1, 228, 9, C_DARK);
+            text_draw(pg, 10, y, controls_label(r), sel ? C_WHITE : C_GREY);
+            char v[16], b[20]; controls_value(r, v);
+            if (r == CR_GUIDE) { v[0] = 'A'; v[1] = 0; }
+            int n = 0;
+            if (sel && r < CR_CALIBRATE) { b[n++] = '<'; b[n++] = ' '; }
+            for (const char *t = v; *t; t++) b[n++] = *t;
+            if (sel && r < CR_CALIBRATE) { b[n++] = ' '; b[n++] = '>'; }
+            b[n] = 0;
+            text_draw(pg, sel && r < CR_CALIBRATE ? 120 : 136, y, b, sel ? C_YELLOW : C_CYAN);
+        }
+        char st[3][32]; controls_status(st);
+        for (int i = 0; i < 3; i++) if (st[i][0]) text_draw_center(pg, 120 + i * 8, st[i], i ? C_GREY : C_WHITE);
+        char rd[40]; controls_readout(rd);
+        if (note && vblank_count - note_vb < 120) text_draw_center(pg, 143, note, C_YELLOW);
+        else if (hold && profile.motion_mode) text_draw_center(pg, 143, "CALIBRATING...", C_YELLOW);
+        else if (rd[0]) text_draw_center(pg, 143, rd, C_CYAN);
+        text_draw_center(pg, 151, "<> CHANGE  A SELECT  B BACK", C_GREY);
+        menu_show();
+        wait_tick();
+        if (key_held & KEY_START) {
+            if (++hold == 30) {
+                if (profile.motion_mode != MOTION_OFF) { motion_calibrate(); note = "CALIBRATED"; sfx(SFX_MENU_OK, 0); }
+                else { note = "TURN MOTION AIM ON FIRST"; sfx_event(EV_MENU_ERROR, 0, 3); }
+                note_vb = vblank_count;
+            }
+        } else hold = 0;
+        if (key_hit & KEY_UP) { row = (row + CR_ROWS - 1) % CR_ROWS; sfx(SFX_MENU_MOVE, 0); }
+        if (key_hit & KEY_DOWN) { row = (row + 1) % CR_ROWS; sfx(SFX_MENU_MOVE, 0); }
+        if (key_hit & KEY_B) { if (dirty) profile_save(); sfx_event(EV_MENU_BACK, 0, 3); return; }
+        if (row == CR_GUIDE && (key_hit & KEY_A)) {
+            sfx(SFX_MENU_OK, 0);
+            text_page("BUTTON GUIDE", controls_guide(), CONTROLS_GUIDE_LINES);
+            menu_video(menu_pal);
+            continue;
+        }
+        if (row == CR_CALIBRATE && (key_hit & KEY_A)) { note = "HOLD START TO CALIBRATE"; note_vb = vblank_count; continue; }
+        int d = (key_hit & KEY_RIGHT) ? 1 : (key_hit & KEY_LEFT) ? -1 : (key_hit & KEY_A) ? 1 : 0;
+        if (d && controls_change(row, d)) { dirty = 1; sfx(SFX_MENU_MOVE, 0); }
+    }
+}
+
+static void loading_screen(void) {
+    music_stop();                     // the original stops the title cue at launch
+    menu_video(menu_pal);
+    u16 *pg = menu_page();
+    for (int k = 0; k < 8; k++) dma3_copy32(pg + k * 2400, menu_bitmap + k * 4800, 1200);   // link IRQs stay timely
+    int m = link_match.active ? link_match.map : setup.map;
+    if (m >= MAP_COUNT) m = 0;
+    draw_map_card(pg, 72, 40, m);
+    text_draw_center(pg, 20, map_table[m]->name, C_YELLOW);
+    text_draw_center(pg, 112, "SLAYER", C_WHITE);
+    text_draw_center(pg, 132, "LOADING...", C_CYAN);
+    menu_show();
+    for (int i = 0; i < 40; i++) { video_wait_vblank(); if (link_transport()) link_poll(); }
+}
+
+// ---------------------------------------------------------------- System Link lobby
+// Cable: the master GBA (link id 0) hosts. Wireless: HOST GAME broadcasts a
+// room, JOIN GAME lists rooms. Everyone readies with START; the host launches
+// with A once every compatible player is ready. See docs/LINK-MULTIPLAYER.md.
+static const u8 score_limits[5] = { 5, 10, 15, 25, 50 };
+static NetSettings lcfg = { 2, 1, 2, 0, 1 };
+static MatchSetup solo_setup;
+static const char *lobby_note;
+static u32 lobby_note_vb;
+static u8 swatch[4], swatch_ok;
+#define RGB15(r, g, b) ((((b) >> 3) << 10) | (((g) >> 3) << 5) | ((r) >> 3))
+static const u16 team_rgb[4] = { RGB15(110, 170, 255), RGB15(255, 110, 100), RGB15(130, 240, 110), RGB15(255, 220, 90) };
+
+static void note(const char *s) { lobby_note = s; lobby_note_vb = vblank_count; }
+
+// Team swatches need four palette entries the animated background never uses.
+__attribute__((noinline)) static void find_swatches(void) {
+    static u16 count[256] EWRAM_BSS;                 // pixel counts, saturating (EWRAM: off the lobby's stack)
+    for (int c = 0; c < 256; c++) count[c] = 0;
+    const u8 *p = menu_anim_bitmap;
+    for (u32 i = 0; i < MENU_ANIM_FRAMES * 240 * 160; i++) { u16 *k = &count[p[i]]; if (*k != 0xFFFF) (*k)++; }
+    int n = 0;
+    for (int c = MENU_TEXT_BASE + 5; c < 256 && n < 4; c++) swatch[n++] = c;      // free entries after the text colours
+    for (int c = 1; c < MENU_TEXT_BASE && n < 4; c++) if (!count[c]) swatch[n++] = c;
+    while (n < 4) {                                  // repaint the rarest background colour (a few stray pixels)
+        int best = 1;
+        for (int c = 1; c < MENU_TEXT_BASE; c++) {
+            int taken = 0;
+            for (int j = 0; j < n; j++) taken |= swatch[j] == c;
+            if (!taken && count[c] < count[best]) best = c;
+        }
+        swatch[n++] = best;
+    }
+    swatch_ok = 1;
+}
+
+static void lobby_video(void) {
+    menu_video(menu_anim_pal);
+    for (int i = 0; i < 4; i++) PAL_BG[swatch[i]] = team_rgb[i];
+}
+
+// Background in chunks: one long DMA would hold the CPU past a cable transfer.
+static void copy_bg(u16 *pg, const u8 *src) {
+    for (int k = 0; k < 8; k++) dma3_copy32(pg + k * 2400, src + k * 4800, 1200);
+}
+
+enum { LS_ROSTER, LS_WL_MENU, LS_WL_SCAN, LS_WL_ROOMS, LS_WL_JOIN };
+
+// The animated background carries the title in rows ~16-56: content goes below it.
+static void lobby_header(u16 *pg, const char *mode) {
+    text_draw(pg, 8, 4, "SYSTEM LINK", C_YELLOW);
+    text_draw(pg, 232 - text_width(mode), 4, mode, C_CYAN);
+}
+
+int system_link(void) {
+    if (!swatch_ok) find_swatches();
+    if (!link_match.resume) { solo_setup = setup; link_open(); lcfg.suicide = setup.suicide_penalty; }
+    link_match.resume = 0;
+    if (link_match.end_msg) note(link_match.end_msg);
+    link_match.end_msg = 0;
+    lobby_video();
+    net_lobby_begin();
+    int ready = 0, sel = 0, wl_sel = 0, room_sel = 0, nrooms = 0;
+    int state = (link_transport() == LT_WIRELESS && link_wl_state() == LW_IDLE) ? LS_WL_MENU : LS_ROSTER;
+    LinkRoom rooms[LINK_MAX_ROOMS];
+    u32 scan_vb = 0, probe_vb = vblank_count;
+    int was_connected = 0, host_seen = 0;
+    char room_name[9] = "ROOM0000";
+    for (;;) {
+        int T = link_transport(), self = link_self(), conn = link_connected();
+        int is_host = self == 0;
+        // roster: link ids present, in id order (the host is id 0)
+        int ids[4], nids = 0;
+        for (int id = 0; id < LINK_MAX_IDS && nids < 4; id++)
+            if (id == self || (conn && net_peer[id].present)) ids[nids++] = id;
+        int humans = 0, all_ready = ready, blocked = 0;
+        u8 mask = 0;
+        for (int i = 0; i < nids; i++) {
+            int id = ids[i];
+            if (id != self && (!net_peer_compatible(id) || !net_peer[id].in_lobby)) continue;
+            humans++; mask |= 1 << id;
+            if (id != self && !net_peer[id].ready) all_ready = 0;
+        }
+        if (!is_host && nids && ids[0] == 0 && !net_peer_compatible(0)) blocked = 1;   // our host runs another build
+        int bots = lcfg.bots; if (humans + bots > 4) bots = 4 - humans;
+
+        // ---- draw
+        u16 *pg = menu_page();
+        copy_bg(pg, anim_frame());
+        const char *mode = T == LT_WIRELESS ? (link_wl_state() == LW_HOSTING ? "WIRELESS HOST" : "WIRELESS")
+                         : conn ? "CABLE" : "NOT CONNECTED";
+        lobby_header(pg, mode);
+        if (state == LS_WL_MENU) {
+            static const char *const it[2] = { "HOST GAME", "JOIN GAME" };
+            for (int i = 0; i < 2; i++) {
+                int y = MENU_ITEM_Y + i * MENU_ITEM_DY;
+                if (i == wl_sel) fill_rect(pg, MENU_HL_X, y - 2, MENU_HL_W, MENU_HL_H - 1, C_DARK);
+                text_draw(pg, MENU_ITEM_X, y, it[i], i == wl_sel ? C_WHITE : C_CYAN);
+            }
+            text_draw_center(pg, 64, "WIRELESS ADAPTER FOUND", C_WHITE);
+            text_draw(pg, 8, 148, "A SELECT  B BACK", C_GREY);
+        } else if (state == LS_WL_SCAN || state == LS_WL_JOIN) {
+            text_draw_center(pg, 80, state == LS_WL_SCAN ? "SEARCHING FOR GAMES..." : "JOINING...", C_WHITE);
+        } else if (state == LS_WL_ROOMS) {
+            text_draw(pg, 12, 60, "GAMES NEARBY", C_WHITE);
+            if (!nrooms) text_draw_center(pg, 90, "NO GAMES FOUND", C_GREY);
+            for (int i = 0; i < nrooms; i++) {
+                int y = 74 + i * 12;
+                if (i == room_sel) fill_rect(pg, 10, y - 3, 220, 13, C_DARK);
+                text_draw(pg, 16, y, rooms[i].name, i == room_sel ? C_WHITE : C_CYAN);
+                char pc[8] = "FULL";
+                if (rooms[i].players) { pc[0] = '0' + rooms[i].players; pc[1] = '/'; pc[2] = '4'; pc[3] = 0; }
+                text_draw(pg, 176, y, pc, C_GREY);
+            }
+            text_draw(pg, 8, 148, "A JOIN  START SEARCH  B BACK", C_GREY);
+        } else {
+            // Swatches: each human's armour colour (from the profiles exchanged
+            // here), the bots' the colours they will get.
+            u8 hc[4], cols[4];
+            for (int i = 0; i < nids; i++) {
+                int id = ids[i];
+                hc[i] = id == self ? profile.armor : (net_peer[id].prof_bits & (1 << 11)) ? net_peer[id].armor : (u8)((profile.armor + 3 * (i + 1)) % ARMOR_COLOURS);
+            }
+            armor_assign(cols, nids + bots > 4 ? 4 : nids + bots, hc, nids);
+            for (int i = 0; i < 4; i++) {
+                int y = 58 + i * 11;
+                char nm[12] = "PLAYER 1"; nm[7] = '1' + i;
+                if (i < nids + bots) { const u8 *c = armor_rgb[cols[i]]; PAL_BG[swatch[i]] = RGB15(c[0], c[1], c[2]); }
+                else PAL_BG[swatch[i]] = team_rgb[i];
+                fill_rect(pg, 10, y, 7, 7, swatch[i]);
+                const char *st = "OPEN"; u8 col = C_GREY; const char *tag = "";
+                if (i < nids) {
+                    int id = ids[i];
+                    const char *pn = id == self ? profile.name : net_peer_name(id);
+                    text_draw(pg, 22, y, pn ? pn : nm, id == self ? C_YELLOW : C_WHITE);
+                    if (id == self) st = blocked ? "INCOMPATIBLE" : ready ? "READY" : "NOT READY";
+                    else if (!net_peer_compatible(id)) st = net_peer[id].has_build ? "INCOMPATIBLE" : "CONNECTING";
+                    else if (!net_peer[id].in_lobby) st = "IN MATCH";
+                    else st = net_peer[id].ready ? "READY" : "NOT READY";
+                    col = st[0] == 'R' ? C_YELLOW : st[0] == 'I' && st[1] == 'N' && st[2] == 'C' ? C_GREY : C_CYAN;
+                    if (id == 0) tag = "HOST";
+                } else if (i < nids + bots) { text_draw(pg, 22, y, "BOT", C_GREY); st = "READY"; col = C_GREY; }
+                text_draw(pg, 120, y, st, col);
+                text_draw(pg, 232 - text_width(tag), y, tag, C_GREY);
+            }
+            fill_rect(pg, 8, 101, 224, 1, C_CYAN);
+            static const char *const diffs[4] = { "EASY", "NORMAL", "HEROIC", "LEGENDARY" };
+            char sb[12] = "SCORE ", bb[8] = "BOTS ", kb[20] = "SKILL ";
+            fmt_int(sb + 6, score_limits[lcfg.score_idx]); fmt_int(bb + 5, lcfg.bots);
+            for (int k = 0; diffs[lcfg.difficulty][k]; k++) { kb[6 + k] = diffs[lcfg.difficulty][k]; kb[7 + k] = 0; }
+            if (lcfg.map >= MAP_COUNT) lcfg.map = 0;
+            text_draw(pg, 232 - text_width("SLAYER"), 104, "SLAYER", C_GREY);
+            const char *fld[5] = { map_table[lcfg.map]->name, sb, bb, kb, lcfg.suicide ? "SUICIDE -1" : "SUICIDE OFF" };
+            static const u8 fx[5] = { 12, 12, 120, 12, 144 }, fy[5] = { 104, 115, 115, 126, 126 };
+            for (int i = 0; i < 5; i++) {
+                if (is_host && i == sel) fill_rect(pg, fx[i] - 2, fy[i] - 2, text_width(fld[i]) + 4, 11, C_DARK);
+                text_draw(pg, fx[i], fy[i], fld[i], !is_host ? C_GREY : i == sel ? C_WHITE : C_CYAN);
+            }
+            const char *hint = is_host ? (humans >= 2 && all_ready ? "A LAUNCH  START READY  B LEAVE" : "START READY  <> CHANGE  B LEAVE")
+                                       : "START READY  B LEAVE";
+            if (T == LT_CABLE && !conn) hint = "CONNECT A LINK CABLE  B BACK";
+            text_draw(pg, 8, 148, hint, C_GREY);
+            if (!lobby_note) {
+                const char *st = T == LT_CABLE && !conn ? "WAITING FOR ANOTHER GBA" :
+                                 humans < 2 ? "WAITING FOR PLAYERS" :
+                                 !all_ready ? "WAITING FOR READY" : is_host ? "ALL READY" : "WAITING FOR HOST";
+                text_draw_center(pg, 137, st, C_WHITE);
+            }
+        }
+        if (lobby_note) {
+            text_draw_center(pg, 137, lobby_note, C_YELLOW);
+            if (vblank_count - lobby_note_vb > 240) lobby_note = 0;
+        }
+        menu_show();
+        wait_tick();
+
+        // ---- link
+        int start = 0;
+        if (state == LS_ROSTER) start = net_lobby_frame(ready && !blocked, &lcfg, is_host);
+        else link_poll();
+        if (start) {
+            if (net_start_mask & (1 << self)) {
+                link_match = (LinkMatch){ 1, net_start_mask, self, net_start_delay, 0, 0, lcfg.map, net_start_seed, 0 };
+                int nh = 0; for (int i = 0; i < 5; i++) nh += (net_start_mask >> i) & 1;
+                setup.bots = lcfg.bots + nh > 4 ? 4 - nh : lcfg.bots;
+                setup.difficulty = lcfg.difficulty; setup.score_limit = score_limits[lcfg.score_idx];
+                setup.suicide_penalty = lcfg.suicide;
+                return 1;
+            }
+            note("MATCH STARTED WITHOUT YOU");
+        }
+        conn = link_connected();
+        if (state == LS_ROSTER) {
+            if (T == LT_CABLE) {
+                if (was_connected && !conn) { note("CABLE DISCONNECTED"); ready = 0; }
+                if (!conn && vblank_count - probe_vb > 180) {        // an adapter may have been plugged in
+                    probe_vb = vblank_count;
+                    if (link_probe() == LT_WIRELESS) { state = LS_WL_MENU; ready = 0; continue; }
+                }
+            }
+            if (T == LT_WIRELESS && link_wl_state() != LW_HOSTING && link_wl_state() != LW_JOINED) {
+                note(is_host ? "ADAPTER ERROR" : "HOST LEFT"); state = LS_WL_MENU; ready = 0; host_seen = 0;
+                continue;
+            }
+            if (!is_host) {
+                if (host_seen && !net_peer[0].present) { note("HOST LEFT"); ready = 0; }
+                host_seen = net_peer[0].present;
+            }
+            was_connected = conn;
+        }
+
+        // ---- input
+        if (state == LS_WL_MENU) {
+            if (key_hit & (KEY_UP | KEY_DOWN)) { wl_sel ^= 1; sfx(SFX_MENU_MOVE, 0); }
+            if (key_hit & KEY_B) { sfx_event(EV_MENU_BACK, 0, 3); break; }
+            if (key_hit & (KEY_A | KEY_START)) {
+                sfx(SFX_MENU_OK, 0);
+                if (wl_sel == 0) {
+                    u32 r = vblank_count * 2654435761u;
+                    for (int i = 0; i < 4; i++) { room_name[4 + i] = '0' + (r >> 28) % 10; r <<= 4; }
+                    if (link_wl_host(room_name)) { state = LS_ROSTER; ready = 0; net_lobby_begin(); }
+                    else note("ADAPTER ERROR");
+                } else if (link_wl_scan()) { state = LS_WL_SCAN; scan_vb = vblank_count; }
+                else note("ADAPTER ERROR");
+            }
+        } else if (state == LS_WL_SCAN) {
+            if (vblank_count - scan_vb > 70) {
+                nrooms = link_wl_scan_end(rooms, LINK_MAX_ROOMS);
+                if (nrooms < 0) { nrooms = 0; note("ADAPTER ERROR"); state = LS_WL_MENU; }
+                else { state = LS_WL_ROOMS; room_sel = 0; }
+            }
+        } else if (state == LS_WL_ROOMS) {
+            if (nrooms && (key_hit & KEY_UP)) { room_sel = (room_sel + nrooms - 1) % nrooms; sfx(SFX_MENU_MOVE, 0); }
+            if (nrooms && (key_hit & KEY_DOWN)) { room_sel = (room_sel + 1) % nrooms; sfx(SFX_MENU_MOVE, 0); }
+            if (key_hit & KEY_B) { sfx_event(EV_MENU_BACK, 0, 3); state = LS_WL_MENU; }
+            else if (key_hit & KEY_START) { if (link_wl_scan()) { state = LS_WL_SCAN; scan_vb = vblank_count; } }
+            else if ((key_hit & KEY_A) && nrooms) {
+                if (!rooms[room_sel].players) { sfx_event(EV_MENU_ERROR, 0, 3); note("GAME IS FULL"); }
+                else if (link_wl_join(rooms[room_sel].id)) { sfx(SFX_MENU_OK, 0); state = LS_WL_JOIN; }
+                else note("COULD NOT JOIN");
+            }
+        } else if (state == LS_WL_JOIN) {
+            int r = link_wl_tick();
+            if (r > 0) { state = LS_ROSTER; ready = 0; host_seen = 0; net_lobby_begin(); }
+            else if (r < 0) { note("COULD NOT JOIN"); state = LS_WL_ROOMS; }
+        } else {
+            if (key_hit & KEY_B) {
+                sfx_event(EV_MENU_BACK, 0, 3);
+                if (T == LT_WIRELESS) { link_wl_leave(); state = LS_WL_MENU; ready = 0; continue; }
+                break;
+            }
+            if (key_hit & KEY_START) {
+                if (blocked || (T == LT_CABLE && !conn)) sfx_event(EV_MENU_ERROR, 0, 3);
+                else { ready ^= 1; sfx(SFX_MENU_OK, 0); }
+            }
+            if (is_host) {
+                if (key_hit & KEY_UP) { sel = (sel + 4) % 5; sfx(SFX_MENU_MOVE, 0); }
+                if (key_hit & KEY_DOWN) { sel = (sel + 1) % 5; sfx(SFX_MENU_MOVE, 0); }
+                int d = (key_hit & KEY_RIGHT) ? 1 : (key_hit & KEY_LEFT) ? -1 : 0;
+                if (d) {
+                    if (sel == 0) lcfg.map = (lcfg.map + d + MAP_COUNT) % MAP_COUNT;
+                    if (sel == 1) { int v = lcfg.score_idx + d; if (v >= 0 && v <= 4) lcfg.score_idx = v; }
+                    if (sel == 2) { int v = lcfg.bots + d; if (v >= 0 && v <= 3) lcfg.bots = v; }
+                    if (sel == 3) { int v = lcfg.difficulty + d; if (v >= 0 && v <= 3) lcfg.difficulty = v; }
+                    if (sel == 4) lcfg.suicide ^= 1;
+                    sfx(SFX_MENU_MOVE, 0);
+                }
+                if (key_hit & KEY_A) {
+                    if (humans >= 2 && all_ready && !blocked) {
+                        sfx(SFX_MENU_OK, 0);
+                        u32 seed = (vblank_count * 2654435761u) ^ (REG_TM2CNT_L << 7) ^ REG_TM1CNT_L;
+                        u8 dl = T == LT_WIRELESS ? 4 : 2;
+                        net_lobby_launch(&lcfg, mask, dl, seed);
+                        link_match = (LinkMatch){ 1, mask, self, dl, 0, 0, lcfg.map, net_start_seed, 0 };
+                        setup.bots = bots; setup.difficulty = lcfg.difficulty; setup.score_limit = score_limits[lcfg.score_idx];
+                        setup.suicide_penalty = lcfg.suicide;
+                        return 1;
+                    }
+                    sfx_event(EV_MENU_ERROR, 0, 3);
+                    note(humans < 2 ? "NEED ANOTHER PLAYER" : "NOT EVERYONE IS READY");
+                }
+            }
+        }
+    }
+    link_close();
+    setup = solo_setup;
+    return 0;
+}
+
+void menu_run(void) {
+    oam_hide_all();
+    static int title_done;
+    if (!title_done) { title_screen(); title_done = 1; }
+    if (link_match.resume && system_link()) { loading_screen(); return; }   // after a link match: back to its lobby
+    // Xbox order; campaign, system link and the game demos are greyed until they exist.
+    static const char *const items[5] = { "CAMPAIGN", "MULTIPLAYER", "SYSTEM LINK", "SETTINGS", "GAME DEMOS" };
+    static const u8 disabled[5] = { 1, 0, 0, 0, 1 };
+    static const char *const credits[] = {
+        "HCE+PC GBA", "BY CHAOTICSPARTAN1", "AND CONTRIBUTORS", "A FREE FAN PROJECT",
+        "LINK: GBA-LINK-CONNECTION", "- MIT, (C) RODRIGO ALFONSO", "MAP DATA FROM YOUR OWN",
+        "LEGALLY OBTAINED COPIES", "NOT AFFILIATED WITH", "MICROSOFT OR NINTENDO" };
+    static int sel = 1;
+    for (;;) {
+        int r = list_menu("MAIN MENU", items, 5, disabled, &sel);
+        if (r == -1) { title_screen(); continue; }
+        if (r == 1) { if (quick_battle()) { loading_screen(); return; } }
+        if (r == 2) { if (system_link()) { loading_screen(); return; } }
+        if (r == 3) {
+            static const char *const st[3] = { "PLAYER PROFILE", "CONTROLS", "CREDITS" };
+            static int ss = 0;
+            for (;;) {
+                int k = list_menu("SETTINGS", st, 3, 0, &ss);
+                if (k < 0) break;
+                if (k == 0) profile_page();
+                if (k == 1) controls_page();
+                if (k == 2) text_page("CREDITS", credits, 10);
+            }
+        }
+    }
+}

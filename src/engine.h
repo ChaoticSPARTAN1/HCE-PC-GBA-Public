@@ -1,0 +1,138 @@
+// Shared engine types and entry points.
+#pragma once
+#include "gba.h"
+
+// ---- fixed point
+// World positions are Q8 (256 = one Halo unit). Simulation keeps Q12 and
+// shifts down for collision and rendering. Angles are 16-bit binary angles.
+#define Q8(x) ((s32)((x) * 256))
+extern const s16 sin_lut[1024];      // Q14, quarter-wave expanded to full circle
+static inline s32 fsin(u16 a) { return sin_lut[a >> 6]; }
+static inline s32 fcos(u16 a) { return sin_lut[(u16)(a + 16384) >> 6]; }
+u16 fatan2(s32 x, s32 z);            // yaw of direction (x,z): 0 = +z, 16384 = +x
+u32 isqrt(u32 v);
+// Reciprocal table 2^24/n (n < 4096, EWRAM) for divide-free ratios in hot code.
+extern const u32 recip_tab[4096];
+// n/d in Q(sh) for 0 <= n <= d (d > 0), ~11 significant bits. 32-bit only:
+// n' <= d' keeps n' * 2^24/d' within 2^24.
+static inline u32 frac_q(u32 n, u32 d, int sh) {
+    if (d >= 1u << 19) { d >>= 8; n >>= 8; }
+    if (d >= 1u << 15) { d >>= 4; n >>= 4; }
+    while (d >= 4096) { d >>= 1; n >>= 1; }
+    return (n * recip_tab[d]) >> (24 - sh);
+}
+u32 rng(void);
+void rng_seed(u32 s);                // lockstep / replay: every console starts the match from one seed
+u32 rng_peek(void);
+static inline s32 rng_range(s32 n) { return (s32)((rng() >> 8) % (u32)n); }
+
+// ---- input (sampled every VBlank; edges latched until consumed)
+extern u16 key_held, key_hit;
+void input_frame(void);              // call once per simulation tick
+extern volatile u32 vblank_count;
+
+// ---- video
+#define VIEW_W 120
+#define VIEW_H 80
+void video_init_mode4(void);
+void video_init_menu(const u16 *pal);   // 1:1 Mode 4 page for menus; drops any queued match frame
+u16 *video_backbuffer(void);
+void video_flip(void);               // queues the frame for the next VBlank (triple buffered)
+void video_flush(void);              // waits until the queued frame is on screen
+void video_wait_vblank(void);
+
+// ---- renderer
+typedef struct { s32 x, y, z; u16 yaw; s16 pitch_px; u16 focal; } Camera;  // Q8; focal px, 0 = default 86
+void render_init(void);
+void render_begin(const Camera *cam, u16 *target);
+void render_world(void);
+// Billboard: world feet position Q8, size Q8, sprite sheet frame.
+typedef struct {
+    const u8 *sheet; u16 sheet_w; u8 fw, fh; u8 frame_x, frame_y;
+    s32 x, y, z; s16 w, h; u8 team; u8 bright;
+    u8 refract;                      // 1..4 active camo: the sprite keeps refract-1 of every 4 opaque texels (2x2 ordered
+                                     // dither), the rest show the scene refracted and tinted (1 = full camo);
+                                     // 5 overlay: one sprite pixel in 4 (ordered), the rest left to whatever is behind
+    const u8 *rows;                  // optional per-row [first, end) opaque columns of the frame (impostors)
+    u8 zbias;                        // draw-order bias toward the camera, 1/8 units (surface decals beat their own surface)
+} Billboard;
+void render_billboard(const Billboard *b);
+int render_bb_room(void);            // billboard slots left this frame, keeping the foliage impostors' share
+// Oriented streak (projectiles, tracers, flames): a world-space segment from
+// head to tail, drawn as a tapered line coloured head -> tail from a cooked
+// style record (art_data.h streak_style, STREAK_REC bytes: 8 palette indices
+// head..tail, rim, fade, head width, tail width, length). Depth-ordered with
+// the world through the bucket list; long segments are split by depth.
+// Render-only: never touches sim state or rng().
+typedef struct {
+    s32 hx, hy, hz, tx, ty, tz;      // world Q8: head, tail
+    const u8 *style;                 // cooked record
+    u8 wmul;                         // width multiplier, Q4 (16 = the style's widths)
+    u8 alpha;                        // overall density 0..16 (16 = solid; ordered dither below)
+    u8 fixc;                         // nonzero: one palette index for the whole streak (colour by age, e.g. a smoke ribbon)
+} Streak;
+void render_streak(const Streak *s);
+void render_end(void);
+// Profiling: cycles spent in the last frame's phases.
+typedef struct { u32 frame, clear, transform, raster, sim, fps_x10, tris_drawn, worst_frame;
+                 // Per-frame averages over the last fps window (ticks x100):
+                 u32 ticks, rays, ray_cyc, bots, move, proj, pixels, binned;
+                 u32 avg_frame, avg_sim, avg_xform, avg_raster, avg_tris, avg_bb;
+                 u32 avg_stk, avg_nstk;      // streaks: draw cycles and pieces drawn (x100) per frame
+                 u32 wf_sim, wf_xform, wf_raster, wf_ticks;   // breakdown of the window's worst frame
+                 u32 link_isr, net; } Profile;   // System Link: library ISRs and protocol, cycles per frame
+extern Profile prof_acc;             // window accumulators behind the averages
+extern Profile prof;
+u32 timer_cycles(void);
+
+// ---- collision (Q8 positions)
+typedef struct { s32 x, y, z; } V3;
+int col_floor(s32 x, s32 y, s32 z, s32 *out_y, s16 *out_ny);
+void col_slide(V3 *p, s32 radius, s32 height, int *on_ground);
+int col_ray(const V3 *a, const V3 *b, V3 *hit, V3 *normal);   // returns 1 if wall hit, hit = point
+int col_los(const V3 *a, const V3 *b);                         // 1 if clear
+
+// ---- sound
+void sound_init(void);
+enum { SFX_PISTOL, SFX_RIFLE, SFX_SNIPER, SFX_ROCKET, SFX_EXPLODE, SFX_PLASMA, SFX_NEEDLE,
+       SFX_HIT, SFX_SHIELD, SFX_MENU_MOVE, SFX_MENU_OK, SFX_PICKUP, SFX_DIE, SFX_RELOAD, SFX_MELEE, SFX_THROW };
+void sfx(int id, s32 dist_q8);
+
+// ---- text (bitmap font into Mode 4 page)
+void text_draw(u16 *page, int x, int y, const char *s, u8 colour);
+void text_draw_center(u16 *page, int y, const char *s, u8 colour);
+int text_width(const char *s);
+void fmt_int(char *out, int v);
+
+// ---- states
+void menu_run(void);                 // returns when a match should start
+void match_run(void);                // returns when match ends
+typedef struct { u8 bots; u8 difficulty; u8 score_limit; u8 time_limit_min; u8 loadout[2]; u8 map; u8 suicide_penalty; } MatchSetup;   // loadout: starting weapons (game.c W_*, 255 none); suicide_penalty 1: a suicide or fall costs a kill (CE Slayer)
+
+// ---- player profile (profile.c): armour colour, saved in SRAM
+#define ARMOR_COLOURS 18
+// Player profile + control settings (profile.c, SRAM).
+enum { MOTION_OFF, MOTION_GYRO_TURN, MOTION_TILT_LOOK, MOTION_TILT_FULL, MOTION_MODES };
+enum { ASSIST_OFF, ASSIST_LOW, ASSIST_NORMAL, ASSIST_HIGH, ASSIST_MAX, ASSIST_LEVELS };
+typedef struct {
+    u8 armor; char name[12];            // name: 11 chars + NUL
+    u8 motion_mode, motion_sens;        // sens 1..10
+    u8 invert_y, aim_assist;            // aim_assist ASSIST_*
+    u8 aim_slowdown, auto_pitch, rumble;
+    u8 motion_sim;                      // 1: a key modifier + D-pad stands in for the tilt/gyro sensor (testing without one)
+    u8 layout;                          // LAYOUT_*: button layout (local mapping only; the command word is the same)
+    u8 suicide_penalty;                 // Quick Battle default: 1 = suicide -1 kill (CE), 0 = off
+} PlayerProfile;
+enum { LAYOUT_HCE, LAYOUT_CLASSIC, LAYOUTS };
+extern PlayerProfile profile;
+extern const char *const armor_names[ARMOR_COLOURS];
+extern const u8 armor_rgb[ARMOR_COLOURS][3];
+void profile_load(void);
+void profile_save(void);
+void armor_ramp(int colour, vu16 *dst);
+void armor_assign(u8 *out, int nslots, const u8 *human_colours, int nhumans);
+extern MatchSetup setup;
+// System Link match handed from the lobby to match_run (active = 0: solo).
+typedef struct { u8 active, human_mask, self_id, delay, loopback, resume, map; u32 seed; const char *end_msg; } LinkMatch;   // map: map_table index
+extern LinkMatch link_match;
+int system_link(void);              // menu.c lobby: 1 = a link match is configured

@@ -1,0 +1,44 @@
+# Release checks for every pull request and every push to main.
+# Needs no game data and no secrets; the security scan uses only its generic
+# rules (personal identity patterns are never stored in the repository).
+name: checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: No game-derived files
+        run: python -B tools/check_no_ip.py --root .
+      - name: Security and privacy scan
+        run: python -I tools/release/security_scan.py --root . --git
+      - name: Licence and notice check
+        run: python -I tools/release/legal_check.py --root . --git
+      - name: Python compiles
+        run: |
+          python -I - <<'PY'
+          import pathlib, subprocess, sys
+          files = subprocess.run(['git', 'ls-files', '*.py'], capture_output=True, text=True, check=True).stdout.split()
+          bad = 0
+          for f in files:
+              try:
+                  compile(pathlib.Path(f).read_text(encoding='utf-8'), f, 'exec')
+              except SyntaxError as e:
+                  print('compile error:', f, e)
+                  bad += 1
+          print('compiled', len(files), 'files,', bad, 'errors')
+          sys.exit(1 if bad else 0)
+          PY

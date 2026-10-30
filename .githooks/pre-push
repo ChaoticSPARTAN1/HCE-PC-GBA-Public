@@ -1,0 +1,42 @@
+#!/bin/sh
+# Pre-push checks for HCE+PC GBA.
+#
+# Enable with:  git config core.hooksPath .githooks
+#
+# 1. Publication hold. While PUBLICATION-HOLD.json at a pushed commit has
+#    "push_allowed": false, the push is refused. The owner lifts the hold once,
+#    in its own reviewed commit, for the first push; after that the hold no
+#    longer blocks anything.
+# 2. Release checks, on every push:
+#    - the full-history guard over every commit in the pushed range
+#      (tools/release/history_guard.py; personal identity patterns come only
+#      from local git config entries hce.privacyPattern, never from the repo);
+#    - the no-IP guard, the security/privacy scan and the legal/notice check
+#      on an export of each pushed commit, so uncommitted local work neither
+#      blocks a clean push nor slips into the checks.
+# A clean push passes. Never bypass this hook with --no-verify.
+
+root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "pre-push: not inside a Git work tree" >&2; exit 1; }
+py=${PYTHON:-python}
+refs=$(cat)
+zero=0000000000000000000000000000000000000000
+[ -n "$refs" ] || exit 0
+
+# Full-history guard (also checks the hold at each pushed tip).
+printf '%s\n' "$refs" | "$py" -I "$root/tools/release/history_guard.py" --pre-push "$1" "$2" \
+  || { echo "Push blocked: see the history guard findings above (PUBLICATION-HOLD.json, identity, messages or files)." >&2; exit 1; }
+
+# Tree checks on each pushed commit, exported to a temporary folder.
+tmp=$(mktemp -d 2>/dev/null) || { echo "pre-push: cannot create a temporary folder" >&2; exit 1; }
+trap 'rm -rf "$tmp"' EXIT INT TERM
+printf '%s\n' "$refs" | while read -r local_ref local_sha remote_ref remote_sha; do
+  [ -n "$local_sha" ] && [ "$local_sha" != "$zero" ] || continue
+  dir="$tmp/$local_sha"
+  mkdir -p "$dir" && git -C "$root" archive --format=tar "$local_sha" | tar -x -C "$dir" \
+    || { echo "Push blocked: could not export $local_sha for the checks." >&2; exit 1; }
+  "$py" -B "$dir/tools/check_no_ip.py" --root "$dir" || { echo "Push blocked: no-IP guard failed ($local_ref)." >&2; exit 1; }
+  "$py" -I "$dir/tools/release/security_scan.py" --root "$dir" --patterns-repo "$root" --quiet \
+    || { echo "Push blocked: security scan failed ($local_ref)." >&2; exit 1; }
+  "$py" -I "$dir/tools/release/legal_check.py" --root "$dir" || { echo "Push blocked: legal check failed ($local_ref)." >&2; exit 1; }
+done || exit 1
+exit 0

@@ -1,0 +1,62 @@
+# Local-only folders: everything derived from your own game copies lives here.
+/assets-local/
+/build/
+/private/
+/tools-local/
+/references/
+/captures/
+__pycache__/
+
+# Game files, ROMs, saves and disc images.
+*.map
+*.iso
+*.xiso
+*.xbe
+*.rvz
+*.gba
+*.sav
+*.srm
+*.state
+
+# Audio, images and media: generated locally, never committed.
+*.wav
+*.pcm
+*.brr
+*.adpcm
+*.xma
+*.ogg
+*.mp3
+*.flac
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.bmp
+*.dds
+*.tga
+*.mp4
+*.webm
+
+# Build outputs and binaries.
+*.bin
+*.elf
+*.o
+*.a
+*.exe
+*.dll
+*.zip
+*.7z
+*.rar
+*.cab
+*.tmp
+*.log
+installer.json
+
+# Credentials and local notes.
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.local.txt
+.privacy-patterns.local

@@ -1,0 +1,47 @@
+HCE+PC GBA
+
+Original project contributions: Copyright (C) 2026 ChaoticSPARTAN1 and the
+HCE+PC GBA contributors listed in AUTHORS and the version history.
+SPDX-License-Identifier: GPL-3.0-only
+
+The original engine, installer, build-tool and art-generator source code is
+free software: you can redistribute it and/or modify it under the terms of
+version 3 of the GNU General Public License as published by the Free Software
+Foundation. The full licence is in LICENSE.
+
+This software is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU General Public License for details.
+
+
+Additional terms (GNU GPL version 3, section 7)
+
+The copyright holders add the following terms to their original HCE+PC GBA
+material, as section 7 of the GNU GPL version 3 permits. They do not apply to
+third-party components.
+
+  7(b) Attribution. Anyone who conveys this material, or a work based on it,
+       in source or object form, must preserve:
+         - the copyright and licence notices in the source files, COPYRIGHT,
+           AUTHORS and NOTICE.md; and
+         - the credit "HCE+PC GBA by ChaoticSPARTAN1 and contributors" in the
+           README and in the program's in-game credits screen, which this
+           project designates as its Appropriate Legal Notices.
+
+  7(c) Origin. Do not misrepresent the origin of this material. A modified
+       version must be marked as modified, in its README and in its in-game
+       credits, and must not be presented as the original HCE+PC GBA or as
+       endorsed by its authors.
+
+  7(e) Names. This licence grants no right to use the project name
+       "HCE+PC GBA" or the authors' names to name, promote or endorse a
+       modified version. A fork may say that it is based on HCE+PC GBA.
+
+Other contributors retain copyright in their respective contributions, which
+they license under these same terms (see CONTRIBUTING.md). Third-party
+components retain their own copyright notices and licence terms; see
+NOTICE.md and the notices accompanying each component. This notice does not
+replace or relicense those components.
+
+Game files and generated game content are excluded from this source-code
+licence and are not distributed with the source package.

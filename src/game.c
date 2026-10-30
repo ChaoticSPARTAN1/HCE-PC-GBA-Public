@@ -1,0 +1,3086 @@
+// Battle Creek Slayer: actors, weapons, projectiles, pickups, bots, scoring.
+// Simulation runs at 30 Hz. Actor positions are Q12; collision and rendering
+// use Q8 (>> 4).
+#include <stddef.h>
+#include "engine.h"
+#include "hud.h"
+#include "map.h"
+#include "art_data.h"
+#include "radial.h"
+#include "sfx_data.h"
+#include "net.h"
+#include "link.h"
+#include "motion.h"
+#include "controls.h"
+#include "tuning_data.h"
+
+#define MAX_ACTORS  4
+#define MAX_PROJ    48          // flame particles live briefly but come 15 a second per flamethrower
+#define MAX_FX      32          // explosions, sparks, and the impact debris (impacts.json)
+#define MAX_PICKUPS (MAP_MAX_PICKUPS + 16)
+// Streak styles hold palette indices of map 0's palette: remapped per map (map_select).
+EWRAM_BSS static u8 map_streak_style[STREAK_TYPES * STREAK_REC];
+#define RADIUS8     51
+#define HEIGHT8     179
+#define EYE8        159
+#define SHIELD_MAX  100
+#define HEALTH_MAX  100
+#define RESPAWN_TICKS 90
+#define GRAVITY     20          // Q12 per tick^2
+#define JUMP_VY     300
+#define CAMO_TICKS  1350        // active camo: 45 s
+#define CAMO_FADE   45          // the last 1.5 s of camo fade it out
+#define OS_MAX      (2 * SHIELD_MAX)   // overshield: two more shield layers on top (CE shield vitality 3.0)
+#define OS_CHARGE   90          // 3 s charge-up after the pickup
+#define OS_DECAY    27          // afterwards two points drain every 27 ticks (CE damage.c: the 2x overcharge decays in 90 s)
+#define PITCH_MAX   6396        // look pitch limit, binary angle (35.1 degrees; a multiple of the 12-unit pitch step)
+
+enum { W_PISTOL, W_AR, W_SNIPER, W_ROCKET, W_NEEDLER, W_PLASMA, W_SHOTGUN, W_PPISTOL, W_FUELROD, W_FLAME, NUM_W, W_NONE = 255 };
+enum { P_NONE, P_ROCKET, P_NEEDLE, P_PLASMA, P_FRAG, P_PNADE, P_PPBOLT, P_OVERCHARGE, P_FUELROD, P_FLAME };
+enum { FX_EXPLODE, FX_SPARK, FX_SHIELD, FX_SMOKE, FX_FREXPLODE, FX_PELLET, FX_FRAGEXP, FX_PNADEEXP, FX_COLUMN, FX_CLODS, FX_SUPER,
+       FX_IMP = 16 };                                  // FX_IMP + IM_*: an impacts.png sequence (art_data impact_seq)
+EWRAM_BSS static u8 stuck_flash;             // render-only: blue screen-edge flash after this console's player is stuck
+// Pickup kinds: weapons are their W_ id (tools/cook_art.py PICKUP_KINDS), then these.
+enum { K_FRAG = NUM_W, K_PLASMA_NADE, K_HEALTH, K_OVERSHIELD, K_CAMO };
+
+// Energy weapons keep their battery in mag as tenths of a percent (0..1000).
+// heat: per shot, 100 = overheat (vent: cooldown ovh ticks, heat then resets).
+typedef struct {
+    const char *name;
+    u8 automatic, rate; s16 mag; u8 reload;
+    s16 reserve_max, start_reserve;
+    s16 damage; u8 shield_mul4, health_mul4, head;
+    u16 spread, autoaim; s32 range8;
+    u8 projectile, sfx, energy, pref_range;
+    u8 cost, heat, ovh, engage;      // ammo/battery per shot; heat per shot; vent ticks; bot engage range (units, 0 = any)
+    s8 fire_ev, reload_ev, fire_alt, reload_alt;   // baked events (-1: SFX table / none); alt = stand-in if not baked
+} WeaponDef;
+
+// Rate, magazine, reload, reserves, damage and multipliers, spread and heat come from the
+// owned weapon tags (tools/cook_tuning.py -> tuning_data.h TW_*); rate is the fastest whole tick.
+static const WeaponDef wdefs[NUM_W] = {
+    { "PISTOL",          0, TW_RATE_0, TW_MAG_0, TW_RELOAD_0, TW_RESMAX_0, TW_RESSTART_0, TW_DAMAGE_0, TW_SMUL_0, TW_HMUL_0, 1, TW_SPREAD_0,  900, 40 * 256, P_NONE,   SFX_PISTOL,  0, 10,  1, TW_HEAT_0,  0,  0,
+      -1, EV_RELOAD_PISTOL, -1, -1 },
+    { "ASSAULT RIFLE",   1, TW_RATE_1, TW_MAG_1, TW_RELOAD_1, TW_RESMAX_1, TW_RESSTART_1, TW_DAMAGE_1, TW_SMUL_1, TW_HMUL_1, 0, TW_SPREAD_1, 1100, 30 * 256, P_NONE,   SFX_RIFLE,   0,  6,  1, TW_HEAT_1,  0,  0,
+      -1, EV_RELOAD_ASSAULT_RIFLE, -1, -1 },
+    { "SNIPER RIFLE",    0, TW_RATE_2, TW_MAG_2, TW_RELOAD_2, TW_RESMAX_2, TW_RESSTART_2, TW_DAMAGE_2, TW_SMUL_2, TW_HMUL_2, 2, TW_SPREAD_2,  500, 60 * 256, P_NONE,   SFX_SNIPER,  0, 18,  1, TW_HEAT_2,  0,  0,
+      -1, EV_RELOAD_SNIPER_RIFLE, -1, -1 },
+    { "ROCKET LAUNCHER", 0, TW_RATE_3, TW_MAG_3, TW_RELOAD_3, TW_RESMAX_3, TW_RESSTART_3, TW_DAMAGE_3, TW_SMUL_3, TW_HMUL_3, 0, TW_SPREAD_3,  700, 60 * 256, P_ROCKET, SFX_ROCKET,  0,  9,  1, TW_HEAT_3,  0,  0,
+      -1, EV_RELOAD_ROCKET_LAUNCHER, -1, -1 },
+    { "NEEDLER",         1, TW_RATE_4, TW_MAG_4, TW_RELOAD_4, TW_RESMAX_4, TW_RESSTART_4, TW_DAMAGE_4, TW_SMUL_4, TW_HMUL_4, 0, TW_SPREAD_4, 1600, 30 * 256, P_NEEDLE, SFX_NEEDLE,  0,  7,  1, TW_HEAT_4,  0,  0,
+      -1, EV_RELOAD_NEEDLER, -1, -1 },
+    { "PLASMA RIFLE",    1, TW_RATE_5, TW_MAG_5, TW_RELOAD_5, TW_RESMAX_5, TW_RESSTART_5, TW_DAMAGE_5, TW_SMUL_5, TW_HMUL_5, 0, TW_SPREAD_5, 1100, 30 * 256, P_PLASMA, SFX_PLASMA,  1,  6, 10, TW_HEAT_5, 45,  0,
+      -1, EV_OVERHEAT, -1, -1 },
+    // Shotgun: 15 pellets per shot (damage is per pellet), 12-shell tube loaded a shell at a time.
+    { "SHOTGUN",         0, TW_RATE_6, TW_MAG_6, TW_RELOAD_6, TW_RESMAX_6, TW_RESSTART_6, TW_DAMAGE_6, TW_SMUL_6, TW_HMUL_6, 0, TW_SPREAD_6,  900,  3 * 256, P_NONE,   SFX_PISTOL,  0,  1,  1, TW_HEAT_6,  0,  3,
+      EV_FIRE_SHOTGUN, EV_RELOAD_SHOTGUN, -1, -1 },
+    // Plasma pistol: semi-auto bolts; hold to overcharge (see pp_charge).
+    { "PLASMA PISTOL",   0, TW_RATE_7, TW_MAG_7, TW_RELOAD_7, TW_RESMAX_7, TW_RESSTART_7, TW_DAMAGE_7, TW_SMUL_7, TW_HMUL_7, 0, TW_SPREAD_7,  900, 30 * 256, P_PPBOLT, SFX_PLASMA,  1,  5,  6, TW_HEAT_7, 60, 25,
+      EV_FIRE_PLASMA_PISTOL, EV_OVERHEAT_PLASMA_PISTOL, -1, -1 },
+    // Fuel rod gun (CE PC): 5-round magazine, arcing explosive rod; 5 quick shots overheat it.
+    { "FUEL ROD GUN",    0, TW_RATE_8, TW_MAG_8, TW_RELOAD_8, TW_RESMAX_8, TW_RESSTART_8, TW_DAMAGE_8, TW_SMUL_8, TW_HMUL_8, 0, TW_SPREAD_8,  700, 40 * 256, P_FUELROD, SFX_ROCKET, 0, 10,  1, TW_HEAT_8, 45,  0,
+      EV_FIRE_FUEL_ROD, EV_RELOAD_FUEL_ROD, EV_FIRE_ROCKET_LAUNCHER, EV_RELOAD_ROCKET_LAUNCHER },
+    // Flamethrower: a particle every 2 ticks while held, 100 fuel per tank (one per particle).
+    { "FLAMETHROWER",    1, TW_RATE_9, TW_MAG_9, TW_RELOAD_9, TW_RESMAX_9, TW_RESSTART_9, TW_DAMAGE_9, TW_SMUL_9, TW_HMUL_9, 0, TW_SPREAD_9,  700,  3 * 256, P_FLAME,  SFX_ROCKET,  0,  1,  1, TW_HEAT_9,  0,  2,
+      EV_FLAME_START, EV_RELOAD_FLAMETHROWER, -1, -1 },
+};
+#define PP_CHARGE_T   18        // ticks of held fire until the plasma pistol is overcharged
+#define PP_OVER_COST  50        // battery (tenths of a percent) per overcharged bolt
+#define FR_GRAVITY    7         // fuel rod drop, Q12 per tick^2
+#define FR_SPEED      TW_SPEED_8   // tag launch speed
+#define FLAME_SPEED   700
+#define FLAME_LIFE    14
+#define BURN_TICKS    60        // set alight: 2 damage every 3 ticks for 2 s
+// Needler (CE): slow homing needles embed in the target and each detonates
+// after NEEDLE_FUSE; the 7th embedded sets off the supercombine: each embedded
+// needle explodes with the tag's 60 CE points (full within 0.5 units, 40 at 1.0).
+// bounces: 0 flying, 1 embedded in actor `target` (vx..vz = offset), 2 stuck in the world.
+#define NEEDLE_SPEED  TW_SPEED_4         // tag: 0.133 units per tick
+#define NEEDLE_FUSE   TUNE_NEEDLE_FUSE   // tag timer (starts at rest): 22 ticks
+#define NEEDLE_DAMAGE TW_DAMAGE_4        // attached detonation: 10 CE points
+#define NEEDLE_SUPER  TUNE_SUPER_COUNT   // engine: more than 6 attached
+
+typedef struct {
+    s32 x, y, z, vx, vy, vz;            // Q12
+    u16 yaw; s16 pitch;                 // pitch: binary angle, + = up, |pitch| <= PITCH_MAX
+    s16 shield, health, overshield;
+    u8 alive, is_bot, on_ground, team;
+    u8 assist, auto_pitch;              // humans: aim assist level (ASSIST_*), auto vertical aim (fixed per match)
+    u8 weapon[2]; s16 mag[2], reserve[2]; u8 cur;
+    u8 frags, plasmas;
+    s16 cooldown, reload, shield_delay, respawn, fire_anim, camo, heat[2];
+    s16 charge, burn; u8 burn_by, overheat, flaming;   // plasma pistol charge ticks; burning; venting; flame emitted this tick
+    s16 kills, deaths;
+    s16 walk_phase, select_hold, needles_stuck, needle_timer;
+    u8 last_attacker;
+    u8 crouch, nade_type, zoom, flashlight;     // radial toggles; zoom 0 = 1x
+    u8 multi, spree; u32 last_kill;             // announcer medals
+    s32 known_x, known_y, known_z; u32 known_tick; // bot: last place an enemy was seen or heard
+    // bot brain
+    s8 target; s16 react, think, strafe_t; s8 strafe_dir; s16 stuck_t; s32 stuck_x, stuck_z;
+    u8 stuck_n; s8 backoff, back_strafe; u16 bad_u, bad_v; u32 bad_until;   // nav node ids: maps have > 255 nodes
+    s32 safe_x, safe_y, safe_z;                 // last position standing on a floor (fall guard), Q12   // unstick: back-off ticks, edge avoided until bad_until
+    u8 path_len, path_pos; s16 goal_t; s16 aim_err;   // path: bot_path[actor] (nav ids need 16 bits)
+    s16 camo_reveal, os_charge;                 // camo revealed Q8 (256 = fully visible; regrows to 0); overshield charge-up ticks left
+    u8 bloom, spin, rof_frac, spare;            // firing error 0..255 (min..max), rate spin-up 0..255 (slow..fast), refire ticks Q4 remainder
+} Actor;
+
+typedef struct { s32 x, y, z, vx, vy, vz; u8 type, owner, target, bounces; s16 life; } Proj;
+typedef struct { s32 x, y, z; u8 type, frame, timer, active; } Fx;
+typedef struct { s32 x, y, z; u8 kind, present, dynamic; s16 timer, respawn, mag, reserve; } Pickup;
+typedef struct { s16 forward, strafe, turn, pitch_d; u8 fire, fire_hit, jump, swap, grenade, pickup, melee, reload, nosmart; } Cmd;
+
+static Actor act[MAX_ACTORS];
+EWRAM_BSS static u16 bot_path[MAX_ACTORS][24];   // planned nav nodes (EWRAM: IWRAM is full)
+#define APATH(a) bot_path[(a) - act]
+static int nact;
+EWRAM_BSS static Proj proj[MAX_PROJ];         // EWRAM: IWRAM is full (renderer + mixer)
+EWRAM_BSS static Fx fx[MAX_FX];          // EWRAM: IWRAM is down to ~2.8 KB of stack
+EWRAM_BSS static Pickup pick[MAX_PICKUPS];
+static int npick;
+static u32 tick;
+static int game_over, game_over_t, paused, pause_sel, quit_to_menu, restart;
+static char msg[2][32]; static s16 msg_t[2];
+static Camera camera;
+LinkMatch link_match;
+volatile u16 match_running;                  // harness: 1 while match_run is in its loop
+static const char *wait_name;                // lockstep: "WAITING FOR <name>" overlay
+static int nhumans = 1, local_player;        // humans are actors 0..nhumans-1, bots after them
+static int det;                              // lockstep or replay: local-only code must not touch sim state
+static int lockstep;                         // link match (or the loopback test)
+// Bots get call signs (their slot); humans their profile name (exchanged in
+// the System Link lobby; PLAYER n until it arrives).
+static const char *const bot_names[MAX_ACTORS] = { "VIPER", "HAVOC", "RAZOR", "ONYX" };
+EWRAM_BSS static char human_name[MAX_ACTORS][12];
+static const char *display_name(int i) { return i < nhumans ? human_name[i] : bot_names[i]; }
+static const char *actor_name(int i) { return i == local_player ? "YOU" : display_name(i); }
+static u8 actor_col[MAX_ACTORS];             // armour colour index per actor (match_run), for the kill feed
+static u8 human_id[MAX_ACTORS];              // link id per human slot (lockstep)
+static int legacy_auto;                      // this tick: the solo benchmark drives the local player with the bot brain
+#define LOCAL(a) ((a) == &act[local_player])   // sounds, messages and HUD of this console only
+static u32 frames, fps_vb;
+
+static inline s32 x8(const Actor *a) { return a->x >> 4; }
+static inline s32 y8(const Actor *a) { return a->y >> 4; }
+static inline s32 z8(const Actor *a) { return a->z >> 4; }
+static s32 dist8(s32 dx, s32 dy, s32 dz) { return (s32)isqrt((u32)(dx * dx + dy * dy + dz * dz)); }
+// tan(pitch) in Q12: the vertical aim slope of the look direction.
+static s32 pitch_slope(const Actor *a) { return a->pitch ? (fsin((u16)a->pitch) << 12) / fcos((u16)a->pitch) : 0; }
+// Humans aim with the assist model; bots (and the solo benchmark's bot-driven
+// player) keep their difficulty model, unchanged.
+static inline int human_aim(const Actor *a) { return !a->is_bot && !(legacy_auto && a == &act[local_player]); }
+
+// Aim assist levels (humans). cone / mag: scale of the weapon's autoaim cone
+// and bullet magnetism (Q8, NORMAL = the bots' values); slow: turn rate while
+// the reticle is on an enemy (aim slowdown, Q8); track: share of a strafing
+// target's angular speed added to the turn (rotational tracking, Q8).
+typedef struct { u16 cone, mag, slow, track; } AssistLv;
+static const AssistLv assist_lv[ASSIST_LEVELS] = {
+    {   0,   0, 256,   0 },        // OFF: nothing (auto vertical aim is its own toggle)
+    { 160, 170, 179,   0 },        // LOW
+    { 256, 256, 154,   0 },        // NORMAL
+    { 352, 290, 128, 110 },        // HIGH (default): generous
+    { 448, 320, 102, 180 },        // MAX
+};
+
+// ---- rumble (local console only; written by the sim like sounds, never read by it)
+static u8 rumble_t;                          // ticks left on the current pulse
+static void rumble_pulse(int ticks) { if (ticks > rumble_t) rumble_t = ticks > 20 ? 20 : ticks; }
+
+static void message(const char *a, const char *b) {
+    char *m = msg[0];
+    for (int i = 0; i < 31; i++) msg[1][i] = msg[0][i];
+    msg_t[1] = msg_t[0];
+    int n = 0;
+    while (*a && n < 30) m[n++] = *a++;
+    while (*b && n < 30) m[n++] = *b++;
+    m[n] = 0;
+    msg_t[0] = 75;
+}
+
+static s32 player_dist8(s32 x, s32 y, s32 z) {
+    Actor *p = &act[local_player];
+    return dist8(x - x8(p), y - y8(p), z - z8(p));
+}
+
+// Baked Halo sound events (tools/bake/audio); fall back to PSG inside sfx().
+void sfx_event(int event, s32 dist_q8, int prio);
+static void actor_sound(const Actor *a, int ev, int prio) { if (ev >= 0) sfx_event(ev, player_dist8(x8(a), y8(a), z8(a)), prio); }
+// A baked event, or its stand-in while that sample is not baked yet (length 0).
+static int ev_or(int ev, int alt) { return ev >= 0 && ev < SFX_EVENTS && sfx_len[ev] ? ev : alt; }
+static int weapon_reload_ev(int w) { return ev_or(wdefs[w].reload_ev, wdefs[w].reload_alt); }
+static int overheat_ev(int w) {
+    return w == W_PPISTOL ? EV_OVERHEAT_PLASMA_PISTOL : w == W_FUELROD ? ev_or(EV_OVERHEAT_FUEL_ROD, EV_OVERHEAT) : EV_OVERHEAT;
+}
+static int next_splash_ev = EV_EXPLODE_ROCKET;   // set by the caller before splash()
+static int next_splash_fx = FX_EXPLODE;
+static s8 next_splash_icon = -1;             // kill-feed icon for the next splash (-1: the owner's weapon)
+
+// ---------------------------------------------------------------- render-only visuals
+// Fire frames, muzzle flashes and hitscan tracers. The sim writes these (and
+// ages them per tick) but never reads them back; they are not hashed and use
+// no rng(), so they cannot change a lockstep or replay result.
+typedef struct { u8 flash, fire, melee, seq, seen, prev, hit, hit_os; } ActorVis;   // hit: shield flare ticks (hit_os: overshield)
+EWRAM_BSS static ActorVis avis[MAX_ACTORS];
+// Ticks the viewmodel fire frame / muzzle flash shows per shot: shorter than
+// the weapon's refire time, so semi-automatics return to idle between shots.
+static const u8 fire_vis_ticks[NUM_W] = { 2, 1, 4, 5, 2, 2, 4, 3, 5, 1 };
+static void shot_visual(const Actor *a, int ticks) {
+    ActorVis *v = &avis[a - act];
+    v->flash = ticks; v->fire = ticks < 3 ? 3 : ticks; v->seq++;
+}
+static void melee_visual(const Actor *a) { ActorVis *v = &avis[a - act]; v->melee = 6; v->fire = 6; }
+
+// Hitscan tracers: muzzle -> hit point. Bullets and pellets show their last
+// tick of travel (TR_SPEED) as a motion-blurred streak. The sniper's smoke
+// ribbon (its own pool of 3) spans the whole path and lingers RIBBON_LIFE
+// ticks: warm white, then grey smoke, thinning, widening and drifting up.
+// Each is kept until it has been drawn at least once.
+#define MAX_TRACERS 16
+#define MAX_RIBBONS 3
+#define RIBBON_LIFE 40              // 1.33 s
+#define TR_SPEED    (7 * 256)       // Q8 per tick
+enum { TR_BULLET, TR_SNIPER };
+typedef struct { s32 x0, y0, z0, x1, y1, z1; u16 len; u8 style, kind, age, life, drawn; } Tracer;
+EWRAM_BSS static Tracer trc[MAX_TRACERS];
+EWRAM_BSS static Tracer rib[MAX_RIBBONS];
+static void spawn_tracer(const Actor *a, s32 x1, s32 y1, s32 z1, int style, int kind) {
+    Tracer *pool = kind == TR_SNIPER ? rib : trc;
+    int np = kind == TR_SNIPER ? MAX_RIBBONS : MAX_TRACERS;
+    Tracer *t = &pool[0];
+    for (int i = 0; i < np; i++) {
+        if (!pool[i].life) { t = &pool[i]; break; }
+        if (pool[i].age > t->age) t = &pool[i];          // all busy: replace the oldest
+    }
+    // Muzzle: this console's player fires from below-right of the eye (the
+    // viewmodel's barrel); everyone else from the soldier sprite's gun.
+    s32 fs = fsin(a->yaw), fc = fcos(a->yaw), f, r, y;
+    if (LOCAL(a)) { f = 115; r = 41; y = (a->crouch ? 100 : EYE8) - 36; }
+    else { f = 95; r = 30; y = 118; }
+    t->x0 = x8(a) + ((fs * f + fc * r) >> 14); t->z0 = z8(a) + ((fc * f - fs * r) >> 14); t->y0 = y8(a) + y;
+    t->x1 = x1; t->y1 = y1; t->z1 = z1;
+    s32 dx = x1 - t->x0, dy = y1 - t->y0, dz = z1 - t->z0;
+    u32 len = isqrt((u32)(dx * dx + dy * dy + dz * dz));
+    t->len = len > 65535 ? 65535 : len ? len : 1;
+    t->style = style; t->kind = kind; t->age = 0; t->drawn = 0;
+    t->life = kind == TR_SNIPER ? RIBBON_LIFE : t->len <= TR_SPEED ? 2 : (t->len + TR_SPEED - 1) / TR_SPEED;
+}
+
+// ---------------------------------------------------------------- effects
+static void spawn_fx(s32 x, s32 y, s32 z, int type) {
+    for (int i = 0; i < MAX_FX; i++) if (!fx[i].active) {
+        fx[i] = (Fx){ x, y, z, type, 0, 0, 1 };
+        return;
+    }
+}
+
+// ---------------------------------------------------------------- impact decals and debris
+// Render-only, like the tracers: impacts spawn them from the sim but nothing
+// reads them back, they are not hashed and use no rng(). Decals sit on the hit
+// surface (decals.json kinds, lifetimes, 3 fade steps, plasma hot -> cool);
+// debris are impacts.json sequences chosen by hit class and surface. Battle
+// Creek has no collision materials: steep faces count as stone, the rest as
+// dirt, and anything in the creek below the water line as water (splash only).
+#define MAX_DECALS 24               // bullet holes, burns, chars
+#define MAX_SCORCH 6                // explosion scorches: a pool of their own, or AR fire would evict them at once
+typedef struct { s16 x, y, z; s8 nx, ny, nz; u8 kind; u16 age; } Decal;   // Q8 surface point, normal Q7, kind 255 = free
+EWRAM_BSS static Decal decals[MAX_DECALS + MAX_SCORCH];
+EWRAM_BSS static u8 decal_next[2];
+EWRAM_BSS static s16 water_box[5];  // creek water: top y, x0, x1, z0, z1 (Q8; from the water material at match start)
+volatile u16 dbg_no_decals;         // harness A/B (decaltest): skip drawing decals
+enum { HC_BULLET, HC_PLASMA, HC_PP, HC_OVERCHARGE, HC_NEEDLE, HC_FLAME };
+
+static void water_scan(void) {
+    s16 *w = water_box;
+    w[0] = -32768; w[1] = w[3] = 32767; w[2] = w[4] = -32768;
+    if (!WORLD_WATER_FRAMES) return;
+    for (int t = 0; t < WORLD_TRIS; t++) {
+        const s16 *tr = &world_tris[t * 10];
+        if ((tr[3] & 0xFF) != WORLD_WATER_MAT) continue;
+        for (int k = 0; k < 3; k++) {
+            const s16 *v = &world_verts[tr[k] * 3];
+            if (v[1] > w[0]) w[0] = v[1];
+            if (v[0] < w[1]) w[1] = v[0];
+            if (v[0] > w[2]) w[2] = v[0];
+            if (v[2] < w[3]) w[3] = v[2];
+            if (v[2] > w[4]) w[4] = v[2];
+        }
+    }
+}
+static int in_water(s32 x, s32 y, s32 z) {
+    const s16 *w = water_box;
+    return y <= w[0] + 8 && x >= w[1] && x <= w[2] && z >= w[3] && z <= w[4];
+}
+
+static void spawn_decal(s32 x, s32 y, s32 z, const V3 *n, int kind) {
+    int scorch = kind == DC_EXPLOSION || kind == DC_FUELROD || kind == DC_PNADE;
+    int i = scorch ? MAX_DECALS + decal_next[1] : decal_next[0];
+    if (scorch) decal_next[1] = (decal_next[1] + 1) % MAX_SCORCH;
+    else decal_next[0] = (decal_next[0] + 1) % MAX_DECALS;
+    decals[i] = (Decal){ x, y, z, n->x >> 5, n->y >> 5, n->z >> 5, kind, 0 };
+}
+
+static inline void spawn_imp(s32 x, s32 y, s32 z, int seq) { spawn_fx(x, y, z, FX_IMP + seq); }
+
+// A shot meets the world at (x, y, z) with surface normal n (Q12): debris and a decal.
+static void impact(s32 x, s32 y, s32 z, const V3 *n, int hc) {
+    if (in_water(x, y, z)) {                        // creek: splash on the water line, no decal
+        s32 wy = water_box[0];
+        spawn_imp(x, wy, z, hc == HC_BULLET ? IM_WATER_SPLASH : IM_WATER_RIPPLE);
+        if (hc == HC_BULLET) spawn_imp(x, wy, z, IM_WATER_RIPPLE);
+        return;
+    }
+    int steep = n->y < 2048;                        // walls, cliffs, trunks: stone; floors: dirt
+    static const u8 seq_dirt[6] = { IM_DIRT_PUFF, IM_PLASMA_SPLASH, IM_PP_IMPACT, IM_OVERCHARGE_IMPACT, IM_DIRT_PUFF, 255 };
+    static const u8 seq_stone[6] = { IM_BULLET_SPARKS, IM_PLASMA_SPLASH, IM_PP_IMPACT, IM_OVERCHARGE_IMPACT, IM_BULLET_DUST, 255 };
+    static const u8 dk[6] = { 0, DC_PLASMA, DC_PLASMA_GREEN, DC_OVERCHARGE, DC_NEEDLE, DC_FLAME };
+    int sq = steep ? seq_stone[hc] : seq_dirt[hc];
+    if (sq != 255) spawn_imp(x, y, z, sq);
+    spawn_decal(x, y, z, n, hc == HC_BULLET ? (steep ? DC_BULLET_STONE : DC_BULLET_DIRT) : dk[hc]);
+}
+
+// Explosion on or near the ground: a scorch on the floor below (within 1 unit), dust and clods.
+static void blast_marks(s32 x, s32 y, s32 z, int kind, int column) {
+    s32 fy; s16 ny;
+    if (in_water(x, y, z)) { spawn_imp(x, water_box[0], z, IM_WATER_SPLASH); return; }
+    if (!col_floor(x, y + 32, z, &fy, &ny) || fy < y - 384) return;   // airbursts above 1.5 units leave no mark
+    V3 up = { 0, 4096, 0 };
+    spawn_decal(x, fy, z, &up, kind);
+    if (column) { spawn_fx(x, fy, z, FX_COLUMN); spawn_fx(x, fy, z, FX_CLODS); }
+    else spawn_imp(x, fy, z, IM_GRENADE_DUST);
+}
+
+// ---------------------------------------------------------------- spawning
+static u8 loadout[2] = { W_AR, W_PISTOL };    // latched per match (Quick Battle STARTING WEAPONS; link: default)
+static void give_loadout(Actor *a) {
+    for (int s = 0; s < 2; s++) {
+        int w = loadout[s];
+        a->weapon[s] = w < NUM_W ? w : W_NONE;
+        a->mag[s] = w < NUM_W ? wdefs[w].mag : 0;
+        a->reserve[s] = w < NUM_W && !wdefs[w].energy ? wdefs[w].start_reserve : 0;
+        a->heat[s] = 0;
+    }
+    a->cur = 0; a->frags = 2; a->plasmas = 0;
+}
+
+static void spawn_actor(Actor *a) {
+    int best = 0; s32 bestd = -1;
+    for (int k = 0; k < 12; k++) {
+        int s = rng_range(WORLD_SPAWNS);
+        const s16 *sp = &world_spawns[s * 4];
+        s32 mind = 0x7FFFFFFF;
+        for (int j = 0; j < nact; j++) {
+            Actor *o = &act[j];
+            if (o == a || !o->alive) continue;
+            s32 d = dist8(sp[0] - x8(o), sp[1] - y8(o), sp[2] - z8(o));
+            if (d < mind) mind = d;
+        }
+        if (mind > bestd) { bestd = mind; best = s; }
+    }
+    const s16 *sp = &world_spawns[best * 4];
+    a->x = sp[0] << 4; a->y = sp[1] << 4; a->z = sp[2] << 4;
+    a->vx = a->vy = a->vz = 0;
+    a->yaw = sp[3]; a->pitch = 0;
+    a->shield = SHIELD_MAX; a->health = HEALTH_MAX; a->overshield = 0;
+    a->alive = 1; a->on_ground = 0; a->camo = 0; a->camo_reveal = 0; a->os_charge = 0;
+    a->charge = 0; a->burn = 0; a->overheat = 0; a->flaming = 0;
+    a->crouch = 0; a->zoom = 0; a->flashlight = 0;
+    a->cooldown = 10; a->reload = 0; a->shield_delay = 0; a->fire_anim = 0;
+    avis[a - act].flash = avis[a - act].fire = avis[a - act].melee = 0;
+    a->needles_stuck = 0;   // embedded needles die with the old body (update_projectiles)
+    a->target = -1; a->path_len = 0; a->goal_t = 0; a->react = 0;
+    give_loadout(a);
+}
+
+// ---------------------------------------------------------------- damage
+static void drop_weapon(Actor *a) {
+    int w = a->weapon[a->cur];
+    if (w == W_NONE) return;
+    int slot = -1;
+    for (int i = WORLD_PICKUPS; i < npick; i++) if (!pick[i].present) { slot = i; break; }   // reuse a spent drop
+    if (slot < 0) { if (npick >= MAX_PICKUPS) return; slot = npick++; }
+    Pickup *p = &pick[slot];
+    *p = (Pickup){ x8(a), y8(a), z8(a), w, 1, 1, 900, 0, a->mag[a->cur], a->reserve[a->cur] };
+}
+
+static void check_score(void);
+
+// Where the current damage comes from (wall audit) and which kill-feed icon it
+// earns: dmg_icon -1 = the attacker's weapon; set by the source before damage().
+enum { DK_NONE, DK_HITSCAN, DK_PELLET, DK_MELEE, DK_SPLASH, DK_PROJ, DK_FLAME };
+static V3 dmg_from, dmg_at; static u8 dmg_kind, dmg_at_ok; static s8 dmg_icon, dmg_head;   // dmg_at: a hitscan's exact hit point (wall audit)
+static inline void dmg_src(s32 x, s32 y, s32 z, int kind) { dmg_from.x = x; dmg_from.y = y; dmg_from.z = z; dmg_kind = kind; dmg_icon = -1; dmg_at_ok = 0; }
+
+// MCC-style kill feed (presentation only: written by the sim, never read by it).
+typedef struct { u8 killer, victim, icon, head; u32 tick; } FeedLine;
+EWRAM_BSS static FeedLine feed[4]; static u8 nfeed;
+static const char *medal_txt; static u32 medal_tick;
+static void feed_push(int killer, int victim, int icon, int head) {
+    if (nfeed == 4) { for (int i = 0; i < 3; i++) feed[i] = feed[i + 1]; nfeed = 3; }
+    feed[nfeed++] = (FeedLine){ killer, victim, icon, head, tick };
+}
+
+static void kill_actor(Actor *v, int attacker) {
+    if (!v->alive) return;
+    v->alive = 0; v->respawn = RESPAWN_TICKS; v->deaths++; v->spree = 0;
+    drop_weapon(v);
+    int vi = v - act;
+    sfx(SFX_DIE, player_dist8(x8(v), y8(v), z8(v)));
+    if (attacker == vi || attacker < 0) {
+        if (setup.suicide_penalty) v->kills--;      // CE Slayer: a suicide or fall costs a kill (setting; agreed in link SETTINGS)
+        feed_push(255, vi, attacker < 0 ? ICON_KILL_FALL : dmg_icon == ICON_KILL_FRAG || dmg_icon == ICON_KILL_PLASMA_STICK ? dmg_icon : ICON_KILL_SUICIDE, 0);
+    } else {
+        Actor *ka = &act[attacker];
+        int icon = dmg_kind == DK_MELEE ? ICON_KILL_MELEE : dmg_icon >= 0 ? dmg_icon : ka->weapon[ka->cur] < NUM_W ? ka->weapon[ka->cur] : ICON_KILL_EXPLOSION;
+        feed_push(attacker, vi, icon, dmg_head);
+        act[attacker].kills++;
+        Actor *k = &act[attacker];
+        k->multi = (tick - k->last_kill <= 120) ? k->multi + 1 : 1;     // 4 s chain, as in CE
+        k->last_kill = tick; k->spree++;
+        if (attacker == local_player) {
+            int ev = k->multi == 2 ? EV_ANN_DOUBLE_KILL : k->multi == 3 ? EV_ANN_TRIPLE_KILL : k->multi >= 4 ? EV_ANN_KILLTACULAR :
+                     k->spree == 5 ? EV_ANN_KILLING_SPREE : k->spree == 10 ? EV_ANN_RUNNING_RIOT : -1;
+            if (ev >= 0) sfx_event(ev, 0, 4);
+            const char *m = k->multi == 2 ? "DOUBLE KILL" : k->multi == 3 ? "TRIPLE KILL" : k->multi >= 4 ? "KILLTACULAR" :
+                            k->spree == 5 ? "KILLING SPREE" : k->spree == 10 ? "RUNNING RIOT" : 0;
+            if (m) { medal_txt = m; medal_tick = tick; }
+        }
+    }
+    check_score();
+}
+
+// ---- wall-hit audit (harness: walltest). Every damage source sets where the
+// hit comes from (an eye, a blast point, a projectile) before damage(). With
+// dbg_walltest set, damage() recasts line of sight from there to the victim
+// at three heights (above the step, chest, head); if all three are blocked
+// the hit went through a wall and is logged. Debug only: no sim effect.
+volatile u16 dbg_walltest;        // harness: 1 = audit every damaging hit
+volatile u16 dbg_wallhits;        // hits whose source could not see the victim at all
+typedef struct { u8 kind, attacker, victim, weapon; s16 fx, fy, fz, vx, vy, vz, amount; u16 tick; } WallHit;
+EWRAM_BSS WallHit dbg_wallhit_log[16];
+static void wall_audit(const Actor *v, int attacker, int amount) {
+    if (!dbg_walltest || dmg_kind == DK_NONE || attacker < 0) return;
+    static const s16 hts[3] = { 90, 130, 165 };    // Q8 above the feet: above STEP, chest, head
+    s32 dx = x8(v) - dmg_from.x, dz = z8(v) - dmg_from.z;
+    s32 len = (s32)isqrt((u32)(dx * dx + dz * dz));
+    s32 sx = len ? -dz * RADIUS8 / len : 0, sz = len ? dx * RADIUS8 / len : 0;   // body edge, across the line of fire
+    if (dmg_at_ok && col_los(&dmg_from, &dmg_at)) return;   // a hitscan's own line was clear (e.g. a shin hit under a ledge)
+    for (int k = 0; k < 3; k++)
+        for (int e = -1; e <= 1; e++) {
+            V3 q = { x8(v) + sx * e, y8(v) + hts[k], z8(v) + sz * e };
+            if (col_los(&dmg_from, &q)) return;
+        }
+    WallHit *w = &dbg_wallhit_log[dbg_wallhits & 15];
+    const Actor *a = &act[attacker];
+    *w = (WallHit){ dmg_kind, attacker, v - act, a->weapon[a->cur], dmg_from.x, dmg_from.y, dmg_from.z, x8(v), y8(v), z8(v), amount, tick };
+    dbg_wallhits++;
+}
+
+// Active camo (CE weapon tags, tools/cook_tuning.py): each shot reveals the
+// shooter by the weapon's "ding", a hit by the attacker weapon's "active camo
+// damage", a melee or a throw fully; it regrows at the held weapon's rate per
+// tick (about 1-2 s from fully revealed). Sim state: bots read it.
+static inline void camo_break(Actor *a, int q8) { if (a->camo) { int r = a->camo_reveal + q8; a->camo_reveal = r > 256 ? 256 : r; } }
+// Visibility 0 (fully refracted) .. 256 (fully visible); the last CAMO_FADE ticks fade the camo out.
+static int camo_vis(const Actor *a) {
+    if (!a->camo) return 256;
+    int e = a->camo < CAMO_FADE ? (CAMO_FADE - a->camo) * 256 / CAMO_FADE : 0;
+    return a->camo_reveal > e ? a->camo_reveal : e;
+}
+
+static void damage(Actor *v, int attacker, int amount, int smul, int hmul, int head) {
+    if (!v->alive || amount <= 0) return;
+    wall_audit(v, attacker, amount);
+    if (LOCAL(v)) rumble_pulse(2 + amount / 25);
+    dmg_head = head != 0;
+    v->shield_delay = 150;
+    v->last_attacker = attacker;
+    v->zoom = 0;
+    if (v->camo) {
+        int aw = attacker >= 0 ? act[attacker].weapon[act[attacker].cur] : W_NONE;
+        camo_break(v, (dmg_kind == DK_HITSCAN || dmg_kind == DK_PELLET || dmg_kind == DK_PROJ || dmg_kind == DK_FLAME) && aw < NUM_W ? tune_camo_hit[aw] : 256);
+    }
+    if (v->shield > 0 || v->overshield > 0) { ActorVis *hv = &avis[v - act]; hv->hit = 8; hv->hit_os = v->overshield > 0; }   // render-only flare
+    if (head == 2) { kill_actor(v, attacker); return; }         // sniper headshot
+    if (v->overshield > 0) {
+        int sd = amount * smul / 4;
+        if (sd <= v->overshield) { v->overshield -= sd; return; }
+        amount = (sd - v->overshield) * 4 / smul; v->overshield = 0;
+    }
+    if (v->shield > 0) {
+        int sd = amount * smul / 4;
+        if (sd < v->shield) { v->shield -= sd; if (LOCAL(v)) sfx_event(EV_SHIELD_HIT, 0, 2); return; }
+        amount = (sd - v->shield) * 4 / smul; v->shield = 0;
+        if (LOCAL(v)) sfx(SFX_SHIELD, 0);
+    }
+    int hd = amount * hmul / 4;
+    if (head == 1) hd *= 3;
+    v->health -= hd;
+    if (v->health <= 0) kill_actor(v, attacker);
+}
+
+// Overcharged plasma pistol bolt: drains shields (and overshield) entirely;
+// an unshielded target takes a solid hit to health instead.
+static void strip_shields(Actor *v, int attacker) {
+    if (!v->alive) return;
+    if (v->shield > 0 || v->overshield > 0) {
+        v->shield = 0; v->overshield = 0; v->os_charge = 0; v->shield_delay = 150; v->last_attacker = attacker; v->zoom = 0;
+        camo_break(v, 256);
+        if (LOCAL(v)) sfx(SFX_SHIELD, 0);
+    } else damage(v, attacker, 50, 4, 4, 0);
+}
+
+static void splash_ex(s32 x, s32 y, s32 z, int owner, int hi, int lo, s32 core8, s32 radius8);
+static void splash(s32 x, s32 y, s32 z, int owner, int dmg, s32 radius8) { splash_ex(x, y, z, owner, dmg, 0, 0, radius8); }
+// Area damage: hi within core8, falling linearly to lo at radius8 (CE damage
+// upper bound at the AOE core radius to the lower bound at radius[1]).
+static void splash_ex(s32 x, s32 y, s32 z, int owner, int hi, int lo, s32 core8, s32 radius8) {
+    spawn_fx(x, y, z, next_splash_fx);
+    s32 pd = player_dist8(x, y, z);
+    sfx_event(next_splash_ev, pd, 3);
+    if (pd < 5 * 256 && act[local_player].alive) rumble_pulse(8 - (pd >> 7) / 2);   // nearby blast: up to 8 ticks
+    next_splash_ev = EV_EXPLODE_ROCKET; next_splash_fx = FX_EXPLODE;
+    s8 icon = next_splash_icon; next_splash_icon = -1;
+    for (int i = 0; i < nact; i++) {
+        Actor *a = &act[i];
+        if (!a->alive) continue;
+        s32 d = dist8(x8(a) - x, y8(a) + 90 - y, z8(a) - z);
+        if (d >= radius8) continue;
+        V3 p = { x, y, z }, q = { x8(a), y8(a) + 90, z8(a) };
+        if (!col_los(&p, &q)) continue;
+        dmg_src(x, y, z, DK_SPLASH); dmg_icon = icon;
+        damage(a, owner, d <= core8 ? hi : hi - (hi - lo) * (d - core8) / (radius8 - core8), 4, 4, 0);
+        // knockback
+        s32 dx = x8(a) - x, dz = z8(a) - z;
+        a->vx += dx * 3; a->vz += dz * 3; a->vy += 120;
+        s32 sp = (a->vx < 0 ? -a->vx : a->vx) + (a->vz < 0 ? -a->vz : a->vz);   // L1 speed cap: 0.25 units/tick
+        if (sp > 1024) { a->vx = a->vx * 1024 / sp; a->vz = a->vz * 1024 / sp; }
+    }
+}
+
+// ---------------------------------------------------------------- weapons
+// Eye-to-chest line of sight per (viewer, target), reused for LOS_TICKS ticks.
+// Perception and autoaim both ask every few ticks; the hitscan ray itself is
+// always cast fresh, so a stale entry can only bend autoaim, never pass walls.
+#define LOS_TICKS 5             // perception (every 4 ticks) reuses aim checks and every other own check
+static u32 los_tick[MAX_ACTORS][MAX_ACTORS];
+static u8 los_ok[MAX_ACTORS][MAX_ACTORS];
+
+// store = 0: read-only probe for local HUD code. In lockstep a cache entry
+// filled at a frame-dependent moment would change later sim results.
+static int actor_los(const Actor *a, const Actor *t, int store) {
+    int i = a - act, j = t - act;
+    if (los_tick[i][j] && tick - los_tick[i][j] < LOS_TICKS) return los_ok[i][j];
+    V3 p = { x8(a), y8(a) + EYE8, z8(a) }, q = { x8(t), y8(t) + 130, z8(t) };
+    int ok = col_los(&p, &q);
+    if (!store) return ok;
+    los_ok[i][j] = ok;
+    los_tick[i][j] = tick ? tick : 1;
+    return ok;
+}
+
+static int find_aim_target(Actor *a, u16 cone, s32 range8, s32 *out_slope, int store) {
+    int best = -1; s32 bestang = cone;
+    s32 ex = x8(a), ey = y8(a) + EYE8, ez = z8(a);
+    for (int i = 0; i < nact; i++) {
+        Actor *t = &act[i];
+        if (t == a || !t->alive) continue;
+        s32 dx = x8(t) - ex, dz = z8(t) - ez, dy = y8(t) + 100 - ey;
+        s32 d = (s32)isqrt((u32)(dx * dx + dz * dz));
+        if (d > range8 || d < 8) continue;
+        s16 ang = (s16)(fatan2(dx, dz) - a->yaw);
+        s32 aa = ang < 0 ? -ang : ang;
+        // wider cone up close so strafing targets stay catchable
+        s32 c = cone + (d < 768 ? (768 - d) * 2 : 0);
+        if (aa >= c || aa >= bestang + (d < 768 ? 768 : 0)) continue;
+        if (!actor_los(a, t, store)) continue;
+        best = i; bestang = aa;
+        *out_slope = (dy << 12) / (d ? d : 1);
+    }
+    return best;
+}
+
+// Humans: the cone and its close-range widening scale with the assist level.
+// With auto vertical aim, a target in the yaw cone gives the shot its slope,
+// and so does one whose body is on the aim line (even with assist off).
+// Without it the player aims vertically: the cone is 3D around the pitch.
+// in_cone: inside the (scaled) cone, so magnetism and homing apply.
+static int find_aim_target_h(Actor *a, u16 cone, s32 range8, s32 *out_slope, int *in_cone, int store) {
+    const AssistLv *L = &assist_lv[a->assist];
+    int best = -1; s32 bestang = 0x7FFFFFFF;
+    s32 ex = x8(a), ey = y8(a) + EYE8, ez = z8(a);
+    s32 ps = pitch_slope(a);
+    for (int i = 0; i < nact; i++) {
+        Actor *t = &act[i];
+        if (t == a || !t->alive) continue;
+        s32 dx = x8(t) - ex, dz = z8(t) - ez, dy = y8(t) + 100 - ey;
+        s32 d = (s32)isqrt((u32)(dx * dx + dz * dz));
+        if (d > range8 || d < 8) continue;
+        s16 ang = (s16)(fatan2(dx, dz) - a->yaw);
+        s32 aa = ang < 0 ? -ang : ang;
+        s32 c = ((cone + (d < 768 ? (768 - d) * 2 : 0)) * L->cone) >> 8;
+        s32 body = RADIUS8 * 10430 / d;              // half the body width as a binary angle
+        int in = aa < c;
+        if (!in && !(a->auto_pitch && aa < body)) continue;
+        if (aa >= bestang) continue;
+        s32 sl = (dy << 12) / d;
+        if (!a->auto_pitch) {
+            if (!in) continue;
+            s32 dv = sl - ps; if (dv < 0) dv = -dv;
+            if (dv > ((c * 100) >> 8) + (90 << 12) / d) continue;   // cone (as a slope) + half the body height
+        }
+        if (!actor_los(a, t, store)) continue;
+        best = i; bestang = aa; *out_slope = sl; *in_cone = in;
+    }
+    return best;
+}
+
+// Shot direction after aim assist: yaw (pulled by num/den of the angle to the
+// target: the weapon's magnetism) and slope (Q12). Bots keep the original
+// model exactly; humans scale it by their assist level, and their slope is the
+// look pitch unless auto vertical aim (or magnetism, with it off) bends it.
+static int aim_shot(Actor *a, u16 cone, s32 range8, int num, int den, u16 *yaw, s32 *slope) {
+    *yaw = a->yaw; *slope = 0;
+    if (!human_aim(a)) {
+        int t = find_aim_target(a, cone, range8, slope, 1);
+        if (t >= 0 && num) {
+            s32 dx = x8(&act[t]) - x8(a), dz = z8(&act[t]) - z8(a);
+            s16 ang = (s16)(fatan2(dx, dz) - *yaw);
+            *yaw += ang * num / den;
+        }
+        return t;
+    }
+    const AssistLv *L = &assist_lv[a->assist];
+    s32 ps = pitch_slope(a), ts = 0; int in = 0;
+    *slope = ps;
+    int t = find_aim_target_h(a, cone, range8, &ts, &in, 1);
+    if (t < 0) return -1;
+    s32 pull = in ? num * L->mag / den : 0;          // Q8
+    if (pull) {
+        s32 dx = x8(&act[t]) - x8(a), dz = z8(&act[t]) - z8(a);
+        s16 ang = (s16)(fatan2(dx, dz) - *yaw);
+        *yaw += (ang * pull) / 256;
+    }
+    *slope = a->auto_pitch ? ts : ps + ((ts - ps) * pull) / 256;
+    return t;
+}
+
+// Rumble pulse per shot (ticks): heavy weapons kick longer.
+static const u8 fire_rumble[NUM_W] = { 2, 1, 4, 6, 1, 1, 5, 1, 5, 1 };
+
+// Firing error (tag error angle, half-cone): min..max by the actor's bloom.
+static s16 fire_error(const Actor *a, int w) {
+    const u16 *e = tune_err[w];
+    s32 sp = e[0] + (((e[1] - e[0]) * a->bloom) >> 8);
+    return sp ? (s16)(rng_range(sp * 2 + 1) - sp) : 0;
+}
+
+static void fire_hitscan(Actor *a, const WeaponDef *w) {
+    s32 slope;
+    u16 yaw;
+    aim_shot(a, w->autoaim, w->range8, 3, 4, &yaw, &slope);   // bullet magnetism: 3/4 of the way to the target
+    yaw += fire_error(a, w - wdefs);
+    s32 ex = x8(a), ey = y8(a) + EYE8, ez = z8(a);
+    s32 dx = (fsin(yaw) * w->range8) >> 14, dz = (fcos(yaw) * w->range8) >> 14;
+    s32 dy = (s32)(((long long)slope * w->range8) >> 12);
+    V3 eye = { ex, ey, ez }, end = { ex + dx, ey + dy, ez + dz }, hit;
+    V3 wn = { 0, 4096, 0 };
+    int wall = col_ray(&eye, &end, &hit, &wn);
+    if (wall) { dx = hit.x - ex; dy = hit.y - ey; dz = hit.z - ez; end = hit; }
+    // actors as vertical cylinders
+    s32 dd = dx * dx + dz * dz;
+    int victim = -1; s32 best_s = 1 << 12; s32 hy = 0;
+    for (int i = 0; i < nact; i++) {
+        Actor *v = &act[i];
+        if (v == a || !v->alive || dd == 0) continue;
+        s32 rx = x8(v) - ex, rz = z8(v) - ez;
+        s32 s = (s32)(((long long)(rx * dx + rz * dz) << 12) / dd);
+        if (s <= 0 || s > 4096) continue;
+        s32 px = ex + ((dx * s) >> 12) - x8(v), pz = ez + ((dz * s) >> 12) - z8(v);
+        if (px * px + pz * pz > (RADIUS8 + 12) * (RADIUS8 + 12)) continue;
+        s32 py = ey + ((dy * s) >> 12) - y8(v);
+        if (py < -10 || py > HEIGHT8 + 6) continue;
+        if (s < best_s) { best_s = s; victim = i; hy = py; }
+    }
+    {   // tracer to the hit (render-only)
+        s32 hx = end.x, hy2 = end.y, hz = end.z;
+        if (victim >= 0) { hx = ex + ((dx * best_s) >> 12); hy2 = ey + ((dy * best_s) >> 12); hz = ez + ((dz * best_s) >> 12); }
+        int st = w == &wdefs[W_SNIPER] ? ST_SNIPER : w == &wdefs[W_PISTOL] ? ST_PISTOL : ST_AR;
+        spawn_tracer(a, hx, hy2, hz, st, st == ST_SNIPER ? TR_SNIPER : TR_BULLET);
+    }
+    if (victim >= 0) {
+        Actor *v = &act[victim];
+        int head = 0;
+        if (hy > HEIGHT8 * 4 / 5 && w->head) head = (w->head == 2) ? 2 : (v->shield <= 0 ? 1 : 0);
+        dmg_src(ex, ey, ez, DK_HITSCAN);
+        dmg_at.x = ex + ((dx * best_s) >> 12); dmg_at.y = ey + ((dy * best_s) >> 12); dmg_at.z = ez + ((dz * best_s) >> 12); dmg_at_ok = 1;
+        damage(v, a - act, w->damage, w->shield_mul4, w->health_mul4, head);
+        spawn_fx(ex + ((dx * best_s) >> 12), ey + ((dy * best_s) >> 12), ez + ((dz * best_s) >> 12), v->shield > 0 ? FX_SHIELD : FX_SPARK);
+        if (victim == local_player || LOCAL(a)) sfx(SFX_HIT, 0);
+    } else {
+        if (wall) impact(end.x + (wn.x >> 8), end.y + (wn.y >> 8), end.z + (wn.z >> 8), &wn, HC_BULLET);
+        else spawn_fx(end.x, end.y, end.z, FX_SPARK);
+        sfx_event(EV_IMPACT_GROUND, player_dist8(end.x, end.y, end.z), 0);
+    }
+}
+
+static void fire_projectile_yaw(Actor *a, int type, s32 speed, s32 slope_q12, u16 yaw);
+static void fire_projectile(Actor *a, int type, s32 speed, s32 slope_q12) { fire_projectile_yaw(a, type, speed, slope_q12, a->yaw); }
+static void fire_projectile_yaw(Actor *a, int type, s32 speed, s32 slope_q12, u16 yaw) {
+    for (int i = 0; i < MAX_PROJ; i++) if (proj[i].type == P_NONE) {
+        Proj *p = &proj[i];
+        s32 sx = fsin(yaw), cz = fcos(yaw);
+        p->type = type; p->owner = a - act; p->bounces = 0; p->target = 255;
+        p->x = a->x + ((sx * 40) >> 10); p->z = a->z + ((cz * 40) >> 10);
+        p->y = a->y + ((EYE8 - 20) << 4);
+        p->vx = (sx * speed) >> 14; p->vz = (cz * speed) >> 14;
+        p->vy = (s32)(((long long)slope_q12 * speed) >> 12);
+        p->life = type == P_FRAG ? 60 : type == P_PNADE ? 75 : type == P_FLAME ? FLAME_LIFE : 150;
+        if (type == P_NEEDLE || type == P_PLASMA || type == P_PPBOLT || type == P_OVERCHARGE) {
+            // homing targets; the overcharged bolt locks on from a much wider cone (humans: scaled by assist)
+            u16 hc = type == P_OVERCHARGE ? 6000 : 2400;
+            s32 sl;
+            if (!human_aim(a)) {
+                int t = find_aim_target(a, hc, 30 * 256, &sl, 1);
+                if (t >= 0) { p->target = t; p->vy = (s32)(((long long)sl * speed) >> 12); }
+            } else {
+                int in = 0, t = find_aim_target_h(a, hc, 30 * 256, &sl, &in, 1);
+                if (t >= 0 && in) { p->target = t; if (a->auto_pitch) p->vy = (s32)(((long long)sl * speed) >> 12); }
+            }
+        }
+        return;
+    }
+}
+
+// Shotgun: 15 pellets in a wide cone. One wall ray along the aim line places
+// the impact; pellets are tested against the actors in clear line of sight
+// (one fresh LOS cast per candidate, not per pellet), damage falls off with
+// distance and each victim takes its pellets as one hit.
+static void fire_shotgun(Actor *a, const WeaponDef *w) {
+    s32 slope;
+    u16 yaw;
+    aim_shot(a, w->autoaim, w->range8, 1, 2, &yaw, &slope);
+    s32 ex = x8(a), ey = y8(a) + EYE8, ez = z8(a);
+    s32 cdx = (fsin(yaw) * w->range8) >> 14, cdz = (fcos(yaw) * w->range8) >> 14;
+    s32 cdy = (s32)(((long long)slope * w->range8) >> 12);
+    V3 eye = { ex, ey, ez }, end = { ex + cdx, ey + cdy, ez + cdz }, hit;
+    s32 wall = w->range8;                                    // distance to the wall on the aim line
+    V3 wn = { 0, 4096, 0 };
+    if (col_ray(&eye, &end, &hit, &wn)) {
+        wall = dist8(hit.x - ex, hit.y - ey, hit.z - ez);
+        spawn_fx(hit.x, hit.y, hit.z, FX_PELLET);
+        impact(hit.x + (wn.x >> 8), hit.y + (wn.y >> 8), hit.z + (wn.z >> 8), &wn, HC_BULLET);
+        sfx_event(EV_IMPACT_GROUND, player_dist8(hit.x, hit.y, hit.z), 0);
+    }
+    u8 cand[MAX_ACTORS]; int nc = 0;
+    for (int i = 0; i < nact; i++) {
+        Actor *v = &act[i];
+        if (v == a || !v->alive) continue;
+        s32 d = dist8(x8(v) - ex, y8(v) + 100 - ey, z8(v) - ez);
+        if (d > w->range8 + RADIUS8) continue;
+        V3 q = { x8(v), y8(v) + 100, z8(v) };
+        if (col_los(&eye, &q)) cand[nc++] = i;
+    }
+    s16 dmg[MAX_ACTORS] = { 0 };
+    for (int k = 0; k < 15; k++) {
+        u16 py = yaw + (s16)(rng_range(w->spread * 2) - w->spread);
+        s32 ps = slope + rng_range(1200) - 600;                // vertical spread (Q12 slope)
+        if ((k & 3) == 0) {                                     // pellet tracer to the wall distance (render-only)
+            s32 reach = wall < w->range8 ? wall : w->range8;
+            s32 tx = (fsin(py) * reach) >> 14, tz = (fcos(py) * reach) >> 14, ty = (s32)(((long long)ps * reach) >> 12);
+            spawn_tracer(a, ex + tx, ey + ty, ez + tz, ST_PELLET, TR_BULLET);
+        }
+        if (!nc) continue;
+        s32 dx = (fsin(py) * w->range8) >> 14, dz = (fcos(py) * w->range8) >> 14, dy = (s32)(((long long)ps * w->range8) >> 12);
+        s32 dd = dx * dx + dz * dz;
+        if (dd == 0) continue;
+        int victim = -1; s32 best_s = 1 << 12;
+        for (int c = 0; c < nc; c++) {
+            Actor *v = &act[cand[c]];
+            s32 rx = x8(v) - ex, rz = z8(v) - ez;
+            s32 sp = (s32)(((long long)(rx * dx + rz * dz) << 12) / dd);
+            if (sp <= 0 || sp > 4096) continue;
+            s32 qx = ex + ((dx * sp) >> 12) - x8(v), qz = ez + ((dz * sp) >> 12) - z8(v);
+            if (qx * qx + qz * qz > (RADIUS8 + 8) * (RADIUS8 + 8)) continue;
+            s32 qy = ey + ((dy * sp) >> 12) - y8(v);
+            if (qy < -10 || qy > HEIGHT8 + 6) continue;
+            if (sp < best_s) { best_s = sp; victim = cand[c]; }
+        }
+        if (victim < 0) continue;
+        s32 d = (w->range8 * best_s) >> 12;
+        if (d > wall + RADIUS8) continue;                     // behind the wall the aim line hit
+        // full damage to 0.8 units, then linear to nothing at the maximum range
+        s32 f = d <= 205 ? 256 : 256 * (w->range8 - d) / (w->range8 - 205);
+        dmg[victim] += (w->damage * f) >> 8;
+    }
+    for (int i = 0; i < nact; i++) if (dmg[i] > 0) {
+        Actor *v = &act[i];
+        dmg_src(ex, ey, ez, DK_PELLET);
+        damage(v, a - act, dmg[i], w->shield_mul4, w->health_mul4, 0);
+        spawn_fx(x8(v), y8(v) + 110, z8(v), v->shield > 0 ? FX_SHIELD : FX_PELLET);
+        if (i == local_player || LOCAL(a)) sfx(SFX_HIT, 0);
+    }
+}
+
+// Fuel rod: arcing rod. With an autoaim target the launch slope adds the drop.
+static void fire_fuel_rod(Actor *a, const WeaponDef *d) {
+    s32 slope; u16 yaw;
+    int t = aim_shot(a, d->autoaim, d->range8, 0, 1, &yaw, &slope);
+    if (t >= 0) {
+        s32 dx = x8(&act[t]) - x8(a), dz = z8(&act[t]) - z8(a);
+        s32 dist = (s32)isqrt((u32)(dx * dx + dz * dz));
+        s32 tt = dist / (FR_SPEED >> 4);                       // flight ticks
+        s32 drop8 = (FR_GRAVITY * tt * tt) >> 5;               // 0.5 g t^2, Q12 -> Q8
+        if (dist > 0) slope += (drop8 << 12) / dist;
+    }
+    fire_projectile(a, P_FUELROD, FR_SPEED, slope);
+}
+
+// Flamethrower: one particle per emission, a little random spread, rising.
+static void fire_flame(Actor *a) {
+    u16 yaw = a->yaw + (s16)(rng_range(900) - 450), ay;
+    s32 slope;
+    aim_shot(a, 1200, 3 * 256, 0, 1, &ay, &slope);
+    fire_projectile_yaw(a, P_FLAME, FLAME_SPEED, slope + rng_range(500) - 250, yaw);
+}
+
+// Plasma pistol overcharge, decided in the sim from how long fire has been
+// held (command word bit 8), never from a local timer: charged at PP_CHARGE_T
+// held ticks; while held it drains the battery and builds heat; releasing
+// fires the homing bolt and vents (overheat).
+static void pp_charge(Actor *a, const Cmd *c) {
+    int cur = a->cur;
+    if (a->overheat || a->reload > 0) { a->charge = 0; return; }
+    if (c->fire && a->mag[cur] > 0) {
+        if (a->charge < 1000) a->charge++;
+        if (a->charge > PP_CHARGE_T && (a->charge & 1)) {
+            a->mag[cur]--;
+            if (a->heat[cur] < 90) a->heat[cur]++;
+        }
+        return;
+    }
+    if (a->charge >= PP_CHARGE_T) {
+        a->mag[cur] -= a->mag[cur] < PP_OVER_COST ? a->mag[cur] : PP_OVER_COST;
+        fire_projectile(a, P_OVERCHARGE, 1100, human_aim(a) ? pitch_slope(a) : 0);
+        shot_visual(a, 4);
+        if (LOCAL(a)) rumble_pulse(4);
+        actor_sound(a, EV_FIRE_PLASMA_PISTOL_OVERCHARGE, 3);
+        a->fire_anim = 4;
+        a->heat[cur] = 100; a->overheat = 1; a->cooldown = wdefs[W_PPISTOL].ovh;
+        actor_sound(a, EV_OVERHEAT_PLASMA_PISTOL, 2);
+        camo_break(a, tune_camo_ding[W_PPISTOL]);
+    }
+    a->charge = 0;
+}
+
+static int do_melee(Actor *a, int force) {
+    for (int i = 0; i < nact; i++) {
+        Actor *v = &act[i];
+        if (v == a || !v->alive) continue;
+        s32 dx = x8(v) - x8(a), dz = z8(v) - z8(a), dy = y8(v) - y8(a);
+        s32 reach = force ? 230 : 150;     // the dedicated melee lunges further
+        if (dx * dx + dz * dz < reach * reach && dy < 120 && dy > -120) {
+            s16 ang = (s16)(fatan2(dx, dz) - a->yaw);
+            if (ang > -5000 && ang < 5000) {
+                // from behind is an instant kill, as in Halo
+                s16 back = (s16)(v->yaw - a->yaw);
+                dmg_src(x8(a), y8(a) + 130, z8(a), DK_MELEE);
+                if (LOCAL(a)) rumble_pulse(3);
+                int mw = a->weapon[a->cur] < NUM_W ? a->weapon[a->cur] : W_AR;
+                damage(v, a - act, (back > -6000 && back < 6000) ? 400 : tune_melee[mw], 4, 4, 0);
+                a->cooldown = 18; a->fire_anim = 6; melee_visual(a); camo_break(a, 256);
+                actor_sound(a, EV_MELEE_HIT, 2);
+                return 1;
+            }
+        }
+    }
+    if (force) { a->cooldown = 18; a->fire_anim = 6; melee_visual(a); camo_break(a, 256); sfx(SFX_MELEE, player_dist8(x8(a), y8(a), z8(a))); }
+    return 0;
+}
+
+static void try_fire(Actor *a, int hit, int held, int smart) {
+    if (a->cooldown > 0) return;
+    int w = a->weapon[a->cur];
+    if (w == W_NONE) return;
+    const WeaponDef *d = &wdefs[w];
+    // The shotgun loads shell by shell; pulling the trigger with a shell in the tube interrupts it.
+    if (a->reload > 0) {
+        if (w == W_SHOTGUN && hit && a->mag[a->cur] > 0) a->reload = 0;
+        else return;
+    }
+    if (!(d->automatic ? held : hit)) return;
+    if (a->overheat) return;
+    // smart melee when someone is in your face (CLASSIC layout and bots; HCE melees on B)
+    if (hit && smart && do_melee(a, 0)) return;
+    if (a->mag[a->cur] <= 0) {
+        if (!d->energy && a->reserve[a->cur] > 0) { a->reload = d->reload + (w == W_SHOTGUN ? 8 : 0); actor_sound(a, weapon_reload_ev(w), 2); }
+        else if (!d->energy && hit) { a->cooldown = 10; if (LOCAL(a)) sfx_event(EV_EMPTY, 0, 2); }
+        return;
+    }
+    a->mag[a->cur] -= a->mag[a->cur] < d->cost ? a->mag[a->cur] : d->cost;
+    {   // tag rate of fire: ticks per round in Q4 (pistol 8.57: the cap), spun up from slow to fast (needler, plasma rifle)
+        const u16 *rq = tune_rate_q4[w];
+        u32 q = rq[0] - (((rq[0] - rq[1]) * a->spin) >> 8) + a->rof_frac;
+        a->cooldown = q >> 4; a->rof_frac = q & 15;
+        if (a->cooldown < 1) a->cooldown = 1;
+        int sp = a->spin + tune_spin_step[w][0] * a->cooldown; a->spin = sp > 255 ? 255 : sp;
+    }
+    a->fire_anim = d->rate >= 15 ? 5 : 3;      // sim (bot perception of camo'd shooters); visuals: shot_visual
+    shot_visual(a, fire_vis_ticks[w]);
+    if (d->heat) {
+        s16 *ht = &a->heat[a->cur];
+        *ht += d->heat;
+        if (*ht >= 100) { *ht = 100; a->overheat = 1; a->cooldown = d->ovh; actor_sound(a, overheat_ev(w), 2); }
+    }
+    s32 pd = player_dist8(x8(a), y8(a), z8(a));
+    if (LOCAL(a)) rumble_pulse(fire_rumble[w]);
+    if (w == W_FLAME) {                       // start burst once per stream; the loop itself is local-only (flame_loops)
+        a->flaming = 3;
+        if (a->charge == 0) sfx_event(EV_FLAME_START, pd, 2);
+        a->charge = 1;                        // flamethrower: "stream running" marker, cleared on release
+    } else if (d->fire_ev >= 0) sfx_event(ev_or(d->fire_ev, d->fire_alt), pd, pd < 256 ? 3 : 1);
+    else sfx(d->sfx, pd);
+    for (int i = 0; i < nact; i++) {                 // bots hear gunfire within ~20 units
+        Actor *h = &act[i];
+        if (h == a || !h->is_bot || !h->alive) continue;
+        s32 hx = x8(a) - x8(h), hz = z8(a) - z8(h);
+        if (hx * hx + hz * hz < (20 * 256) * (20 * 256)) {
+            h->known_x = x8(a); h->known_y = y8(a); h->known_z = z8(a); h->known_tick = tick;
+            if (h->target < 0 && h->goal_t > 30) h->goal_t = 30;   // re-plan toward the noise soon
+        }
+    }
+    if (w == W_SHOTGUN) fire_shotgun(a, d);
+    else if (w == W_FUELROD) fire_fuel_rod(a, d);
+    else if (w == W_FLAME) fire_flame(a);
+    else if (d->projectile == P_NONE) fire_hitscan(a, d);
+    else {
+        s32 slope; u16 yaw;
+        aim_shot(a, d->autoaim, d->range8, 0, 1, &yaw, &slope);
+        fire_projectile_yaw(a, d->projectile, tune_proj_speed[w], slope, a->yaw + fire_error(a, w));
+    }
+    camo_break(a, tune_camo_ding[w]);
+    int bl = a->bloom + tune_err_step[w][0] * a->cooldown; a->bloom = bl > 255 ? 255 : bl;   // error grows while firing
+}
+
+static void throw_grenade(Actor *a) {
+    if (a->cooldown > 0) return;
+    if (a->nade_type && a->plasmas <= 0 && a->frags > 0) a->nade_type = 0;
+    if (!a->nade_type && a->frags <= 0 && a->plasmas > 0) a->nade_type = 1;
+    if (a->nade_type) { if (a->plasmas <= 0) return; a->plasmas--; }
+    else { if (a->frags <= 0) return; a->frags--; }
+    a->cooldown = 15; camo_break(a, 256);
+    fire_projectile(a, a->nade_type ? P_PNADE : P_FRAG, 1400, 1600 + (human_aim(a) ? pitch_slope(a) : 0));   // humans throw along their look
+    sfx(SFX_THROW, player_dist8(x8(a), y8(a), z8(a)));
+}
+
+// ---------------------------------------------------------------- projectiles
+static void update_projectiles(void) {
+    for (int i = 0; i < MAX_PROJ; i++) {
+        Proj *p = &proj[i];
+        if (p->type == P_NONE) continue;
+        if (p->type == P_NEEDLE && p->bounces == 1) {         // embedded: ride the victim until the fuse ends
+            Actor *v = &act[p->target];
+            if (!v->alive) { p->type = P_NONE; continue; }
+            p->x = v->x + p->vx; p->y = v->y + p->vy; p->z = v->z + p->vz;
+            if (--p->life > 0) continue;
+            if (v->needles_stuck > 0) v->needles_stuck--;
+            dmg_src(p->x >> 4, p->y >> 4, p->z >> 4, DK_PROJ);
+            damage(v, p->owner, NEEDLE_DAMAGE, 4, 4, 0);
+            spawn_fx(p->x >> 4, p->y >> 4, p->z >> 4, FX_SPARK);
+            p->type = P_NONE; continue;
+        }
+        if (--p->life <= 0) {
+            next_splash_ev = p->type == P_FRAG ? EV_EXPLODE_FRAG : p->type == P_PNADE ? EV_EXPLODE_PLASMA : EV_EXPLODE_ROCKET;
+            if (p->type == P_FUELROD) { next_splash_ev = ev_or(EV_EXPLODE_FUEL_ROD, EV_EXPLODE_PLASMA); next_splash_fx = FX_FREXPLODE; }
+            if (p->type == P_FRAG) {                               // impacts.png frag blast + dirt column + clods
+                next_splash_fx = FX_FRAGEXP;
+                spawn_fx(p->x >> 4, p->y >> 4, p->z >> 4, FX_COLUMN); spawn_fx(p->x >> 4, p->y >> 4, p->z >> 4, FX_CLODS);
+                blast_marks(p->x >> 4, p->y >> 4, p->z >> 4, DC_EXPLOSION, 0);
+            }
+            if (p->type == P_PNADE) {
+                next_splash_fx = FX_PNADEEXP;
+                if (p->target == 255) blast_marks(p->x >> 4, p->y >> 4, p->z >> 4, DC_PNADE, 0);
+                if (p->bounces && p->target != 255 && act[p->target].alive) {   // stuck to someone: the full blast is theirs (CE: always a kill)
+                    Actor *v = &act[p->target];
+                    dmg_src(p->x >> 4, p->y >> 4, p->z >> 4, DK_SPLASH); dmg_icon = ICON_KILL_PLASMA_STICK;
+                    damage(v, p->owner, 400, 4, 4, 0);
+                }
+            }
+            next_splash_icon = p->type == P_FRAG ? ICON_KILL_FRAG : p->type == P_PNADE ? (p->target != 255 ? ICON_KILL_PLASMA_STICK : ICON_KILL_EXPLOSION) :
+                               p->type == P_ROCKET ? W_ROCKET : p->type == P_FUELROD ? W_FUELROD : -1;
+            if (p->type == P_ROCKET) splash_ex(p->x >> 4, p->y >> 4, p->z >> 4, p->owner, TUNE_ROCKET_HI, TUNE_ROCKET_LO, TUNE_ROCKET_CORE8, TUNE_ROCKET_RADIUS8);
+            else if (p->type == P_FRAG || p->type == P_PNADE || p->type == P_FUELROD)
+                splash(p->x >> 4, p->y >> 4, p->z >> 4, p->owner, p->type == P_PNADE ? 200 : p->type == P_FUELROD ? 200 : 180,
+                       p->type == P_PNADE ? 480 : p->type == P_FUELROD ? 420 : 560);
+            next_splash_fx = FX_EXPLODE;
+            p->type = P_NONE; continue;
+        }
+        if (p->type == P_NEEDLE && p->bounces == 2) continue;   // stuck in the world until it fades
+        if (p->type == P_PNADE && p->bounces) {
+            // stuck: ride the victim, or stay on the surface
+            // Stuck: ride the victim at the hit offset (vx..vz, Q8), or stay on the
+            // surface. If the victim dies, it drops at the corpse (falls, sticks
+            // to the floor) and still goes off on its fuse.
+            if (p->target != 255) {
+                Actor *t = &act[p->target];
+                if (t->alive) { p->x = t->x + (p->vx << 4); p->y = t->y + (p->vy << 4); p->z = t->z + (p->vz << 4); continue; }
+                p->target = 255; p->bounces = 0; p->vx = p->vy = p->vz = 0;
+            } else continue;
+        }
+        if (p->type == P_FRAG || p->type == P_PNADE) p->vy -= GRAVITY;
+        if (p->type == P_FUELROD) p->vy -= FR_GRAVITY;
+        if (p->type == P_FLAME) { p->vy += 6; p->vx -= p->vx >> 4; p->vz -= p->vz >> 4; }   // rises and slows
+        if (p->type == P_NEEDLE && p->target != 255 && act[p->target].alive) {
+            // turn-rate-limited homing: steer a quarter of the way to the target heading each tick
+            Actor *t = &act[p->target];
+            s32 tx = (t->x - p->x) >> 4, ty = (t->y + (100 << 4) - p->y) >> 4, tz = (t->z - p->z) >> 4;   // Q8
+            s32 l = (s32)isqrt((u32)(tx * tx + ty * ty + tz * tz));
+            if (l > 0) {
+                // tag guided angular velocity: the heading turns at most TUNE_NEEDLE_TURN a tick
+                // (the velocity change is capped at speed * 2 sin(turn / 2), then the speed is restored)
+                s32 dx = tx * NEEDLE_SPEED / l - p->vx, dy = ty * NEEDLE_SPEED / l - p->vy, dz = tz * NEEDLE_SPEED / l - p->vz;
+                s32 el = (s32)isqrt((u32)(dx * dx + dy * dy + dz * dz)), cap = (NEEDLE_SPEED * fsin(TUNE_NEEDLE_TURN)) >> 14;
+                if (el > cap && el > 0) { dx = dx * cap / el; dy = dy * cap / el; dz = dz * cap / el; }
+                p->vx += dx; p->vy += dy; p->vz += dz;
+                s32 vl = (s32)isqrt((u32)(p->vx * p->vx + p->vy * p->vy + p->vz * p->vz));
+                if (vl > 0) { p->vx = p->vx * NEEDLE_SPEED / vl; p->vy = p->vy * NEEDLE_SPEED / vl; p->vz = p->vz * NEEDLE_SPEED / vl; }
+            }
+        } else if ((p->type == P_PLASMA || p->type == P_PPBOLT || p->type == P_OVERCHARGE) &&
+            p->target != 255 && act[p->target].alive) {
+            Actor *t = &act[p->target];
+            s32 tx = t->x - p->x, ty = t->y + (100 << 4) - p->y, tz = t->z - p->z;
+            // homing strength (smaller = stronger); the overcharged bolt tracks hard
+            s32 k = p->type == P_OVERCHARGE ? 5 : 10;
+            p->vx += (tx >> k) / 8; p->vy += (ty >> k) / 8; p->vz += (tz >> k) / 8;
+        }
+        V3 a = { p->x >> 4, p->y >> 4, p->z >> 4 };
+        p->x += p->vx; p->y += p->vy; p->z += p->vz;
+        V3 b = { p->x >> 4, p->y >> 4, p->z >> 4 }, hit, n;
+        if (col_ray(&a, &b, &hit, &n)) {
+            hit.x += n.x >> 8; hit.y += n.y >> 8; hit.z += n.z >> 8;   // off the surface (normal Q12 -> 1/16 unit)
+            if (p->type == P_NEEDLE) {     // a miss sticks in the world for a second, then vanishes
+                p->bounces = 2; p->x = hit.x << 4; p->y = hit.y << 4; p->z = hit.z << 4; p->life = 30;
+                impact(hit.x, hit.y, hit.z, &n, HC_NEEDLE);
+                sfx_event(EV_IMPACT_NEEDLE, player_dist8(hit.x, hit.y, hit.z), 0);
+                continue;
+            }
+            if (p->type == P_PNADE) {      // plasma grenades stick where they land
+                p->bounces = 1; p->x = hit.x << 4; p->y = hit.y << 4; p->z = hit.z << 4;
+                p->vx = p->vy = p->vz = 0; p->target = 255;
+                sfx_event(EV_PLASMA_STICK, player_dist8(hit.x, hit.y, hit.z), 1);
+                continue;
+            }
+            if (p->type == P_FRAG && p->bounces >= 4) {    // spent bounces: rest here until the fuse runs out
+                p->x = hit.x << 4; p->y = hit.y << 4; p->z = hit.z << 4; p->vx = p->vy = p->vz = 0;
+                continue;
+            }
+            if (p->type == P_FRAG && p->bounces < 4) {
+                p->bounces++;
+                sfx_event(EV_FRAG_BOUNCE, player_dist8(hit.x, hit.y, hit.z), 1);
+                s32 vd = (p->vx * n.x + p->vy * n.y + p->vz * n.z) >> 12;
+                p->vx = (p->vx - ((2 * vd * n.x) >> 12)) / 2;
+                p->vy = (p->vy - ((2 * vd * n.y) >> 12)) / 2;
+                p->vz = (p->vz - ((2 * vd * n.z) >> 12)) / 2;
+                p->x = (hit.x << 4) + (n.x >> 4) * 4; p->y = (hit.y << 4) + (n.y >> 4) * 4; p->z = (hit.z << 4) + (n.z >> 4) * 4;
+                continue;
+            }
+            if (p->type == P_ROCKET) {
+                if (!in_water(hit.x, hit.y, hit.z)) {
+                    spawn_decal(hit.x, hit.y, hit.z, &n, DC_EXPLOSION);
+                    if (n.y >= 2048) { spawn_fx(hit.x, hit.y, hit.z, FX_COLUMN); spawn_fx(hit.x, hit.y, hit.z, FX_CLODS); }
+                } else spawn_imp(hit.x, water_box[0], hit.z, IM_WATER_SPLASH);
+                splash_ex(hit.x, hit.y, hit.z, p->owner, TUNE_ROCKET_HI, TUNE_ROCKET_LO, TUNE_ROCKET_CORE8, TUNE_ROCKET_RADIUS8);
+            } else if (p->type == P_FUELROD) {
+                if (!in_water(hit.x, hit.y, hit.z)) spawn_decal(hit.x, hit.y, hit.z, &n, DC_FUELROD);
+                next_splash_ev = ev_or(EV_EXPLODE_FUEL_ROD, EV_EXPLODE_PLASMA); next_splash_fx = FX_FREXPLODE;
+                splash(hit.x, hit.y, hit.z, p->owner, 200, 420);
+            } else if (p->type == P_FLAME) {
+                if ((p->life & 3) == 0) spawn_fx(hit.x, hit.y, hit.z, FX_SMOKE);
+                if ((p->life & 7) == 0 && !in_water(hit.x, hit.y, hit.z)) spawn_decal(hit.x, hit.y, hit.z, &n, DC_FLAME);
+            } else {
+                impact(hit.x, hit.y, hit.z, &n, p->type == P_PLASMA ? HC_PLASMA : p->type == P_PPBOLT ? HC_PP : p->type == P_OVERCHARGE ? HC_OVERCHARGE : HC_NEEDLE);
+                sfx_event(p->type == P_NEEDLE ? EV_IMPACT_NEEDLE : EV_IMPACT_PLASMA, player_dist8(hit.x, hit.y, hit.z), 1);
+            }
+            p->type = P_NONE; continue;
+        }
+        if (p->type == P_FRAG) continue;
+        if (p->type == P_PNADE) {
+            for (int j = 0; j < nact; j++) {
+                Actor *v = &act[j];
+                if (j == p->owner || !v->alive) continue;
+                s32 dx = b.x - x8(v), dz = b.z - z8(v), dy = b.y - y8(v);
+                if (dx * dx + dz * dz < (RADIUS8 + 20) * (RADIUS8 + 20) && dy > -10 && dy < HEIGHT8 + 10) {
+                    // stick at the hit point: offset from the victim's feet (Q8), on the body
+                    s32 h = dy < 20 ? 20 : dy > HEIGHT8 - 10 ? HEIGHT8 - 10 : dy;
+                    s32 l = dx * dx + dz * dz, ox = dx, oz = dz;
+                    if (l > RADIUS8 * RADIUS8) { s32 r = (s32)isqrt((u32)l); ox = dx * RADIUS8 / r; oz = dz * RADIUS8 / r; }
+                    p->bounces = 1; p->target = j; p->vx = ox; p->vy = h; p->vz = oz;
+                    sfx_event(EV_PLASMA_STICK, player_dist8(b.x, b.y, b.z), 2);
+                    if (j == local_player) { message("STUCK", "!"); stuck_flash = 20; }
+                    break;
+                }
+            }
+            continue;
+        }
+        for (int j = 0; j < nact; j++) {
+            Actor *v = &act[j];
+            if (j == p->owner || !v->alive) continue;
+            s32 r2 = (RADIUS8 + 16) * (RADIUS8 + 16);
+            s32 sx = b.x - a.x, sz = b.z - a.z, ax = x8(v) - a.x, az = z8(v) - a.z;
+            s32 ss = sx * sx + sz * sz, t = ss ? ((ax * sx + az * sz) << 8) / ss : 256;   // Q8 along the segment
+            if (t < 0) t = 0; else if (t > 256) t = 256;
+            s32 cx = a.x + ((sx * t) >> 8) - x8(v), cz = a.z + ((sz * t) >> 8) - z8(v);
+            if (cx * cx + cz * cz > r2) continue;
+            s32 py = a.y + (((b.y - a.y) * t) >> 8) - y8(v);
+            if (py < -10 || py > HEIGHT8 + 10) continue;
+            dmg_src(b.x, b.y, b.z, p->type == P_FLAME ? DK_FLAME : DK_PROJ);
+            if (p->type == P_ROCKET) splash_ex(b.x, b.y, b.z, p->owner, TUNE_ROCKET_HI, TUNE_ROCKET_LO, TUNE_ROCKET_CORE8, TUNE_ROCKET_RADIUS8);
+            else if (p->type == P_FUELROD) {
+                next_splash_ev = ev_or(EV_EXPLODE_FUEL_ROD, EV_EXPLODE_PLASMA); next_splash_fx = FX_FREXPLODE;
+                splash(b.x, b.y, b.z, p->owner, 200, 420);
+            } else if (p->type == P_OVERCHARGE) strip_shields(v, p->owner);
+            else if (p->type == P_PPBOLT) damage(v, p->owner, wdefs[W_PPISTOL].damage, wdefs[W_PPISTOL].shield_mul4, wdefs[W_PPISTOL].health_mul4, 0);
+            else if (p->type == P_FLAME) {
+                damage(v, p->owner, wdefs[W_FLAME].damage, 4, 4, 0);
+                v->burn = BURN_TICKS; v->burn_by = p->owner;
+            } else if (p->type == P_NEEDLE) {         // embed; the fuse does the damage
+                p->bounces = 1; p->target = j; p->life = NEEDLE_FUSE;
+                p->vx = (b.x << 4) - v->x; p->vy = (b.y << 4) - v->y; p->vz = (b.z << 4) - v->z;
+                sfx_event(EV_IMPACT_NEEDLE, player_dist8(b.x, b.y, b.z), 1);
+                if (++v->needles_stuck >= NEEDLE_SUPER) {   // supercombine: every needle in the victim at once
+                    v->needles_stuck = 0;
+                    int emb = 0;
+                    for (int k = 0; k < MAX_PROJ; k++)
+                        if (proj[k].type == P_NEEDLE && proj[k].bounces == 1 && proj[k].target == j) { proj[k].type = P_NONE; emb++; }
+                    p->type = P_NONE;
+                    // every embedded needle super-detonates with the tag's explosion (as one blast; CE: a sure kill)
+                    next_splash_ev = EV_SUPERCOMBINE; next_splash_icon = W_NEEDLER; next_splash_fx = FX_SUPER;
+                    splash_ex(x8(v), y8(v) + 100, z8(v), p->owner, TUNE_SUPER_HI * emb, TUNE_SUPER_LO * emb, TUNE_SUPER_CORE8, TUNE_SUPER_RADIUS8);
+                }
+                break;
+            } else damage(v, p->owner, wdefs[W_PLASMA].damage, wdefs[W_PLASMA].shield_mul4, wdefs[W_PLASMA].health_mul4, 0);
+            if (p->type != P_ROCKET && p->type != P_FUELROD && p->type != P_FLAME) spawn_fx(b.x, b.y, b.z, FX_SHIELD);
+            p->type = P_NONE;
+            break;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- pickups
+static void init_pickups(void) {
+    npick = 0;
+    for (int i = 0; i < WORLD_PICKUPS; i++) {
+        const s16 *w = &world_pickups[i * 4];
+        Pickup *p = &pick[npick++];
+        p->x = w[0]; p->y = w[1]; p->z = w[2];
+        p->kind = w[3] & 0xFF; p->respawn = ((w[3] >> 8) & 0xFF) * 30;
+        if (p->respawn < 300) p->respawn = 300;
+        p->present = 1; p->dynamic = 0; p->timer = 0; p->mag = -1; p->reserve = -1;
+    }
+}
+
+static int near_weapon_pickup(Actor *a) {
+    for (int i = 0; i < npick; i++) {
+        Pickup *p = &pick[i];
+        if (!p->present || p->kind >= NUM_W) continue;
+        if (p->kind == a->weapon[0] || p->kind == a->weapon[1]) continue;
+        s32 dx = p->x - x8(a), dz = p->z - z8(a), dy = p->y - y8(a);
+        if (dx * dx + dz * dz < 110 * 110 && dy > -100 && dy < 100) return i;
+    }
+    return -1;
+}
+
+static void take_weapon(Actor *a, Pickup *p) {
+    int slot = a->weapon[1] == W_NONE ? 1 : a->cur;
+    if (a->weapon[slot] != W_NONE && slot == a->cur) drop_weapon(a);
+    const WeaponDef *d = &wdefs[p->kind];
+    a->weapon[slot] = p->kind;
+    a->mag[slot] = p->mag >= 0 ? p->mag : d->mag;
+    a->reserve[slot] = p->reserve >= 0 ? p->reserve : d->start_reserve;
+    a->cur = slot; a->reload = 0; a->cooldown = 12; a->heat[slot] = 0; a->overheat = 0; a->charge = 0; a->zoom = 0;
+    p->present = 0; p->timer = p->dynamic ? -1 : p->respawn;
+    if (LOCAL(a)) {
+        message("PICKED UP ", d->name);
+        int ev = p->kind == W_SHOTGUN ? EV_PICKUP_SHOTGUN : p->kind == W_FUELROD ? EV_PICKUP_FUEL_ROD : -1;
+        if (ev >= 0 && sfx_len[ev]) sfx_event(ev, 0, 3); else sfx(SFX_PICKUP, 0);
+    }
+}
+
+static void update_pickups(void) {
+    for (int i = 0; i < npick; i++) {
+        Pickup *p = &pick[i];
+        if (!p->present) {
+            if (p->timer > 0 && --p->timer == 0 && !p->dynamic) p->present = 1;
+            continue;
+        }
+        if (p->dynamic && --p->timer <= 0) { p->present = 0; continue; }
+        for (int j = 0; j < nact; j++) {
+            Actor *a = &act[j];
+            if (!a->alive) continue;
+            s32 dx = p->x - x8(a), dz = p->z - z8(a), dy = p->y - y8(a);
+            if (dx * dx + dz * dz > 90 * 90 || dy < -100 || dy > 120) continue;
+            int took = 0;
+            if (p->kind < NUM_W) {
+                for (int s = 0; s < 2; s++) if (a->weapon[s] == p->kind && !wdefs[p->kind].energy) {
+                    const WeaponDef *d = &wdefs[p->kind];
+                    if (a->reserve[s] < d->reserve_max) {
+                        a->reserve[s] += p->reserve >= 0 ? p->reserve + p->mag : d->start_reserve;
+                        if (a->reserve[s] > d->reserve_max) a->reserve[s] = d->reserve_max;
+                        took = 1;
+                    }
+                }
+                if (!took && a->weapon[1] == W_NONE) { take_weapon(a, p); break; }   // gone: nobody else takes it this tick
+            } else if (p->kind == K_FRAG) { if (a->frags < 4) { a->frags++; took = 1; } }
+            else if (p->kind == K_PLASMA_NADE) { if (a->plasmas < 4) { a->plasmas++; took = 1; } }
+            else if (p->kind == K_HEALTH) { if (a->health < HEALTH_MAX) { a->health = HEALTH_MAX; took = 1; } }
+            else if (p->kind == K_OVERSHIELD) { a->os_charge = OS_CHARGE; took = 1; if (j == local_player) sfx_event(EV_SHIELD_RECHARGE, 0, 2); }
+            else if (p->kind == K_CAMO) { a->camo = CAMO_TICKS; a->camo_reveal = 0; took = 1; }
+            if (took) {
+                p->present = 0; p->timer = p->dynamic ? -1 : p->respawn;
+                if (j == local_player) sfx_event(p->kind < NUM_W ? EV_PICKUP_AMMO : p->kind <= K_PLASMA_NADE ? EV_PICKUP_GRENADE :
+                                      p->kind == K_HEALTH ? EV_PICKUP_HEALTH : p->kind == K_OVERSHIELD ? EV_PICKUP_OVERSHIELD : EV_PICKUP_CAMO, 0, 3);
+                break;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- movement
+// ---- fall audit (harness: walltest): the last 32 ticks of every actor's
+// movement; a death by falling copies the victim's history out.
+typedef struct { s16 x, y, z, vy, fy; u8 on_ground, found; } FallRec;
+EWRAM_BSS static FallRec fall_ring[MAX_ACTORS][32];
+EWRAM_BSS FallRec dbg_fall_log[32];      // the last fall death, oldest first
+volatile u16 dbg_falls, dbg_fall_saves;
+volatile u16 dbg_save_why[2]; volatile s16 dbg_save_at[8];   // fall deaths; floor-guard rescues (debug counters)
+static s32 kill_y = -5 * 256;             // below the lowest collision vertex (match_init)
+
+static void move_actor(Actor *a, const Cmd *c) {
+    a->yaw += c->turn;
+    s32 pt = a->pitch + c->pitch_d;
+    a->pitch = pt > PITCH_MAX ? PITCH_MAX : pt < -PITCH_MAX ? -PITCH_MAX : pt;
+    s32 sn = fsin(a->yaw), cs = fcos(a->yaw);
+    s32 fwd = c->forward > 0 ? 307 : c->forward < 0 ? -273 : 0;      // Q12 per tick
+    s32 str = c->strafe * 273;
+    if (a->crouch) { fwd /= 2; str /= 2; }
+    s32 wx = (sn * fwd + cs * str) >> 14, wz = (cs * fwd - sn * str) >> 14;
+    if (fwd && str) { wx = wx * 3 / 4; wz = wz * 3 / 4; }
+    if (a->on_ground) { a->vx += (wx - a->vx) / 3; a->vz += (wz - a->vz) / 3; }
+    else { a->vx += (wx - a->vx) / 24; a->vz += (wz - a->vz) / 24; }
+    if (c->jump && a->crouch) a->crouch = 0;                 // jump stands you up
+    else if (c->jump && a->on_ground) { a->vy = JUMP_VY; a->on_ground = 0; }
+    a->vy -= GRAVITY;
+    if (a->vy < -1200) a->vy = -1200;
+    s32 oy = a->y;
+    s32 ox = a->x, oz = a->z;
+    a->x += a->vx; a->z += a->vz; a->y += a->vy;
+    // Fast moves (knockback, long falls) could carry the body past a thin wall
+    // in one tick, beyond what the one-sided sphere push-out can catch: sweep
+    // the move with rays at two body heights and stop short of any wall.
+    s32 mx = a->vx < 0 ? -a->vx : a->vx, mz = a->vz < 0 ? -a->vz : a->vz;
+    if (mx + mz > (RADIUS8 / 2) << 4) {
+        static const s16 sweep_h[2] = { 90, 128 };          // mid-body; feet + step + radius
+        for (int k = 0; k < 2; k++) {
+            V3 s0 = { ox >> 4, (oy >> 4) + sweep_h[k], oz >> 4 }, s1 = { a->x >> 4, (a->y >> 4) + sweep_h[k], a->z >> 4 }, h, n;
+            if (!col_ray(&s0, &s1, &h, &n)) continue;
+            if (n.y > 2867 || n.y < -2867) continue;        // floors and ceilings are the floor code's job
+            // stop the radius short of the wall, and drop the speed into it
+            a->x = (h.x << 4) + ((n.x * RADIUS8) >> 8); a->z = (h.z << 4) + ((n.z * RADIUS8) >> 8);
+            s32 vd = (a->vx * n.x + a->vz * n.z) >> 12;
+            if (vd < 0) { a->vx -= (vd * n.x) >> 12; a->vz -= (vd * n.z) >> 12; }
+        }
+    }
+    V3 p = { a->x >> 4, a->y >> 4, a->z >> 4 };
+    int g = !a->on_ground && a->vy > 0;                  // only a rising body is pushed down by ceilings
+    col_slide(&p, RADIUS8, a->crouch ? 128 : HEIGHT8, &g);
+    a->x = (p.x << 4) | (a->x & 15); a->z = (p.z << 4) | (a->z & 15);
+    if ((p.y << 4) < (a->y & ~15)) { a->y = p.y << 4; if (a->vy > 0) a->vy = 0; }
+    s32 fy; s16 ny;
+    int was = a->on_ground;
+    a->on_ground = 0;
+    s32 fy_dbg = -32768; int found_dbg = 0;
+    if ((found_dbg = col_floor(p.x, ((oy > a->y ? oy : a->y) >> 4) + 64, p.z, &fy, &ny))) {
+        fy_dbg = fy;
+        s32 feet = a->y >> 4;
+        if (a->vy <= 0 && (feet <= fy + 2 || (was && feet - fy < 40))) {
+            if (!was && a->vy < -150 && LOCAL(a)) sfx_event(EV_LAND, 0, 1);
+            a->y = fy << 4; a->vy = 0; a->on_ground = 1;
+        }
+    }
+    // Fall guard. The sphere pushes are one-sided, so a body that ends up
+    // behind a wall's front face (squeezed into a gap narrower than itself at
+    // the base doorways) can walk on past the end of the floor into solid
+    // rock, where there is no floor at all, and fall out of the map. When a
+    // body that was standing leaves its floor level, check that it really
+    // walked off an edge: no floor beneath at all, or a wall between here and
+    // where it last stood, puts it back there.
+    if (a->on_ground) { a->safe_x = a->x; a->safe_y = a->y; a->safe_z = a->z; }
+    else if (was && a->vy <= 0 && a->safe_y) {
+        s32 feet = a->y >> 4, fb;
+        int below = col_floor(p.x, feet + 4, p.z, &fb, 0);
+        int lost = !below;
+        if (!lost && (a->safe_y >> 4) - fb > 77) {           // dropping more than a step: through a wall?
+            V3 s0 = { a->safe_x >> 4, (a->safe_y >> 4) + 77 + RADIUS8, a->safe_z >> 4 };
+            V3 s1 = { p.x, (a->safe_y >> 4) + 77 + RADIUS8, p.z }, h, n;
+            lost = col_ray(&s0, &s1, &h, &n) || col_ray(&s1, &s0, &h, &n);   // either side of a wall face
+        }
+        if (lost) {
+            dbg_save_why[below ? 1 : 0]++;
+            dbg_save_at[0] = a->safe_x >> 4; dbg_save_at[1] = a->safe_y >> 4; dbg_save_at[2] = a->safe_z >> 4;
+            dbg_save_at[3] = p.x; dbg_save_at[4] = feet; dbg_save_at[5] = p.z; dbg_save_at[6] = below ? fb : -32768; dbg_save_at[7] = a - act;
+            a->x = a->safe_x; a->y = a->safe_y; a->z = a->safe_z;
+            a->vx = a->vz = a->vy = 0; a->on_ground = 1;
+            dbg_fall_saves++;
+        }
+    }
+    s32 sp = (a->vx < 0 ? -a->vx : a->vx) + (a->vz < 0 ? -a->vz : a->vz);
+    if (a->on_ground && sp > 60) a->walk_phase += sp >> 4; else a->walk_phase = 0;
+    {
+        FallRec *r = &fall_ring[a - act][tick & 31];
+        *r = (FallRec){ x8(a), y8(a), z8(a), a->vy, fy_dbg, a->on_ground, found_dbg };
+    }
+    if ((a->y >> 4) < kill_y) {
+        int i = a - act;
+        for (int k = 0; k < 32; k++) dbg_fall_log[k] = fall_ring[i][(tick + 1 + k) & 31];
+        a->safe_y = 0;
+        dbg_falls++;
+        kill_actor(a, -1);
+    }
+}
+
+static void actor_tick(Actor *a, const Cmd *c) {
+    if (!a->alive) {
+        if (LOCAL(a) && a->respawn > 1 && a->respawn % 30 == 1) sfx_event(EV_RESPAWN_TICK, 0, 2);
+        if (--a->respawn <= 0 && !game_over) spawn_actor(a);
+        return;
+    }
+    move_actor(a, c);
+    if (!a->alive) return;
+    if (a->cooldown > 0) a->cooldown--;
+    else {                                                // not firing: bloom and spin-up settle (tag deceleration)
+        int cw = a->weapon[a->cur] < NUM_W ? a->weapon[a->cur] : W_AR;
+        int b = a->bloom - tune_err_step[cw][1], sp = a->spin - tune_spin_step[cw][1];
+        a->bloom = b > 0 ? b : 0; a->spin = sp > 0 ? sp : 0; a->rof_frac = 0;
+    }
+    if (a->fire_anim > 0) a->fire_anim--;
+    if (a->overheat && a->cooldown == 0) { a->overheat = 0; a->heat[0] = a->heat[1] = 0; }   // vented
+    for (int s = 0; s < 2; s++)
+        if (a->heat[s] > 0 && a->cooldown == 0 && !(s == a->cur && a->charge > PP_CHARGE_T)) { a->heat[s] -= 2; if (a->heat[s] < 0) a->heat[s] = 0; }
+    if (a->flaming) a->flaming--;
+    if (a->burn > 0) {                                    // set alight by a flamethrower
+        a->burn--;
+        if (a->burn % 3 == 0) { dmg_kind = DK_NONE; dmg_icon = W_FLAME; damage(a, a->burn_by, 2, 4, 4, 0); if (!a->alive) return; }
+    }
+    if (a->camo > 0) a->camo--;
+    if (a->camo_reveal > 0) {
+        int cw = a->weapon[a->cur], r = a->camo_reveal - (cw < NUM_W ? tune_camo_regrow[cw] : tune_camo_regrow[W_AR]);
+        a->camo_reveal = r > 0 ? r : 0;
+    }
+
+    if (a->reload > 0 && --a->reload == 0) {
+        int w = a->weapon[a->cur];
+        const WeaponDef *d = &wdefs[w];
+        if (w == W_SHOTGUN) {                             // one shell, then the next if there is room
+            if (a->reserve[a->cur] > 0 && a->mag[a->cur] < d->mag) { a->mag[a->cur]++; a->reserve[a->cur]--; }
+            if (a->reserve[a->cur] > 0 && a->mag[a->cur] < d->mag) { a->reload = d->reload; actor_sound(a, EV_RELOAD_SHOTGUN, 1); }
+            else actor_sound(a, EV_PUMP_SHOTGUN, 1);
+        } else {
+            int need = d->mag - a->mag[a->cur];
+            if (need > a->reserve[a->cur]) need = a->reserve[a->cur];
+            a->mag[a->cur] += need; a->reserve[a->cur] -= need;
+        }
+    }
+    {   // shotgun pump between shots (sound only); flame stream released
+        int w = a->weapon[a->cur];
+        if (w == W_SHOTGUN && a->cooldown == 11 && a->reload == 0) actor_sound(a, EV_PUMP_SHOTGUN, 1);
+        if (w == W_FLAME && !c->fire) a->charge = 0;
+    }
+    if (a->shield_delay > 0) { if (--a->shield_delay == 0 && LOCAL(a) && a->shield < SHIELD_MAX) sfx_event(EV_SHIELD_RECHARGE, 0, 2); }
+    else if (a->shield < SHIELD_MAX) { a->shield += 2; if (a->shield > SHIELD_MAX) a->shield = SHIELD_MAX; }
+    if (a->os_charge > 0) {                               // overshield charge-up: the shield refills, then two more layers
+        a->os_charge--;
+        if (a->shield < SHIELD_MAX) { a->shield += 5; if (a->shield > SHIELD_MAX) a->shield = SHIELD_MAX; }
+        else if (a->overshield < OS_MAX) { a->overshield += 3; if (a->overshield > OS_MAX) a->overshield = OS_MAX; }
+    } else if (a->overshield > 0 && (tick % OS_DECAY == 0 || tick % OS_DECAY == OS_DECAY / 2)) a->overshield--;
+    if (c->swap && a->weapon[1] != W_NONE) {
+        a->cur ^= 1; a->reload = 0; a->cooldown = 12; a->zoom = 0; a->charge = 0; a->bloom = a->spin = 0;
+        if (a->overheat) { a->overheat = 0; a->heat[a->cur ^ 1] = 99; }   // the vent finishes in the holster
+        if (LOCAL(a)) sfx_event(EV_WEAPON_READY, 0, 2);
+    }
+    if (c->melee && a->cooldown == 0) { do_melee(a, 1); a->zoom = 0; }
+    if (c->reload) {
+        int rw = a->weapon[a->cur];
+        if (rw != W_NONE && !wdefs[rw].energy && a->reload == 0 && a->mag[a->cur] < wdefs[rw].mag && a->reserve[a->cur] > 0) {
+            a->reload = wdefs[rw].reload + (rw == W_SHOTGUN ? 8 : 0); a->zoom = 0; actor_sound(a, weapon_reload_ev(rw), 2);
+        }
+    }
+    if (c->pickup) { int i = near_weapon_pickup(a); if (i >= 0) take_weapon(a, &pick[i]); }
+    if (c->grenade) throw_grenade(a);
+    // auto reload when empty
+    int w = a->weapon[a->cur];
+    if (w != W_NONE && !wdefs[w].energy && a->mag[a->cur] == 0 && a->reserve[a->cur] > 0 && a->reload == 0 && a->cooldown == 0) {
+        a->reload = wdefs[w].reload + (w == W_SHOTGUN ? 8 : 0); actor_sound(a, weapon_reload_ev(w), 2);
+    }
+    if (w != W_NONE && wdefs[w].energy && a->mag[a->cur] <= 0 && a->weapon[a->cur ^ 1] != W_NONE) { a->cur ^= 1; a->cooldown = 12; a->charge = 0; }
+    try_fire(a, c->fire_hit, c->fire, !c->nosmart);
+    if (a->weapon[a->cur] == W_PPISTOL) pp_charge(a, c);
+    else if (a->weapon[a->cur] != W_FLAME) a->charge = 0;
+}
+
+// ---------------------------------------------------------------- bots
+static int nearest_node(s32 x, s32 y, s32 z) {
+    int best = 0; s32 bd = 0x7FFFFFFF;
+    for (int i = 0; i < NAV_NODES; i++) {
+        s32 dx = nav_nodes[i * 3] - x, dy = nav_nodes[i * 3 + 1] - y, dz = nav_nodes[i * 3 + 2] - z;
+        s32 d = (dx < 0 ? -dx : dx) + (dz < 0 ? -dz : dz) + (dy < 0 ? -dy : dy) * 3;
+        if (d < bd) { bd = d; best = i; }
+    }
+    return best;
+}
+
+// Where a bot starts its route: the nearest node it can actually see (clear
+// mid-body line), so it never heads into the wall between it and a closer
+// node on the far side. Up to 4 candidates, nearest first; else the nearest.
+static int nearest_visible_node(const Actor *a) {
+    u8 cand[4]; s32 cd[4]; int nc = 0;
+    for (int i = 0; i < NAV_NODES; i++) {
+        s32 dx = nav_nodes[i * 3] - x8(a), dy = nav_nodes[i * 3 + 1] - y8(a), dz = nav_nodes[i * 3 + 2] - z8(a);
+        s32 d = (dx < 0 ? -dx : dx) + (dz < 0 ? -dz : dz) + (dy < 0 ? -dy : dy) * 3;
+        int k = nc < 4 ? nc++ : 4;
+        if (k == 4) { if (d >= cd[3]) continue; k = 3; }
+        while (k > 0 && cd[k - 1] > d) { cd[k] = cd[k - 1]; cand[k] = cand[k - 1]; k--; }
+        cd[k] = d; cand[k] = i;
+    }
+    for (int k = 0; k < nc; k++) {
+        int i = cand[k];
+        V3 p = { x8(a), y8(a) + 90, z8(a) }, q = { nav_nodes[i * 3], nav_nodes[i * 3 + 1] + 90, nav_nodes[i * 3 + 2] };
+        if (col_los(&p, &q)) return i;
+    }
+    return nc ? cand[0] : 0;
+}
+volatile u16 dbg_stuck;           // harness: stuck events seen (debug counter, not sim state)
+
+#define NAV_NONE 0xFFFF
+EWRAM_BSS static u16 nav_cost[MAP_MAX_NAV_NODES];
+EWRAM_BSS static u16 nav_prev[MAP_MAX_NAV_NODES];
+EWRAM_BSS static u8 nav_done[MAP_MAX_NAV_NODES];
+EWRAM_BSS static u16 nav_open[MAP_MAX_NAV_NODES];
+// Edge costs (length >> 4, + 1, at most 255) are cooked per map (tools/pack_maps.py).
+#define nav_ecost (map_cur.nav_ecost)
+static u8 map_style_for = 0xFF;                     // map whose streak colours are loaded
+
+// Dijkstra over the cooked graph with cached edge costs; the frontier is a
+// short open list instead of a scan over every node per step.
+static void plan_path(Actor *a, int goal) {
+    int start = nearest_visible_node(a);
+    int avoid = tick < a->bad_until;                   // an edge this bot got stuck on recently
+    for (int i = 0; i < NAV_NODES; i++) { nav_cost[i] = 0xFFFF; nav_done[i] = 0; nav_prev[i] = NAV_NONE; }
+    u16 *open = nav_open; int nopen = 1;
+    open[0] = start; nav_cost[start] = 0;
+    while (nopen) {
+        int bi = 0; u16 bc = nav_cost[open[0]];
+        for (int i = 1; i < nopen; i++) if (nav_cost[open[i]] < bc) { bc = nav_cost[open[i]]; bi = i; }
+        int u = open[bi];
+        open[bi] = open[--nopen];
+        if (u == goal) break;
+        nav_done[u] = 1;
+        for (int k = nav_start[u]; k < nav_start[u + 1]; k++) {
+            int v = nav_list[k];
+            if (nav_done[v]) continue;
+            if (avoid && u == a->bad_u && v == a->bad_v) continue;
+            u32 c = bc + nav_ecost[k];
+            if (c < nav_cost[v]) {
+                if (nav_cost[v] == 0xFFFF) open[nopen++] = v;
+                nav_cost[v] = c; nav_prev[v] = u;
+            }
+        }
+    }
+    a->path_len = 0; a->path_pos = 0;
+    if (nav_cost[goal] == 0xFFFF) return;
+    static EWRAM_BSS u16 rev[64]; int n = 0;
+    for (int v = goal; v != NAV_NONE && n < 64; v = nav_prev[v]) rev[n++] = v;
+    for (int i = n - 1; i >= 0 && a->path_len < 24; i--) APATH(a)[a->path_len++] = rev[i];
+}
+
+static void bot_pick_goal(Actor *a) {
+    int goal = -1;
+    // Prefer a power weapon or a weapon we lack, otherwise wander toward the action.
+    int best = -1; s32 bd = 0x7FFFFFFF;
+    for (int i = 0; i < npick; i++) {
+        Pickup *p = &pick[i];
+        if (!p->present) continue;
+        int want = 0;
+        if (p->kind == W_ROCKET || p->kind == W_SNIPER || p->kind == W_FUELROD || p->kind == W_SHOTGUN)
+            want = a->weapon[0] != p->kind && a->weapon[1] != p->kind;
+        else if (p->kind == K_OVERSHIELD || p->kind == K_CAMO) want = 1;
+        else if (p->kind == K_HEALTH) want = a->health < HEALTH_MAX;
+        if (!want) continue;
+        s32 d = dist8(p->x - x8(a), p->y - y8(a), p->z - z8(a)) + rng_range(1500);
+        if (d < bd) { bd = d; best = i; }
+    }
+    if (best >= 0 && rng_range(3)) goal = nearest_node(pick[best].x, pick[best].y, pick[best].z);
+    else {
+        // Hunt only where an enemy was last seen or heard (no wallhack knowledge).
+        if (a->known_tick && tick - a->known_tick < 300 && rng_range(4))
+            goal = nearest_node(a->known_x, a->known_y, a->known_z);
+        else goal = rng_range(NAV_NODES);
+    }
+    plan_path(a, goal);
+    a->goal_t = 300 + rng_range(300);
+}
+
+static void bot_think(Actor *a, Cmd *c) {
+    static const u8 react_ticks[4] = { 22, 13, 8, 4 };
+    static const u16 aim_error[4] = { 2600, 1500, 900, 450 };
+    static const u16 turn_rate[4] = { 900, 1300, 1800, 2600 };
+    int diff = setup.difficulty;
+    int idx = a - act;
+    *c = (Cmd){ 0 };
+    if (!a->alive) return;
+    // Perception, staggered across bots.
+    if (((tick + idx) & 3) == 0) {
+        int best = -1; s32 bd = 26 * 256;
+        for (int i = 0; i < nact; i++) {
+            Actor *t = &act[i];
+            if (t == a || !t->alive) continue;
+            s32 dx = x8(t) - x8(a), dz = z8(t) - z8(a);
+            s32 d = (s32)isqrt((u32)(dx * dx + dz * dz));
+            if (camo_vis(t) < 128 && d > 512) continue;   // camouflaged: seen only within 2 units or while revealed
+            s16 ang = (s16)(fatan2(dx, dz) - a->yaw);
+            int in_fov = (ang > -12000 && ang < 12000) || d < 600 || (a->last_attacker == i && a->shield_delay > 120);
+            if (!in_fov || d >= bd) continue;
+            if (!actor_los(a, t, 1)) continue;
+            best = i; bd = d;
+        }
+        if (best >= 0) { Actor *t = &act[best]; a->known_x = x8(t); a->known_y = y8(t); a->known_z = z8(t); a->known_tick = tick; }
+        if (best != a->target) { a->target = best; a->react = react_ticks[diff] + rng_range(6); }
+    }
+    if (a->react > 0) a->react--;
+    // Swap off an empty weapon.
+    int w = a->weapon[a->cur];
+    if (w != W_NONE && a->mag[a->cur] == 0 && a->reserve[a->cur] == 0 && a->weapon[a->cur ^ 1] != W_NONE) c->swap = 1;
+    if (a->target >= 0 && act[a->target].alive) {
+        Actor *t = &act[a->target];
+        s32 dx = x8(t) - x8(a), dz = z8(t) - z8(a);
+        s32 d = (s32)isqrt((u32)(dx * dx + dz * dz));
+        if ((tick & 15) == idx) a->aim_err = rng_range(aim_error[diff] * 2) - aim_error[diff];
+        u16 want = fatan2(dx, dz) + a->aim_err;
+        s16 diffang = (s16)(want - a->yaw);
+        s16 tr = turn_rate[diff];
+        c->turn = diffang > tr ? tr : diffang < -tr ? -tr : diffang;
+        {   // look at the target's chest (presentation and humans' views only: bots' shots keep autoaim)
+            s32 pw = (s16)fatan2(y8(t) + 100 - y8(a) - EYE8, d);
+            if (pw > PITCH_MAX) pw = PITCH_MAX; else if (pw < -PITCH_MAX) pw = -PITCH_MAX;
+            s32 dp = pw - a->pitch;
+            c->pitch_d = dp > 400 ? 400 : dp < -400 ? -400 : dp;
+        }
+        int pref = w != W_NONE ? wdefs[w].pref_range * 256 : 2048;
+        c->forward = d > pref + 256 ? 1 : d < pref - 512 ? -1 : 0;
+        if (--a->strafe_t <= 0) { a->strafe_dir = rng_range(3) - 1; a->strafe_t = 15 + rng_range(30); }
+        c->strafe = a->strafe_dir;
+        if (a->react == 0) {
+            s16 err = (s16)(want - a->yaw - c->turn);
+            // Engagement ranges: short-range weapons hold fire until close; the
+            // fuel rod is not fired point-blank; the plasma pistol is only tapped
+            // (bots skip the overcharge).
+            int ok = w == W_NONE || !wdefs[w].engage || d <= wdefs[w].engage * 256;
+            if (w == W_FUELROD && d < 2 * 256) ok = 0;
+            if (ok && err > -2500 && err < 2500) {
+                c->fire = 1; c->fire_hit = (tick & 3) == 0 || (w != W_NONE && wdefs[w].automatic);
+                if (w == W_PPISTOL) c->fire = c->fire_hit;
+            }
+            if (a->frags && d > 1024 && d < 3000 && rng_range(240) == 0) c->grenade = 1;
+        }
+        if (rng_range(90) == 0) c->jump = 1;
+        a->path_len = 0;
+    } else {
+        c->pitch_d = a->pitch > 400 ? -400 : a->pitch < -400 ? 400 : -a->pitch;   // level the view
+        // Unreachable or trivial goals used to replan every tick; back off instead.
+        if (a->path_pos >= a->path_len || --a->goal_t <= 0) {
+            if (a->think > 0) a->think--;
+            else { bot_pick_goal(a); if (a->path_len <= 1) a->think = 10; }
+        }
+        if (a->path_pos < a->path_len) {
+            int n = APATH(a)[a->path_pos];
+            s32 dx = nav_nodes[n * 3] - x8(a), dz = nav_nodes[n * 3 + 2] - z8(a);
+            if (dx * dx + dz * dz < 100 * 100) a->path_pos++;
+            u16 want = fatan2(dx, dz);
+            s16 diffang = (s16)(want - a->yaw);
+            s16 tr = turn_rate[diff];
+            c->turn = diffang > tr ? tr : diffang < -tr ? -tr : diffang;
+            c->forward = (diffang > -9000 && diffang < 9000) ? 1 : 0;
+        }
+        // Grab a better weapon we're standing on (checked every other tick).
+        int pi = ((tick + idx) & 1) ? -1 : near_weapon_pickup(a);
+        if (pi >= 0 && (pick[pi].kind == W_ROCKET || pick[pi].kind == W_SNIPER || pick[pi].kind == W_NEEDLER ||
+                        pick[pi].kind == W_FUELROD || pick[pi].kind == W_SHOTGUN)) c->pickup = 1;
+    }
+    // Unsticking: no progress for 1 s while walking -> back off for 0.4 s,
+    // strafing away from the wall in front, avoid the route edge for 10 s and
+    // replan; three times in a row -> a fresh random goal.
+    if (a->backoff > 0) {
+        a->backoff--;
+        c->forward = -1; c->strafe = a->back_strafe; c->fire = c->fire_hit = 0;
+        return;
+    }
+    if (++a->stuck_t >= 30) {
+        s32 mx = x8(a) - a->stuck_x, mz = z8(a) - a->stuck_z;
+        if (c->forward > 0 && mx * mx + mz * mz < 20 * 20) {
+            dbg_stuck++;
+            s32 sn = fsin(a->yaw), cs = fcos(a->yaw);
+            V3 p = { x8(a), y8(a) + 90, z8(a) }, q = { x8(a) + (sn >> 6), y8(a) + 90, z8(a) + (cs >> 6) }, h, n;
+            s32 lat = 0;
+            if (col_ray(&p, &q, &h, &n)) lat = (n.x * cs - n.z * sn) >> 14;   // wall normal along our right
+            a->back_strafe = lat > 0 ? 1 : lat < 0 ? -1 : (rng_range(2) ? 1 : -1);
+            a->backoff = 12;
+            if (a->path_pos < a->path_len) {
+                a->bad_v = APATH(a)[a->path_pos];
+                a->bad_u = a->path_pos > 0 ? APATH(a)[a->path_pos - 1] : nearest_node(x8(a), y8(a), z8(a));
+                a->bad_until = tick + 300;
+            }
+            if (++a->stuck_n >= 3) { a->stuck_n = 0; plan_path(a, rng_range(NAV_NODES)); a->goal_t = 300; }
+            else a->path_len = 0;                       // replan around the bad edge
+        } else if (c->forward) a->stuck_n = 0;
+        a->stuck_t = 0; a->stuck_x = x8(a); a->stuck_z = z8(a);
+    }
+}
+
+// ---------------------------------------------------------------- player
+// Zoom levels per weapon, after the source tags: pistol, rocket and fuel rod 2x, sniper 2x then 8x.
+static int zoom_levels(const Actor *a) {
+    int w = a->weapon[a->cur];
+    return w == W_SNIPER ? 3 : (w == W_PISTOL || w == W_ROCKET || w == W_FUELROD) ? 2 : 1;
+}
+static int zoom_mult(const Actor *a) {
+    if (!a->zoom) return 1;
+    return a->weapon[a->cur] == W_SNIPER && a->zoom == 2 ? 8 : 2;
+}
+static u8 radial_disabled(const Actor *a) {
+    u8 m = 0;
+    if (zoom_levels(a) == 1) m |= 1 << W_RZOOM;
+    if (!a->frags || !a->plasmas) m |= 1 << W_RGRENADE;
+    return m;
+}
+
+// ---------------------------------------------------------------- command words
+// Every human's input reaches the sim as two 16-bit words per tick (one u32:
+// low | high << 16), built on its own console and decoded identically on every
+// console. Both have bit 15 set and carry the stream sequence in bits 0-2 (net.c):
+//   low:  3-4 forward (1 fwd, 2 back); 5-6 strafe (1 right, 2 left); 7 fire held;
+//         8 fire pressed; 9 jump; 10-13 action (radial wedge, swap, grenade
+//         throw, melee, use); 14 pitch change sign. "Pressed" without "held"
+//         (which no layout sends otherwise) means pressed + held with no
+//         point-blank smart melee: the HCE layout melees on its own button.
+//   high: 3-10 turn (bit 10 sign, 3-9 magnitude 0..126); 11-14 pitch change magnitude 0..15
+// Turn and pitch change are analog, piecewise linear: fine steps for slow aim,
+// coarse ones for fast turns. Everything that shapes them (D-pad turn
+// acceleration, motion aim, sensitivity, invert, aim slowdown, rotational
+// tracking, auto-level) runs on the local console; the sim applies the values.
+// Radial and pause state stay local too; only the chosen action travels.
+enum { ACT_NONE, ACT_SWAP, ACT_ZOOM, ACT_NADE_TYPE, ACT_FLASH, ACT_CROUCH, ACT_USE, ACT_MELEE, ACT_THROW };
+#define W_FWD(v)   ((v) << 3)
+#define W_STR(v)   ((v) << 5)
+#define W_FIRE     0x0080
+#define W_FIRE_HIT 0x0100
+#define W_JUMP     0x0200
+#define W_ACT(v)   ((v) << 10)
+#define W_PSIGN    0x4000
+#define W_TURN(c)  ((u32)(c) << 19)             // high word bits 3-10
+#define W_PMAG(m)  ((u32)(m) << 27)             // high word bits 11-14
+
+// Turn per tick (binary angle): 4 per step up to 256, then 20 per step (max 1496).
+static s32 turn_of(int c) { int m = c & 127; s32 v = m <= 64 ? m * 4 : 256 + (m - 64) * 20; return (c & 128) ? -v : v; }
+static int turn_code(s32 want) {
+    int neg = want < 0; s32 a = neg ? -want : want;
+    int m = a <= 256 ? (a + 1) >> 2 : 64 + (a - 256 + 9) / 20;   // halves round down: a carried residual cannot flip-flop
+    if (m > 126) m = 126;
+    return m ? (neg ? 128 | m : m) : 0;
+}
+// Pitch change per tick: 12 per step up to 72, then 48 per step (max 504).
+// Every step is a multiple of 12, and so is PITCH_MAX, so auto-level reaches 0.
+static s32 pitch_of(int m, int neg) { s32 v = m <= 6 ? m * 12 : 72 + (m - 6) * 48; return neg ? -v : v; }
+static u32 pitch_bits(s32 want) {
+    int neg = want < 0; s32 a = neg ? -want : want;
+    int m = a <= 72 ? (a + 5) / 12 : 6 + (a - 72 + 23) / 48;
+    if (m > 15) m = 15;
+    return m ? W_PMAG(m) | (neg ? W_PSIGN : 0) : 0;
+}
+
+static u8 ui_fire_latch, ui_pending;          // local console only
+// HCE layout, local: START held ticks, START+SELECT combo latch (no tap
+// action or swap until both are released), scoreboard peek while START is held.
+#define START_TAP_TICKS  6                    // released sooner: reload / pick up
+#define START_PEEK_TICKS 12                   // held this long: scoreboard
+static u8 st_t, st_combo, score_peek;
+static int pause_pressed(void) {
+    if (profile.layout != LAYOUT_HCE) return (key_hit & KEY_START) != 0;
+    u16 k = key_held, h = key_hit;
+    if ((k & KEY_START) && (k & KEY_SELECT) && (h & (KEY_START | KEY_SELECT))) {   // whichever came second
+        st_combo = 1; radial_cancel(); score_peek = 0;
+        return 1;
+    }
+    return 0;
+}
+static u32 cmd_words[MAX_ACTORS];             // this tick's command per human
+
+// ---- local look shaping (this console only; reads sim state, never writes it)
+static u8 lk_hold, lk_on, lk_probe, lk_fresh; // D-pad turn held (acceleration); reticle on target; probe phase
+static s8 lk_tgt = -1;                        // aim assist target under the reticle
+static u16 lk_bear;                           // its bearing last tick (rotational tracking)
+static s16 lk_frac;                           // turn quantisation carried to the next tick
+static s32 lk_pred;                           // the sim's pitch once every command sent so far has run
+EWRAM_BSS static s16 lk_pred_at[64];          // lk_pred after the command for tick t
+EWRAM_BSS volatile s16 dbg_aim[8];            // harness readout: pitch, yaw, pitch_px, turn sent, on target, pitch change sent, target
+
+static void lk_reset(void) {
+    lk_hold = lk_on = lk_probe = 0; lk_tgt = -1; lk_frac = 0; lk_pred = 0;
+    for (int i = 0; i < 64; i++) lk_pred_at[i] = 0;
+}
+
+static s32 clamp_pitch(s32 p) { return p > PITCH_MAX ? PITCH_MAX : p < -PITCH_MAX ? -PITCH_MAX : p; }
+
+// A command for tick t that build_word did not make (neutral while paused).
+static void lk_neutral(u32 t) { lk_pred_at[t & 63] = lk_pred; }
+
+// Motion aim: gyro -> turn rate; tilt -> pitch (position, neutral = level);
+// TILT FULL also turns from left/right tilt past a dead zone. Gains are per
+// sensitivity step (1..10, 5 = default); hardware scaling is untested.
+static void motion_look(const Actor *a, s32 *turn, s32 *want, int *look) {
+    int m = profile.motion_mode, sens = profile.motion_sens, zm = zoom_mult(a);
+    if (m == MOTION_GYRO_TURN && motion_gyro_ok()) {
+        s32 g = motion.gyro_z;
+        g = g > 6 ? g - 6 : g < -6 ? g + 6 : 0;            // dead zone
+        *turn += g * sens * 7 / (5 * zm);                   // 200 counts at sensitivity 5: 1400 per tick
+    }
+    if (m >= MOTION_TILT_LOOK && motion_tilt_ok()) {
+        s32 ty = profile.invert_y ? motion.tilt_y : -motion.tilt_y;   // window: top away from you looks down
+        ty = ty > 8 ? ty - 8 : ty < -8 ? ty + 8 : 0;
+        *want = clamp_pitch(ty * sens * PITCH_MAX / (5 * 256));       // 256 counts at sensitivity 5: full pitch
+        *look = 1;
+        if (m == MOTION_TILT_FULL) {
+            s32 tx = motion.tilt_x;
+            tx = tx > 40 ? tx - 40 : tx < -40 ? tx + 40 : 0;          // turning starts past a dead zone
+            *turn += tx * sens * 7 / (5 * zm);
+        }
+    }
+}
+
+// The nearest target (by angle) inside the slowdown cone with a clear line,
+// for aim slowdown and rotational tracking. Read-only LOS (store = 0).
+static int lk_probe_target(Actor *a, s32 cone, s32 range8) {
+    u8 cand[MAX_ACTORS]; s32 ca[MAX_ACTORS]; int nc = 0;
+    s32 ps = pitch_slope(a);
+    for (int i = 0; i < nact; i++) {
+        Actor *t = &act[i];
+        if (t == a || !t->alive) continue;
+        s32 dx = x8(t) - x8(a), dz = z8(t) - z8(a);
+        s32 d = (s32)isqrt((u32)(dx * dx + dz * dz));
+        if (d > range8 || d < 8) continue;
+        s16 ang = (s16)(fatan2(dx, dz) - a->yaw);
+        s32 aa = ang < 0 ? -ang : ang;
+        s32 c = cone + (d < 768 ? (768 - d) * 2 : 0);
+        if (aa >= c) continue;
+        if (!a->auto_pitch) {
+            s32 dv = ((y8(t) + 100 - y8(a) - EYE8) << 12) / d - ps; if (dv < 0) dv = -dv;
+            if (dv > ((c * 100) >> 8) + (90 << 12) / d) continue;
+        }
+        int k = nc++;
+        while (k > 0 && ca[k - 1] > aa) { ca[k] = ca[k - 1]; cand[k] = cand[k - 1]; k--; }
+        ca[k] = aa; cand[k] = i;
+    }
+    for (int k = 0; k < nc; k++) if (actor_los(a, &act[cand[k]], 0)) return cand[k];
+    return -1;
+}
+
+// Aim slowdown (turn x 0.4-0.7 while the reticle is on an enemy) and, at
+// HIGH/MAX, rotational tracking (part of a strafing target's angular speed is
+// added to the turn). Humans only, from this console's assist settings.
+static void lk_aim(Actor *a, s32 *turn) {
+    const AssistLv *L = &assist_lv[a->assist];
+    lk_on = 0;
+    if (a->assist == ASSIST_OFF) { lk_tgt = -1; return; }
+    int w = a->weapon[a->cur];
+    s32 range = w != W_NONE ? wdefs[w].range8 : 30 * 256;
+    s32 cone = ((w != W_NONE ? wdefs[w].autoaim : 900) * L->cone >> 8) * 3 / 2;   // a little wider than the autoaim cone
+    if (++lk_probe >= 4 || (lk_tgt >= 0 && !act[lk_tgt].alive)) {
+        lk_probe = 0;
+        int t = lk_probe_target(a, cone, range);
+        if (t != lk_tgt) lk_fresh = 1;
+        lk_tgt = t;
+    }
+    if (lk_tgt < 0) return;
+    Actor *t = &act[lk_tgt];
+    s32 dx = x8(t) - x8(a), dz = z8(t) - z8(a);
+    s32 d = (s32)isqrt((u32)(dx * dx + dz * dz));
+    u16 bear = fatan2(dx, dz);
+    s16 db = (s16)(bear - lk_bear);
+    lk_bear = bear;
+    s16 ang = (s16)(bear - a->yaw);
+    s32 aa = ang < 0 ? -ang : ang;
+    if (aa >= cone + (d < 768 ? (768 - d) * 2 : 0)) { lk_fresh = 1; return; }
+    lk_on = 1;
+    if (profile.aim_slowdown) *turn = *turn * L->slow / 256;
+    if (L->track && !lk_fresh && db > -1500 && db < 1500) *turn += db * L->track / 256;
+    lk_fresh = 0;
+}
+
+// Local console: keys and sensors -> command for tick t. Reads sim state only.
+static u32 build_word(Actor *a, u32 t) {
+    // Pitch prediction: correct for whatever the sim did that we did not
+    // predict (death, respawn, a clamp), for this and the in-flight commands.
+    s32 e = a->pitch - lk_pred_at[tick & 63];
+    if (e) { lk_pred += e; for (u32 k = tick + 1; k < t; k++) lk_pred_at[k & 63] += e; }
+    if (!a->alive) { lk_hold = 0; lk_frac = 0; lk_tgt = -1; lk_neutral(t); return NET_NEUTRAL2; }
+    u32 w = NET_NEUTRAL2;
+    u16 k = key_held, h = key_hit;
+    // Simulated sensor: while the layout's modifier is held the D-pad is the tilt, not movement.
+    int simtilt = profile.motion_sim && profile.motion_mode != MOTION_OFF && controls_sim_modifier(k);
+    int tdir, act = ACT_NONE, use = 0;
+    if (simtilt) tdir = 0;
+    else w |= W_FWD((k & KEY_UP) ? 1 : (k & KEY_DOWN) ? 2 : 0);
+    if (profile.layout == LAYOUT_HCE) {
+        // HCE: R fire, L grenade, B melee, A jump; with A held (after the
+        // jump) or when the sensor turns, D-pad left/right strafes.
+        int lr = simtilt ? 0 : (k & KEY_RIGHT) ? 1 : (k & KEY_LEFT) ? -1 : 0;
+        int sensor_turns = profile.motion_mode == MOTION_GYRO_TURN || profile.motion_mode == MOTION_TILT_FULL;
+        if (sensor_turns || (k & KEY_A)) { w |= W_STR(lr > 0 ? 1 : lr < 0 ? 2 : 0); tdir = 0; }
+        else tdir = lr;
+        if (ui_fire_latch) { if (!(k & KEY_R)) ui_fire_latch = 0; }
+        else if (h & KEY_R) w |= W_FIRE_HIT;           // pressed: decoded as pressed + held, no smart melee
+        else if (k & KEY_R) w |= W_FIRE;
+        if ((h & KEY_A) && !simtilt) w |= W_JUMP;
+        if (h & KEY_L) act = ACT_THROW;
+        if ((h & KEY_B) && !simtilt && !(k & KEY_SELECT)) { if (act) ui_pending = ACT_MELEE; else act = ACT_MELEE; }
+        // START: tap = reload / pick up (on release), hold = scoreboard; START + SELECT = pause (pause_pressed).
+        if (k & KEY_START) { if (st_t < 255) st_t++; if (k & KEY_SELECT) st_combo = 1; }
+        else {                                         // released (or tapped between two ticks: edge only)
+            if ((st_t || (h & KEY_START)) && st_t <= START_TAP_TICKS && !st_combo) use = 1;
+            st_t = 0; st_combo = 0;
+        }
+        score_peek = (k & KEY_START) && st_t >= START_PEEK_TICKS && !st_combo;
+    } else {
+        // CLASSIC: A fire (smart melee point-blank), B jump, L/R strafe, L+R grenade.
+        int both = (k & KEY_L) && (k & KEY_R);
+        if (!both && !simtilt) w |= W_STR((k & KEY_R) ? 1 : (k & KEY_L) ? 2 : 0);
+        tdir = simtilt ? 0 : (k & KEY_RIGHT) ? 1 : (k & KEY_LEFT) ? -1 : 0;
+        if (ui_fire_latch) { if (!(k & KEY_A)) ui_fire_latch = 0; }
+        else if (h & KEY_A) w |= W_FIRE | W_FIRE_HIT;  // a press always counts as held (a tap shorter than a tick)
+        else if (k & KEY_A) w |= W_FIRE;
+        if (h & KEY_B) w |= W_JUMP;
+        if (both && (h & (KEY_L | KEY_R))) act = ACT_THROW;
+        score_peek = 0;
+    }
+    int r = radial_input(k, h, radial_disabled(a));
+    int still = radial_open;                            // pad is neutral while the ring is up; the match keeps running
+    if (still) { w = NET_NEUTRAL2; act = ACT_NONE; tdir = 0; }
+    static const u8 rad_act[RAD_SWAP + 1] = { [RAD_SWAP] = ACT_SWAP, [RAD_ZOOM] = ACT_ZOOM, [RAD_GRENADE] = ACT_NADE_TYPE,
+        [RAD_FLASHLIGHT] = ACT_FLASH, [RAD_CROUCH] = ACT_CROUCH, [RAD_RELOAD] = ACT_USE, [RAD_MELEE] = ACT_MELEE };
+    int ra = r >= 0 && r <= RAD_SWAP ? rad_act[r] : 0;
+    if (r == RAD_PAUSE) { paused = 1; pause_sel = 0; }
+    if (ra) { if (act) ui_pending = act; act = ra; }       // two actions in one tick: the throw waits a tick
+    else if (!act && ui_pending) { act = ui_pending; ui_pending = 0; }
+    if (use && !still) { if (act) ui_pending = ACT_USE; else act = ACT_USE; }
+    // Turn: the D-pad accelerates as before (570 .. 1340 per tick), plus motion.
+    s32 turn = 0, want = 0; int look = 0;
+    if (tdir) { if (lk_hold < 12) lk_hold++; turn = tdir * (500 + lk_hold * 70); } else lk_hold = 0;
+    if (profile.motion_mode != MOTION_OFF && !still) motion_look(a, &turn, &want, &look);
+    if (!still) lk_aim(a, &turn); else lk_on = 0;
+    turn += lk_frac;
+    int tc = turn_code(turn);
+    s32 tq = turn_of(tc), fr = turn - tq;
+    lk_frac = fr > 32 ? 32 : fr < -32 ? -32 : fr;
+    // Pitch: toward the tilt pose, else back to level (CE-style auto-level).
+    s32 dp;
+    if (look) dp = want - lk_pred;
+    else { dp = -lk_pred / 16; if (lk_pred && dp > -12 && dp < 12) dp = lk_pred > 0 ? -12 : 12; }
+    u32 pb = pitch_bits(dp);
+    s32 dq = pitch_of((pb >> 27) & 15, pb & W_PSIGN);
+    lk_pred = clamp_pitch(lk_pred + dq);
+    lk_pred_at[t & 63] = lk_pred;
+    dbg_aim[3] = tq; dbg_aim[4] = lk_on; dbg_aim[5] = dq; dbg_aim[6] = lk_tgt;
+    return w | W_ACT(act) | W_TURN(tc) | pb;
+}
+
+// Every console: command -> Cmd for actor a (deterministic; may change a's sim state).
+static void decode_cmd(Actor *a, u32 w, Cmd *c) {
+    *c = (Cmd){ 0 };
+    if (!a->alive) return;
+    u16 lo = (u16)w, hi = (u16)(w >> 16);
+    int f = (lo >> 3) & 3, st = (lo >> 5) & 3;
+    c->forward = f == 1 ? 1 : f == 2 ? -1 : 0;
+    c->strafe = st == 1 ? 1 : st == 2 ? -1 : 0;
+    c->turn = turn_of((hi >> 3) & 0xFF);
+    c->pitch_d = pitch_of((hi >> 11) & 15, lo & W_PSIGN);
+    c->fire = (lo & W_FIRE) != 0; c->fire_hit = (lo & W_FIRE_HIT) != 0; c->jump = (lo & W_JUMP) != 0;
+    if (c->fire_hit && !c->fire) { c->fire = 1; c->nosmart = 1; }
+    u8 off = radial_disabled(a);
+    switch ((lo >> 10) & 15) {
+    case ACT_SWAP: c->swap = 1; break;
+    case ACT_ZOOM: if (!(off & (1 << W_RZOOM))) a->zoom = (a->zoom + 1) % zoom_levels(a); break;
+    case ACT_NADE_TYPE: if (!(off & (1 << W_RGRENADE))) { a->nade_type ^= 1; if (LOCAL(a)) sfx(SFX_MENU_MOVE, 0); } break;
+    case ACT_FLASH: a->flashlight ^= 1; if (LOCAL(a)) sfx(SFX_MENU_MOVE, 0); break;
+    case ACT_CROUCH: a->crouch ^= 1; break;
+    case ACT_USE: if (near_weapon_pickup(a) >= 0) c->pickup = 1; else c->reload = 1; break;
+    case ACT_MELEE: c->melee = 1; break;
+    case ACT_THROW: c->grenade = 1; break;
+    }
+}
+
+// Input robot for debug autoplay in deterministic modes and for the loopback
+// peer: reads sim state only, keeps its own random state, never calls rng()
+// or the LOS cache. It turns and pitches with analog values like motion aim.
+static u32 ap_seed[MAX_ACTORS] = { 0x1111u, 0x2222u, 0x3333u, 0x4444u };
+u32 net_autopilot_word(int slot, u32 t) {
+    (void)t;
+    Actor *a = &act[slot];
+    u32 w = NET_NEUTRAL2;
+    if (!a->alive) return w;
+    u32 *sd = &ap_seed[slot];
+    *sd = *sd * 1664525u + 1013904223u;
+    u32 r = *sd >> 12;
+    int best = -1; s32 bd = 0x7FFFFFFF;
+    for (int i = 0; i < nact; i++) {
+        Actor *o = &act[i];
+        if (o == a || !o->alive) continue;
+        s32 dx = x8(o) - x8(a), dz = z8(o) - z8(a);
+        s32 d = (dx >> 2) * (dx >> 2) + (dz >> 2) * (dz >> 2);
+        if (d < bd) { bd = d; best = i; }
+    }
+    int act_ = ACT_NONE;
+    s32 turn = 0, pd = -a->pitch / 4;
+    if (best >= 0) {
+        Actor *o = &act[best];
+        s16 ang = (s16)(fatan2(x8(o) - x8(a), z8(o) - z8(a)) - a->yaw);
+        if (ang > 1200 || ang < -1200) turn = ang > 3000 ? 1300 : ang < -3000 ? -1300 : ang * 2 / 5;
+        else turn = ang / 4;
+        s32 dx = x8(o) - x8(a), dz = z8(o) - z8(a);
+        s32 hd = (s32)isqrt((u32)(dx * dx + dz * dz));
+        s32 elev = (s16)fatan2(y8(o) + 100 - y8(a) - EYE8, hd);
+        pd = (clamp_pitch(elev) - a->pitch) / 3;
+        if (ang > -4000 && ang < 4000) { w |= W_FIRE; if ((r & 3) == 0) w |= W_FIRE_HIT; }
+        w |= W_FWD(bd > 64 * 64 ? 1 : ((r >> 3) & 7) == 0 ? 2 : 0);
+        if (bd < 40 * 40 && (r & 15) == 1) act_ = ACT_MELEE;
+        if (bd > 160 * 160 && (r & 255) == 2 && (a->frags || a->plasmas)) act_ = ACT_THROW;
+    } else {
+        w |= W_FWD(1);
+        if ((r & 31) < 4) turn = 900;
+    }
+    w |= W_STR(((r >> 6) & 7) < 3 ? ((r >> 9) & 1) + 1 : 0);
+    if (((r >> 10) & 63) == 0) w |= W_JUMP;
+    if (!act_) {
+        u32 q = (r >> 16) & 511;
+        act_ = q == 3 ? ACT_SWAP : q == 5 ? ACT_USE : q == 7 ? ACT_CROUCH : q == 9 ? ACT_NADE_TYPE : q == 11 ? ACT_ZOOM : ACT_NONE;
+    }
+    return w | W_ACT(act_) | W_TURN(turn_code(turn)) | pitch_bits(pd);
+}
+
+// ---------------------------------------------------------------- match flow
+static void check_score(void) {
+    if (game_over) return;
+    for (int i = 0; i < nact; i++) if (act[i].kills >= setup.score_limit) {
+        game_over = 1; game_over_t = 120;
+        sfx_event(EV_ANN_GAME_OVER, 0, 4);
+        message(actor_name(i), i == local_player ? " WIN!" : " WINS");
+        motion_rumble(0);
+    }
+}
+
+// ---- record / replay (determinism test; tools/mgba_harness.py determinism)
+#define REP_TICKS 1024              // 2 humans x 4 bytes per tick: 8 KB of EWRAM
+#define REP_HUMANS 2                // harness recordings: solo or the 2-human loopback (EWRAM is the large maps' limit)
+volatile u16 dbg_replay;          // harness: 1 = record the next match, 2 = replay the recording
+volatile u16 dbg_rec_ticks;       // ticks to record (0 = until the match ends or the buffer is full)
+volatile u16 dbg_link_loop;       // harness: the next Quick Battle is a 2-human lockstep match over the loopback peer
+volatile u16 dbg_desync;          // harness self-test: replay pass 2 nudges one actor at tick 450
+void net_loop_reset(void);
+EWRAM_BSS u32 rep_words[REP_TICKS][REP_HUMANS];
+EWRAM_BSS u32 rep_hash[3][REP_TICKS / 30 + 2];       // [0] recording, [1] [2] replay passes
+typedef struct { u32 seed, nhumans, bots, difficulty, score_limit, ticks, nhash[3], pass, sync_checks, resends, loadout, aim, map, suicide; } RepInfo;   // aim: 4 bits per human
+EWRAM_BSS RepInfo rep_info;
+static int rep_mode, rep_pass;    // latched at match start
+static u32 rep_frame_rng = 1;
+
+static u32 sim_hash(void) {
+    u32 h = 2166136261u ^ tick;
+#define MIX(v) h = (h ^ (u32)(v)) * 16777619u
+    for (int i = 0; i < nact; i++) {
+        const Actor *a = &act[i];
+        MIX(a->x); MIX(a->y); MIX(a->z); MIX(a->yaw);
+        MIX(a->health | (a->shield << 16)); MIX(a->overshield | (a->alive << 16) | (a->cur << 24));
+        MIX(a->weapon[0] | (a->weapon[1] << 8) | (a->frags << 16) | (a->plasmas << 24));
+        MIX(a->mag[0] | (a->mag[1] << 16)); MIX(a->reserve[0] | (a->reserve[1] << 16));
+        MIX(a->kills | (a->deaths << 16));
+        MIX(a->heat[0] | (a->heat[1] << 16)); MIX(a->charge | (a->burn << 16) | (a->overheat << 31));
+        MIX((u16)a->pitch | (a->assist << 16) | (a->auto_pitch << 20));
+        MIX(a->camo | (a->camo_reveal << 16)); MIX(a->os_charge);
+    }
+    int np = 0;
+    for (int i = 0; i < MAX_PROJ; i++) if (proj[i].type != P_NONE) { np++; MIX(proj[i].x); MIX(proj[i].y); MIX(proj[i].z); }
+    MIX(np);
+    u32 pm = 0;
+    for (int i = 0; i < npick && i < 32; i++) pm |= (u32)pick[i].present << i;
+    MIX(pm); MIX(npick);
+    MIX(rng_peek());
+#undef MIX
+    return h;
+}
+
+static void match_init(void) {
+    radial_reset();
+    REG_BLDCNT = 0;
+    rep_mode = dbg_replay;
+    lockstep = link_match.active;
+    det = lockstep || rep_mode;
+    nhumans = 1; local_player = 0;
+    if (lockstep) {
+        nhumans = 0;
+        for (int i = 0; i < 5; i++) if (link_match.human_mask & (1 << i)) {
+            if (i == link_match.self_id) local_player = nhumans;
+            if (nhumans < MAX_ACTORS) human_id[nhumans] = i;
+            nhumans++;
+        }
+    }
+    u32 seed = lockstep ? link_match.seed * 2654435761u + 0x51ED27u : rng_peek();
+    if (rep_mode == 2) {             // replay: everything from the recording
+        seed = rep_info.seed; nhumans = rep_info.nhumans; local_player = 0;
+        setup.bots = rep_info.bots; setup.difficulty = rep_info.difficulty; setup.score_limit = rep_info.score_limit;
+        setup.loadout[0] = rep_info.loadout & 0xFF; setup.loadout[1] = rep_info.loadout >> 8;
+        setup.suicide_penalty = rep_info.suicide;
+        rep_pass = rep_info.pass < 2 ? ++rep_info.pass : 2;
+        rep_info.nhash[rep_pass] = 0;
+    }
+    if (rep_mode == 2) setup.map = rep_info.map;   // replay: the recorded map
+    if (lockstep) setup.map = link_match.map;
+    if (setup.map >= MAP_COUNT) setup.map = 0;
+    if (setup.map != map_id || map_style_for != setup.map) {
+        if (setup.map != map_id) map_select(setup.map);
+        map_style_for = setup.map;
+        for (int i = 0; i < STREAK_TYPES * STREAK_REC; i++)   // colours 0-8 of each record (0 = none stays 0)
+            map_streak_style[i] = (i % STREAK_REC) <= 8 ? map_cur.spr_remap[streak_style[i]] : streak_style[i];
+    }
+    {   // kill plane: a unit below the lowest collision vertex
+        s32 lo = 0x7FFF;
+        for (int i = 0; i < COL_VERTS; i++) if (col_verts[i * 3 + 1] < lo) lo = col_verts[i * 3 + 1];
+        kill_y = lo - 256;
+    }
+    nact = nhumans + setup.bots;
+    if (nact > MAX_ACTORS) nact = MAX_ACTORS;
+    if (det) rng_seed(seed);
+    if (rep_mode == 1) {
+        rep_info.seed = seed; rep_info.nhumans = nhumans; rep_info.bots = nact - nhumans;
+        rep_info.difficulty = setup.difficulty; rep_info.score_limit = setup.score_limit;
+        rep_info.ticks = 0; rep_info.nhash[0] = 0; rep_info.pass = 0;
+        rep_info.loadout = setup.loadout[0] | (setup.loadout[1] << 8);
+        rep_info.map = setup.map;
+        rep_info.suicide = setup.suicide_penalty;
+    }
+    // Starting weapons: the Quick Battle choice; link matches use the default
+    // (the setting is not part of the link SETTINGS message).
+    loadout[0] = setup.loadout[0] < NUM_W ? setup.loadout[0] : W_AR;
+    loadout[1] = setup.loadout[1] < NUM_W && setup.loadout[1] != loadout[0] ? setup.loadout[1] : W_NONE;
+    if (lockstep) { loadout[0] = W_AR; loadout[1] = W_PISTOL; }
+    for (int i = 0; i < MAX_ACTORS; i++) act[i] = (Actor){ 0 };
+    for (int i = 0; i < MAX_ACTORS; i++) for (int j = 0; j < MAX_ACTORS; j++) { los_tick[i][j] = 0; los_ok[i][j] = 0; }
+    for (int i = 0; i < MAX_PROJ; i++) proj[i].type = P_NONE;
+    for (int i = 0; i < MAX_FX; i++) fx[i].active = 0;
+    stuck_flash = 0;
+    for (int i = 0; i < MAX_TRACERS; i++) trc[i].life = 0;
+    for (int i = 0; i < MAX_RIBBONS; i++) rib[i].life = 0;
+    for (int i = 0; i < MAX_ACTORS; i++) avis[i] = (ActorVis){ 0 };
+    for (int i = 0; i < MAX_DECALS + MAX_SCORCH; i++) decals[i].kind = 255;
+    decal_next[0] = decal_next[1] = 0;
+    water_scan();
+    init_pickups();
+    for (int i = 0; i < nact; i++) { act[i].team = i; act[i].is_bot = i >= nhumans; act[i].alive = 0; }
+    // Humans' aim settings (they change the sim, so every console must agree):
+    // our profile in solo and the loopback test, the host's START bundle in a
+    // link match, the recording in a replay. Names are presentation only.
+    u32 aimrec = 0;
+    for (int i = 0; i < nhumans && i < MAX_ACTORS; i++) {
+        u32 cfg = (profile.aim_assist & 7) | (profile.auto_pitch ? 8 : 0);
+        if (rep_mode == 2) cfg = (rep_info.aim >> (i * 4)) & 15;
+        else if (lockstep && !link_match.loopback) cfg = net_aim[human_id[i]];
+        act[i].assist = (cfg & 7) < ASSIST_LEVELS ? cfg & 7 : ASSIST_HIGH;
+        act[i].auto_pitch = (cfg >> 3) & 1;
+        aimrec |= cfg << (i * 4);
+        const char *n = i == local_player ? profile.name : lockstep && !link_match.loopback ? net_peer_name(human_id[i]) : 0;
+        char *o = human_name[i]; int k = 0;
+        if (n && n[0]) { while (n[k] && k < 11) { o[k] = n[k]; k++; } }
+        else { const char *d = "PLAYER "; while (*d) o[k++] = *d++; o[k++] = '1' + i; }
+        o[k] = 0;
+    }
+    if (rep_mode == 1) rep_info.aim = aimrec;
+    lk_reset(); rumble_t = 0;
+    for (int i = 0; i < nact; i++) spawn_actor(&act[i]);
+    ui_fire_latch = 1; ui_pending = 0;
+    for (int i = 0; i < MAX_ACTORS; i++) cmd_words[i] = NET_NEUTRAL2;
+    tick = 0; game_over = 0; paused = 0; quit_to_menu = 0; restart = 0;
+    msg_t[0] = msg_t[1] = 0;
+    nfeed = 0; medal_txt = 0;
+    message("SLAYER - ", map_cur.name);
+    sfx_event(EV_ANN_SLAYER, 0, 4);
+}
+
+// Harness screenshot hooks (never set on hardware): hold actor 0 / 1 at a
+// pose, and lay every pickup kind out in a row in front of the player.
+volatile s16 dbg_place[2][5];     // x, y, z (Q8), yaw, on: 1 hold all, 3 = drop from y then hold x/z/yaw (2)
+volatile u16 dbg_showcase;        // 1 = lay out at the next tick, 2 = done
+volatile u16 dbg_bot_fire;        // harness: the held bot (actor 1) fires along its facing (screenshots of streaks from the side)
+volatile u16 dbg_power;           // harness (powertest): low byte 1 = active camo, 2 = overshield; high byte the actor
+// Harness: Actor field offsets and size (ROM only).
+const u16 dbg_actor_off[] = { sizeof(Actor), offsetof(Actor, camo), offsetof(Actor, camo_reveal), offsetof(Actor, overshield),
+                              offsetof(Actor, os_charge), offsetof(Actor, shield), offsetof(Actor, target), offsetof(Actor, alive),
+                              offsetof(Actor, health), offsetof(Actor, bloom), offsetof(Actor, spin), offsetof(Actor, needles_stuck) };
+static void dbg_hooks(void) {
+    if (dbg_power) {
+        Actor *a = &act[(dbg_power >> 8) < nact ? dbg_power >> 8 : 0];
+        if ((dbg_power & 0xFF) == 1) { a->camo = CAMO_TICKS; a->camo_reveal = 0; }
+        if ((dbg_power & 0xFF) == 2) a->os_charge = OS_CHARGE;
+        dbg_power = 0;
+    }
+    for (int k = 0; k < 2 && k < nact; k++) if (dbg_place[k][4] && act[k].alive) {
+        Actor *a = &act[k];
+        a->x = dbg_place[k][0] << 4; a->z = dbg_place[k][2] << 4;
+        a->yaw = dbg_place[k][3]; a->vx = a->vz = 0;
+        if (dbg_place[k][4] == 1) { a->y = dbg_place[k][1] << 4; a->vy = 0; }
+        else if (dbg_place[k][4] == 3) { a->y = dbg_place[k][1] << 4; a->vy = 0; dbg_place[k][4] = 2; }   // drop once, then the floor holds it
+        if (k && !dbg_bot_fire) { a->cooldown = 30; a->walk_phase = 0; }  // a held bot does not shoot (unless told to)
+        a->safe_y = 0; if (dbg_place[k][4] == 1) a->on_ground = 0;   // teleports are not falls (fall guard)
+    }
+    if (dbg_showcase == 1 && act[local_player].alive) {
+        Actor *a = &act[local_player];
+        s32 sn = fsin(a->yaw), cs = fcos(a->yaw);
+        for (int k = 0; k <= K_PLASMA_NADE && npick < MAX_PICKUPS; k++) {
+            s32 f = 300, sd = (k - 6) * 110;               // 1.2 units ahead, 0.43 apart
+            Pickup *q = &pick[npick++];
+            *q = (Pickup){ x8(a) + ((sn * f + cs * sd) >> 14), y8(a), z8(a) + ((cs * f - sn * sd) >> 14), k, 1, 1, 30000, 0, -1, -1 };
+        }
+        dbg_showcase = 2;
+    }
+}
+
+static void sim_tick(void) {
+    u32 t0 = timer_cycles();
+    tick++;
+    Cmd cmds[MAX_ACTORS];
+    extern volatile u16 dbg_autoplay;
+    legacy_auto = dbg_autoplay && !det;        // solo benchmark: the player drives like a bot (bot brain, sim rng)
+    for (int i = 0; i < nact; i++) {
+        if (act[i].is_bot || (i == local_player && legacy_auto)) bot_think(&act[i], &cmds[i]);
+        else decode_cmd(&act[i], cmd_words[i], &cmds[i]);
+    }
+    if (dbg_bot_fire && !det && nact > 1 && dbg_place[1][4]) {   // harness only: never in lockstep or replay
+        Cmd *c = &cmds[1];
+        c->forward = c->strafe = c->turn = c->pitch_d = 0; c->jump = c->swap = c->grenade = c->pickup = c->melee = c->reload = 0;
+        int bw = act[1].weapon[act[1].cur];
+        c->fire_hit = (tick & 1) == 0; c->fire = bw < NUM_W && wdefs[bw].automatic ? 1 : c->fire_hit;
+        act[1].target = -1;
+    }
+    u32 t1 = timer_cycles();
+    for (int i = 0; i < nact; i++) actor_tick(&act[i], &cmds[i]);
+    u32 t2 = timer_cycles();
+    update_projectiles();
+    u32 t3 = timer_cycles();
+    prof_acc.bots += t1 - t0; prof_acc.move += t2 - t1; prof_acc.proj += t3 - t2; prof_acc.ticks += 100;
+    update_pickups();
+    if (!det) dbg_hooks();
+    for (int i = 0; i < MAX_DECALS + MAX_SCORCH; i++) {
+        Decal *d = &decals[i];
+        if (d->kind < DC_KINDS && ++d->age >= decal_time[d->kind * 3]) d->kind = 255;
+    }
+    for (int i = 0; i < MAX_FX; i++) if (fx[i].active && ++fx[i].timer >= (fx[i].type >= FX_IMP ? impact_seq[(fx[i].type - FX_IMP) * 4 + 3] >> 8 : 2)) {
+        fx[i].timer = 0;
+        int ft = fx[i].type;
+        if (ft >= FX_IMP) { if (++fx[i].frame >= (impact_seq[(ft - FX_IMP) * 4 + 3] & 0xFF)) fx[i].active = 0; continue; }
+        int frames_n = ft == FX_EXPLODE || ft == FX_FREXPLODE || ft == FX_SUPER ? 8 : ft >= FX_FRAGEXP && ft <= FX_COLUMN ? 6 : ft == FX_CLODS ? 4 : 2;
+        if (++fx[i].frame >= frames_n) fx[i].active = 0;
+    }
+    for (int i = 0; i < MAX_ACTORS; i++) {
+        ActorVis *v = &avis[i];
+        if (v->flash) v->flash--;
+        if (v->fire) v->fire--;
+        if (v->melee) v->melee--;
+        if (v->hit) v->hit--;
+    }
+    for (int i = 0; i < MAX_TRACERS + MAX_RIBBONS; i++) {
+        Tracer *t = i < MAX_TRACERS ? &trc[i] : &rib[i - MAX_TRACERS];
+        if (!t->life) continue;
+        if (t->age < 255) t->age++;
+        if (t->age >= t->life && t->drawn) t->life = 0;
+    }
+    if (stuck_flash) stuck_flash--;
+    for (int i = 0; i < 2; i++) if (msg_t[i] > 0) msg_t[i]--;
+    if (game_over && --game_over_t <= 0) quit_to_menu = 2;
+}
+
+// After every deterministic tick: record / replay bookkeeping and the hash.
+static void after_tick(void) {
+    if (!det) return;
+    if (dbg_desync && rep_mode == 2 && rep_pass == 2 && tick == 450) act[nact - 1].x += 16;
+    if (rep_mode == 1 && tick <= REP_TICKS) {
+        for (int h = 0; h < nhumans && h < REP_HUMANS; h++) rep_words[tick - 1][h] = cmd_words[h];
+        rep_info.ticks = tick;
+    }
+    if (tick % 30 == 0) {
+        u32 hh = sim_hash();
+        if (lockstep) net_hash(tick, hh);
+        int pass = rep_mode == 1 ? 0 : rep_mode == 2 ? rep_pass : -1;
+        if (pass >= 0 && rep_info.nhash[pass] < REP_TICKS / 30 + 2) rep_hash[pass][rep_info.nhash[pass]++] = hh;
+    }
+    if (rep_mode == 1 && (tick >= REP_TICKS || (dbg_rec_ticks && tick >= dbg_rec_ticks))) {
+        if (!quit_to_menu) quit_to_menu = 1;
+        dbg_replay = 0;
+    }
+    if (rep_mode == 2 && tick >= rep_info.ticks && !quit_to_menu) quit_to_menu = 1;
+}
+
+// ---------------------------------------------------------------- drawing
+// Fire frame / muzzle flash for actor i this frame (call once per drawn frame).
+// Every shot shows for at least one drawn frame; fast automatics alternate
+// frames while firing, so their flash flickers at a rate the frame rate can show.
+static int fire_visual(int i, int w) {
+    ActorVis *v = &avis[i];
+    int nw = v->seq != v->seen, on;
+    v->seen = v->seq;
+    if (w < NUM_W && wdefs[w].automatic && wdefs[w].rate <= 3) on = nw && !v->prev;
+    else on = nw || v->flash > 0;
+    v->prev = on;
+    return on;
+}
+
+static inline const u8 *streak_sty(int st) { return &map_streak_style[st * STREAK_REC]; }
+// Projectile streak per type: style, launch life (for the age) and speed (Q8 per tick).
+static const u8 proj_streak[P_FLAME + 1] = { 0, ST_ROCKET, ST_NEEDLE, ST_PLASMA_RIFLE, 0, 0, ST_PLASMA_PISTOL, ST_OVERCHARGE, ST_FUELROD, ST_FLAME };
+static const u16 proj_speed8[P_FLAME + 1] = { 1, TW_SPEED_3 >> 4, NEEDLE_SPEED >> 4, TW_SPEED_5 >> 4, 1, 1, TW_SPEED_7 >> 4, 1100 >> 4, FR_SPEED >> 4, FLAME_SPEED >> 4 };
+
+static void draw_projectile_streak(const Proj *q) {
+    Streak k;
+    const u8 *y = streak_sty(proj_streak[q->type]);
+    k.style = y; k.wmul = 16; k.alpha = 16; k.fixc = 0;
+    s32 hx = q->x >> 4, hy = q->y >> 4, hz = q->z >> 4;
+    s32 vx = q->vx >> 4, vy = q->vy >> 4, vz = q->vz >> 4;
+    s32 age = (q->type == P_FLAME ? FLAME_LIFE : 150) - q->life;
+    if (q->owner == local_player && age < 8 && !q->bounces) {
+        // Our own shots leave the sim at the body's centre line; for the first
+        // ticks draw them from the viewmodel's barrel (right and down), easing in.
+        const Actor *o = &act[local_player];
+        s32 k8 = (8 - age) * 32, rx = (fcos(o->yaw) * 41) >> 14, rz = (-fsin(o->yaw) * 41) >> 14;
+        hx += (rx * k8) >> 8; hz += (rz * k8) >> 8; hy -= (16 * k8) >> 8;
+    }
+    k.hx = hx; k.hy = hy; k.hz = hz;
+    if (q->type == P_NEEDLE && q->bounces == 1) {          // embedded: a shard sticking out of the body
+        k.hx = hx + (vx >> 1); k.hz = hz + (vz >> 1);
+        k.tx = hx - (vx >> 2); k.ty = hy; k.tz = hz - (vz >> 2);
+        k.wmul = 12;
+        render_streak(&k);
+        return;
+    }
+    s32 kq;                                               // trail length in ticks of travel, Q8
+    if (q->type == P_NEEDLE && q->bounces == 2) { kq = 2 << 8; if (q->life < 16) k.alpha = q->life; }   // stuck: fades out
+    else {
+        s32 len8 = y[12] | (y[13] << 8);
+        kq = (len8 << 8) / proj_speed8[q->type];
+        if (kq > (age + 1) << 8) kq = (age + 1) << 8;     // no trail behind the muzzle
+        if (q->type == P_FLAME) { k.wmul = 8 + age; k.alpha = 16 - (age >> 1); }   // the jet spreads and thins as it slows
+    }
+    k.tx = hx - ((vx * kq) >> 8); k.ty = hy - ((vy * kq) >> 8); k.tz = hz - ((vz * kq) >> 8);
+    render_streak(&k);
+}
+
+static void draw_tracers(void) {
+    for (int i = 0; i < MAX_RIBBONS + MAX_TRACERS; i++) {        // ribbons first: they own the streak budget
+        Tracer *t = i < MAX_RIBBONS ? &rib[i] : &trc[i - MAX_RIBBONS];
+        if (!t->life) continue;
+        t->drawn = 1;
+        int a = t->age < t->life ? t->age : t->life - 1;
+        Streak k;
+        k.style = streak_sty(t->style); k.wmul = 16; k.alpha = 16; k.fixc = 0;
+        s32 dx = t->x1 - t->x0, dy = t->y1 - t->y0, dz = t->z1 - t->z0;
+        if (t->kind == TR_SNIPER) {                       // smoke ribbon over the whole path
+            s32 drift = (a * 13) >> 5;                    // rises ~0.06 units over its life
+            k.hx = t->x1; k.hy = t->y1 + drift; k.hz = t->z1; k.tx = t->x0; k.ty = t->y0 + drift; k.tz = t->z0;
+            int ci = a / 5; if (ci > 7) ci = 7;           // colour by age: warm white -> grey smoke
+            k.fixc = k.style[ci];
+            k.alpha = a < 12 ? 16 : 16 - (((a - 12) * 15) >> 5);
+            k.wmul = 16 + a * 2;                          // widens as it disperses
+        } else {                                          // the last tick of travel, motion-blurred, toward the hit point
+            s32 hd = (a + 1) * TR_SPEED, td;
+            if (hd >= t->len) { hd = t->len; if (a == t->life - 1 && a) k.alpha = 11; }
+            td = hd - TR_SPEED; if (td < 0) td = 0;
+            s32 fh = frac_q(hd, t->len, 12), ft = frac_q(td, t->len, 12);
+            k.hx = t->x0 + ((dx * fh) >> 12); k.hy = t->y0 + ((dy * fh) >> 12); k.hz = t->z0 + ((dz * fh) >> 12);
+            k.tx = t->x0 + ((dx * ft) >> 12); k.ty = t->y0 + ((dy * ft) >> 12); k.tz = t->z0 + ((dz * ft) >> 12);
+        }
+        render_streak(&k);
+    }
+}
+
+// Decals as billboards on the hit point, squashed by the view angle to the
+// surface (floors in height, walls in width) and drawn a unit early in the
+// front-to-back order so the surface under them does not claim their pixels
+// first. Back faces and sub-pixel marks are skipped; the foliage impostors keep
+// their billboard slots. Cost cap: at most DECAL_DRAW marks and DECAL_PX
+// projected pixels a frame (scorches first, then the newest holes), about 3 %
+// of a frame at worst.
+#define DECAL_DRAW 6
+#define DECAL_PX   300
+static void draw_decals(void) {
+    int room = render_bb_room(), px_left = DECAL_PX;
+    s32 cam_fx = fsin(camera.yaw) >> 7, cam_fz = fcos(camera.yaw) >> 7;    // view direction, Q7
+    if (room > DECAL_DRAW) room = DECAL_DRAW;
+    for (int k = 0; k < MAX_DECALS + MAX_SCORCH && room > 0 && px_left > 0; k++) {
+        int i;                                                         // newest first (no divides: Thumb in ROM)
+        if (k < MAX_SCORCH) { i = decal_next[1] - 1 - k; if (i < 0) i += MAX_SCORCH; i += MAX_DECALS; }
+        else { i = decal_next[0] - 1 - (k - MAX_SCORCH); if (i < 0) i += MAX_DECALS; }
+        const Decal *d = &decals[i];
+        if (d->kind >= DC_KINDS) continue;
+        s32 vx = camera.x - d->x, vy = camera.y - d->y, vz = camera.z - d->z;
+        s32 nv = d->nx * vx + d->ny * vy + d->nz * vz;             // normal (Q7) . view (Q8)
+        if (nv <= 0) continue;
+        if (vx > 16 * 256 || vx < -16 * 256 || vz > 16 * 256 || vz < -16 * 256) continue;
+        if (vx * cam_fx + vz * cam_fz > 0) continue;                  // behind the camera
+        s32 ax = vx < 0 ? -vx : vx, ay = vy < 0 ? -vy : vy, az = vz < 0 ? -vz : vz;
+        s32 m = ax > ay ? (ax > az ? ax : az) : (ay > az ? ay : az);
+        s32 dist = m + (((ax + ay + az - m) * 3) >> 3);                 // ~ length, within 10 %
+        const u16 *di = &decal_info[d->kind * 14], *dt = &decal_time[d->kind * 3];
+        s32 size = di[13] * 2;
+        if (size * 86 * 2 < dist * 3 || dist < 4) continue;            // under 1.5 px across
+        u32 inv = recip_tab[dist >> 2];                                // 2^24 / (dist / 4)
+        s32 spx = (s32)(((u32)(size * 86) * (inv >> 10)) >> 16);       // projected size, px
+        px_left -= spx * spx;
+        s32 c8 = (s32)(((u32)(nv >> 6) * (inv >> 9)) >> 6);            // cos(view, normal) Q8: nv * 2 / dist
+        c8 = c8 < 48 ? 48 : c8 > 256 ? 256 : c8;
+        int hot = dt[2] && d->age < dt[2];
+        int fade = d->age + dt[1] >= dt[0] ? 1 + (d->age + dt[1] - dt[0]) * 2 / dt[1] : 0;
+        if (fade > 2) fade = 2;
+        const u16 *cell = di + (dt[2] && !hot ? 6 : 0) + fade * 2;
+        Billboard b = { 0 };
+        b.sheet = spr_decals + cell[1] * SPR_DECALS_W + cell[0]; b.sheet_w = SPR_DECALS_W; b.fw = b.fh = di[12];
+        b.w = b.h = size;
+        if (d->ny > 90 || d->ny < -90) b.h = (size * c8) >> 8; else b.w = (size * c8) >> 8;
+        b.x = d->x + (d->nx >> 4); b.z = d->z + (d->nz >> 4);
+        b.y = d->y + (d->ny >> 4) - b.h / 2;
+        b.bright = hot; b.zbias = 8;
+        render_billboard(&b); room--;
+    }
+}
+
+volatile u16 dbg_level_view;      // harness A/B: draw the local view level (the bench player pitches like a bot)
+volatile s16 dbg_view_pitch;      // harness (skysweep): render the local view at this pitch (binary angle; 0 = off)
+volatile u16 dbg_view_zoom;       // harness (skysweep): render the local view at this zoom (0 = off)
+static void draw_world(void) {
+    Actor *p = &act[local_player];
+    camera.x = x8(p); camera.z = z8(p);
+    camera.y = y8(p) + (p->alive ? (p->crouch ? 100 : EYE8) : 40);
+    camera.yaw = p->yaw;
+    camera.focal = p->alive ? 86 * zoom_mult(p) : 0;
+    if (dbg_view_zoom) camera.focal = 86 * dbg_view_zoom;
+    // Look pitch as the renderer's y-shear: the horizon moves focal * tan(pitch) rows.
+    camera.pitch_px = p->alive && !dbg_level_view ? (s16)(((camera.focal ? camera.focal : 86) * pitch_slope(p)) >> 12) : 0;
+    if (dbg_view_pitch) camera.pitch_px = (s16)(((camera.focal ? camera.focal : 86) * ((fsin((u16)dbg_view_pitch) << 12) / fcos((u16)dbg_view_pitch))) >> 12);
+    dbg_aim[0] = p->pitch; dbg_aim[1] = p->yaw; dbg_aim[2] = camera.pitch_px;
+    render_begin(&camera, video_backbuffer());
+    for (int i = 0; i < nact; i++) {
+        Actor *a = &act[i];
+        if (i == local_player) continue;
+        if (!a->alive && a->respawn < RESPAWN_TICKS - 75) continue;     // corpse lingers briefly
+        // Active camo: refraction shimmer; firing briefly breaks it, as in CE.
+        Billboard b = { 0 };
+        // Per-weapon soldier sheet: rows idle, walk 1-4, fire, dead (32x48 cells).
+        static const u8 *const sheets[NUM_W] = { spr_soldier_pistol, spr_soldier_assault_rifle, spr_soldier_sniper_rifle,
+            spr_soldier_rocket_launcher, spr_soldier_needler, spr_soldier_plasma_rifle, spr_soldier_shotgun,
+            spr_soldier_plasma_pistol, spr_soldier_fuel_rod, spr_soldier_flamethrower };
+        int wpn = a->weapon[a->cur] < NUM_W ? a->weapon[a->cur] : W_AR;
+        b.sheet = sheets[wpn]; b.sheet_w = SPR_SOLDIER_PISTOL_W; b.fw = 32; b.fh = 48;
+        u16 to_cam = fatan2(camera.x - x8(a), camera.z - z8(a));
+        b.frame_x = (u16)(a->yaw - to_cam + 4096) >> 13;
+        int flash = a->alive && fire_visual(i, wpn);
+        b.frame_y = !a->alive ? 6 : (flash || avis[i].fire) ? 5 : a->walk_phase ? 1 + ((a->walk_phase >> 7) & 3) : 0;
+        b.x = x8(a); b.y = y8(a); b.z = z8(a);
+        b.w = 136; b.h = 204; b.team = a->team; b.bright = 0;
+        int vis = a->alive ? camo_vis(a) : 256;
+        b.refract = vis < 256 ? 1 + (vis >> 6) : 0;       // 1 full camo .. 4 nearly revealed
+        render_billboard(&b);
+        // Overshield, render-only (sprites/powerfx.png): the orange shell (8 facings,
+        // 2 pulse rows) as a checker overlay, sparkles while it charges, shield hit
+        // flares. Each sits a little nearer the camera so it is drawn before the
+        // soldier claims the pixels (the renderer fills front to back).
+        s32 nx = ((camera.x - b.x) * 40) / 256, nz = ((camera.z - b.z) * 40) / 256;   // toward the camera
+        s32 nl = (nx < 0 ? -nx : nx) + (nz < 0 ? -nz : nz);
+        if (nl > 40) { nx = nx * 40 / nl; nz = nz * 40 / nl; }
+        if (a->alive && (a->overshield > 0 || a->os_charge) && vis >= 128) {
+            Billboard o = b;
+            o.sheet = spr_powerfx; o.sheet_w = SPR_POWERFX_W; o.frame_y = (tick >> 3) & 1;
+            o.x += nx; o.z += nz; o.team = 0; o.bright = 1; o.refract = 5;
+            render_billboard(&o);
+            if (a->os_charge) {
+                Billboard c = { spr_powerfx + 112 * SPR_POWERFX_W, SPR_POWERFX_W, 16, 16, (frames >> 1) & 3, 0,
+                                b.x + nx * 2, b.y + 40, b.z + nz * 2, 170, 170, 0, 1 };
+                render_billboard(&c);
+            }
+        }
+        if (a->alive && avis[i].hit && vis >= 128) {
+            Billboard f = { spr_powerfx + 96 * SPR_POWERFX_W, SPR_POWERFX_W, 16, 16, (avis[i].hit_os ? 4 : 0) + ((8 - avis[i].hit) >> 1), 0,
+                            b.x + nx * 3, b.y + 70, b.z + nz * 3, 110, 110, 0, 1 };
+            render_billboard(&f);
+        }
+        if (flash && wpn != W_FLAME) {                    // world-space muzzle flash at the gun
+            s32 fs = fsin(a->yaw), fc = fcos(a->yaw);
+            Billboard m = { spr_effects, SPR_EFFECTS_W, 16, 16, 6 + (frames & 1), 1, 0, 0, 0, 72, 72, 0, 1 };
+            if (wpn == W_PLASMA) { m.frame_x = 2; m.w = m.h = 60; }
+            else if (wpn == W_NEEDLER) { m.frame_x = 4 + (frames & 1); m.w = m.h = 56; }
+            else if (wpn == W_PPISTOL || wpn == W_FUELROD) {
+                m.sheet = spr_effects2; m.sheet_w = SPR_EFFECTS2_W; m.frame_y = 0;
+                m.frame_x = (wpn == W_FUELROD ? 4 : 0) + (frames & 1); m.w = m.h = 64;
+            } else if (wpn == W_ROCKET || wpn == W_SHOTGUN || wpn == W_SNIPER) m.w = m.h = 96;
+            m.x = x8(a) + ((fs * 95 + fc * 30) >> 14); m.z = z8(a) + ((fc * 95 - fs * 30) >> 14);
+            m.y = y8(a) + 118 - m.h / 2;
+            render_billboard(&m);
+        }
+    }
+    if (!dbg_no_decals) draw_decals();
+    for (int i = 0; i < npick; i++) {
+        Pickup *k = &pick[i];
+        if (!k->present) continue;
+        Billboard b = { 0 };
+        // pickups.png cells: 6 original weapons, frag, plasma grenade, then the 4 new weapons
+        static const u8 cell[K_PLASMA_NADE + 1] = { 0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 6, 7 };
+        int wk = k->kind <= K_PLASMA_NADE;
+        if (wk) { b.sheet = spr_pickups; b.sheet_w = SPR_PICKUPS_W; b.frame_x = cell[k->kind]; }
+        else { b.sheet = spr_powerups_glow; b.sheet_w = SPR_POWERUPS_GLOW_W; b.frame_x = (k->kind - K_HEALTH) * 2 + ((tick >> 3) & 1); }
+        if (wk) { b.fw = 32; b.fh = 24; b.w = 200; b.h = 150; }      // weapons lie ~0.8 units long
+        else { b.fw = 24; b.fh = 24; b.w = 110; b.h = 110; }
+        b.frame_y = 0;
+        b.x = k->x; b.y = k->y + 8 + ((fsin((u16)(tick * 1200 + i * 9000)) * 10) >> 14); b.z = k->z;
+        b.team = 0; b.bright = k->kind >= K_HEALTH;   // powerups glow
+        render_billboard(&b);
+    }
+    // Projectiles: grenades stay billboards; everything else is an oriented
+    // streak (rockets, bolts and needles first, then tracers, flames last, so
+    // the streak budget drops flame particles before anything else).
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < MAX_PROJ; i++) {
+            Proj *q = &proj[i];
+            if (q->type == P_NONE || q->type == P_FRAG || q->type == P_PNADE || (q->type == P_FLAME) != pass) continue;
+            if (q->type == P_NEEDLE && q->bounces == 1 && q->target == local_player) continue;
+            if (q->type == P_FLAME && q->owner == local_player && FLAME_LIFE - q->life < 5) continue;   // our own nozzle burst would fill the view
+            draw_projectile_streak(q);
+        }
+        if (!pass) draw_tracers();
+    }
+    for (int i = 0; i < MAX_PROJ; i++) {               // grenades: trails while flying, the plasma grenade's pulsing glow
+        Proj *q = &proj[i];
+        if (q->type != P_FRAG && q->type != P_PNADE) continue;
+        s32 age = (q->type == P_FRAG ? 60 : 75) - q->life;
+        if (!(q->type == P_PNADE && q->bounces) && (q->vx || q->vy || q->vz)) {
+            Streak k = { q->x >> 4, q->y >> 4, q->z >> 4, 0, 0, 0, streak_sty(q->type == P_FRAG ? ST_FRAG : ST_PNADE), 16, 16, 0 };
+            s32 kq = age + 1 < 4 ? (age + 1) << 8 : 4 << 8;          // up to 4 ticks of travel behind it
+            k.tx = k.hx - (((q->vx >> 4) * kq) >> 8); k.ty = k.hy - (((q->vy >> 4) * kq) >> 8); k.tz = k.hz - (((q->vz >> 4) * kq) >> 8);
+            render_streak(&k);
+        }
+        if (q->type == P_PNADE) {
+            if (q->bounces && q->target == local_player) continue;   // stuck on us: the edge flash says so
+            s32 pulse = (fsin((u16)(frames * 6000)) * 18) >> 14;
+            Billboard g = { spr_effects, SPR_EFFECTS_W, 16, 16, 2 + (frames & 1), 1, q->x >> 4, (q->y >> 4) - 40, q->z >> 4, 80 + pulse, 80 + pulse, 0, 1 };
+            render_billboard(&g);
+            continue;
+        }
+        Billboard b = { spr_effects, SPR_EFFECTS_W, 16, 16, frames & 1, 2, q->x >> 4, (q->y >> 4) - 20, q->z >> 4, 60, 40, 0, 0 };   // frag
+        render_billboard(&b);
+    }
+    for (int i = 0; i < MAX_FX; i++) {
+        Fx *f = &fx[i];
+        if (!f->active) continue;
+        Billboard b = { spr_effects, SPR_EFFECTS_W, 16, 16, 0, 0, f->x, f->y - 40, f->z, 90, 90, 0, 1 };
+        switch (f->type) {
+        case FX_EXPLODE: b.frame_x = f->frame; b.frame_y = 0; b.w = 400; b.h = 400; b.y = f->y - 200; break;
+        case FX_SPARK:   b.frame_x = 6 + (f->frame & 1); b.frame_y = 1; b.w = 50; b.h = 50; b.y = f->y - 25; break;
+        case FX_SHIELD:  b.frame_x = 2 + f->frame; b.frame_y = 2; b.w = 70; b.h = 70; b.y = f->y - 35; break;
+        case FX_FREXPLODE:   // effects2 fuelrod_expl_0..3: (6,0) (7,0) (0,1) (1,1)
+            b.sheet = spr_effects2; b.sheet_w = SPR_EFFECTS2_W;
+            b.frame_x = (6 + (f->frame >> 1)) & 7; b.frame_y = (6 + (f->frame >> 1)) >> 3; b.w = 380; b.h = 380; b.y = f->y - 190; break;
+        // impacts.png (256 wide): 32x32 sequences at rows y = 112 (frag), 192 (column), 256 (plasma grenade); clods 16x16 at (192,160)
+        case FX_FRAGEXP:  b.sheet = spr_impacts + 112 * SPR_IMPACTS_W; b.sheet_w = SPR_IMPACTS_W; b.fw = b.fh = 32;
+                          b.frame_x = f->frame; b.frame_y = 0; b.w = b.h = 380; b.y = f->y - 150; break;
+        case FX_PNADEEXP: b.sheet = spr_impacts + 256 * SPR_IMPACTS_W; b.sheet_w = SPR_IMPACTS_W; b.fw = b.fh = 32;
+                          b.frame_x = f->frame; b.frame_y = 0; b.w = b.h = 400; b.y = f->y - 170; break;
+        case FX_COLUMN:   b.sheet = spr_impacts + 192 * SPR_IMPACTS_W; b.sheet_w = SPR_IMPACTS_W; b.fw = b.fh = 32;
+                          b.frame_x = f->frame; b.frame_y = 0; b.w = 260; b.h = 420; b.y = f->y - 20; b.bright = 0; break;
+        case FX_CLODS:    b.sheet = spr_impacts + 160 * SPR_IMPACTS_W + 192; b.sheet_w = SPR_IMPACTS_W; b.fw = b.fh = 16;
+                          b.frame_x = f->frame; b.frame_y = 0; b.w = b.h = 300; b.y = f->y + 20 + f->frame * 30; b.bright = 0; break;
+        case FX_SUPER:   b.sheet = spr_supercombine; b.sheet_w = SPR_SUPERCOMBINE_W; b.fw = b.fh = 32;
+                         b.frame_x = f->frame; b.frame_y = 0; b.w = b.h = 340; b.y = f->y - 170; break;
+        case FX_PELLET:  b.sheet = spr_effects2; b.sheet_w = SPR_EFFECTS2_W; b.frame_x = f->frame & 1; b.frame_y = 2;
+                         b.w = 40; b.h = 40; b.y = f->y - 20; break;
+        default:
+            if (f->type >= FX_IMP) {                      // impacts.png sequence: puffs centred on the hit, splashes and columns rise from it
+                const u16 *q = &impact_seq[(f->type - FX_IMP) * 4];
+                b.sheet = spr_impacts + q[1] * SPR_IMPACTS_W + q[0]; b.sheet_w = SPR_IMPACTS_W; b.fw = b.fh = q[2];
+                b.frame_x = f->frame; b.frame_y = 0;
+                b.w = b.h = q[2] == 32 ? 300 : 80;
+                int seq = f->type - FX_IMP;
+                b.y = seq == IM_WATER_SPLASH || seq == IM_GRENADE_DUST ? f->y : f->y - b.h / 2;
+                b.bright = seq == IM_PLASMA_SPLASH || seq == IM_PP_IMPACT || seq == IM_OVERCHARGE_IMPACT || seq == IM_BULLET_SPARKS || seq == IM_METAL_SPARKS;
+            } else { b.frame_x = 6 + (f->frame & 1); b.frame_y = 2; }
+            break;
+        }
+        render_billboard(&b);
+    }
+    render_end();
+}
+
+// Kill-feed names: the profile name for this console's player, PLAYER n for
+// other humans, call signs for bots.
+static const char *feed_name(int i) { return display_name(i); }
+
+// ---- pause -> CONTROLS (local overlay in the small font; the viewmodel's
+// tiles lend the extra text strips). In a link match the sim keeps running.
+static u8 ctl_row, ctl_guide, ctl_dirty, ctl_hold, ctl_note_t;
+static const char *ctl_note;
+
+static void controls_open(void) { paused = 2; ctl_row = 0; ctl_guide = 0; ctl_hold = 0; ctl_note_t = 0; hud_text_wide(1); }
+static void controls_close(void) {
+    paused = 1; hud_text_wide(0);
+    if (ctl_dirty) { profile_save(); ctl_dirty = 0; }
+    if (!det) { Actor *p = &act[local_player]; p->assist = profile.aim_assist; p->auto_pitch = profile.auto_pitch; }   // solo: at once
+}
+
+static void controls_input(void) {
+    if (profile.motion_mode != MOTION_OFF) motion_sample();     // live readout
+    if (ctl_note_t) ctl_note_t--;
+    if (key_hit & KEY_B) { sfx_event(EV_MENU_BACK, 0, 3); if (ctl_guide) ctl_guide = 0; else controls_close(); return; }
+    if (key_hit & KEY_R) { ctl_guide ^= 1; sfx(SFX_MENU_MOVE, 0); return; }
+    if (ctl_guide) return;
+    if (key_held & KEY_START) {
+        if (++ctl_hold == 30) {
+            if (profile.motion_mode != MOTION_OFF) { motion_calibrate(); ctl_note = "CALIBRATED: THIS POSE IS LEVEL"; sfx(SFX_MENU_OK, 0); }
+            else { ctl_note = "TURN MOTION AIM ON FIRST"; sfx_event(EV_MENU_ERROR, 0, 3); }
+            ctl_note_t = 60;
+        }
+    } else ctl_hold = 0;
+    if (key_hit & KEY_UP) { ctl_row = (ctl_row + CR_ROWS - 1) % CR_ROWS; sfx(SFX_MENU_MOVE, 0); }
+    if (key_hit & KEY_DOWN) { ctl_row = (ctl_row + 1) % CR_ROWS; sfx(SFX_MENU_MOVE, 0); }
+    int d = (key_hit & KEY_RIGHT) ? 1 : (key_hit & (KEY_LEFT)) ? -1 : (key_hit & KEY_A) ? 1 : 0;
+    if (ctl_row == CR_GUIDE && (key_hit & KEY_A)) { ctl_guide = 1; sfx(SFX_MENU_OK, 0); return; }
+    if (ctl_row == CR_CALIBRATE && (key_hit & KEY_A)) { ctl_note = "HOLD START TO CALIBRATE"; ctl_note_t = 60; return; }
+    if (d && controls_change(ctl_row, d)) {
+        ctl_dirty = 1; sfx(SFX_MENU_MOVE, 0);
+        if (det && (ctl_row == CR_ASSIST || ctl_row == CR_AUTOPITCH)) { ctl_note = "AIM ASSIST: FROM THE NEXT MATCH"; ctl_note_t = 75; }
+    }
+}
+
+static void draw_controls_overlay(void) {
+    REG_BLDCNT = 0x0004 | (3 << 6); REG_BLDY = 12;   // a full page: darken the world well below the text
+    char b[48];
+    if (ctl_guide) {
+        b[0] = HUD_C_GOLD; b[1] = 0;
+        { const char *t = "BUTTON GUIDE"; int n = 1; while (*t) b[n++] = *t++; b[n] = 0; }
+        hud_text_center(10, b);
+        const char *const *guide = controls_guide();
+        for (int i = 0; i < CONTROLS_GUIDE_LINES; i++) {      // two columns: the guide pads them with spaces
+            const char *t = guide[i];
+            int n = 0; b[n++] = HUD_C_CYAN;
+            while (*t && !(t[0] == ' ' && t[1] == ' ') && n < 46) b[n++] = *t++;
+            b[n] = 0;
+            hud_text(40, 22 + i * 10, b);
+            while (*t == ' ') t++;
+            n = 0; b[n++] = HUD_C_WHITE;
+            while (*t && n < 46) b[n++] = *t++;
+            b[n] = 0;
+            hud_text(112, 22 + i * 10, b);
+        }
+        obj_text_center(148, "R OR B: BACK", PAL_GREY);
+        return;
+    }
+    obj_text_center(4, "CONTROLS", PAL_YELLOW);
+    for (int r = 0; r < CR_ROWS; r++) {
+        int y = 14 + r * 9, sel = r == ctl_row;
+        obj_text(36, y, controls_label(r), sel ? PAL_WHITE : PAL_CYAN);
+        char v[16]; controls_value(r, v);
+        if (!v[0]) continue;
+        int n = 0;
+        b[n++] = sel ? HUD_C_GOLD : HUD_C_WHITE;
+        if (sel && r < CR_CALIBRATE) { b[n++] = '['; b[n++] = ' '; }    // the small font has no < >
+        for (const char *t = v; *t; t++) b[n++] = *t;
+        if (sel && r < CR_CALIBRATE) { b[n++] = ' '; b[n++] = ']'; }
+        b[n] = 0;
+        hud_text(132, y, b);
+    }
+    char st[3][32]; controls_status(st);
+    for (int i = 0; i < 3; i++) if (st[i][0]) obj_text_center(116 + i * 9, st[i], i ? PAL_GREY : PAL_WHITE);
+    char rd[40]; controls_readout(rd);
+    if (rd[0]) obj_text_center(141, rd, PAL_CYAN);
+    if (ctl_note_t) obj_text_center(149, ctl_note, PAL_YELLOW);
+    else obj_text_center(149, ctl_hold && profile.motion_mode ? "CALIBRATING... KEEP HOLDING START" : "LEFT/RIGHT CHANGE  R GUIDE  B BACK", PAL_GREY);
+}
+#define PAL_BLUE_TEXT PAL_CYAN
+
+static void draw_score_rows(void) {
+    for (int i = 0; i < nact; i++) {
+        char row[24]; int k = 0; const char *n = display_name(i);
+        while (*n && k < 11) row[k++] = *n++;
+        while (k < 12) row[k++] = ' ';
+        fmt_int(row + k, act[i].kills);
+        obj_text(78, 50 + i * 10, row, i == local_player ? PAL_CYAN : PAL_WHITE);
+    }
+}
+
+static void draw_hud(void) {
+    Actor *p = &act[local_player];
+    oam_begin();
+    char b[24];
+    if (paused == 2) { draw_controls_overlay(); oam_end(); return; }
+    if (paused) {
+        obj_text_center(44, "PAUSED", PAL_YELLOW);
+        static const char *const items[4] = { "RESUME", "RESTART", "CONTROLS", "QUIT" }, *const link_items[3] = { "RESUME", "CONTROLS", "LEAVE GAME" };
+        int ni = lockstep ? 3 : 4;
+        for (int i = 0; i < ni; i++) obj_text_center(64 + i * 12, lockstep ? link_items[i] : items[i], i == pause_sel ? PAL_CYAN : PAL_WHITE);
+        if (lockstep) obj_text_center(104, "THE MATCH KEEPS RUNNING", PAL_GREY);
+    }
+    if (wait_name) {
+        char wb[28] = "WAITING FOR "; int k = 12; const char *n = wait_name;
+        while (*n && k < 26) wb[k++] = *n++;
+        wb[k] = 0;
+        obj_text_center(30, wb, PAL_YELLOW);
+    }
+    if (msg_t[0] > 0) obj_text_center(26, msg[0], PAL_BLUE_TEXT);
+    if (medal_txt && tick - medal_tick < 60) obj_text_center(36, medal_txt, PAL_WHITE);
+    // Kill feed: bottom-left above the motion tracker, newest at the bottom, 4 s each.
+    for (int k = 0, row = 0; k < nfeed; k++) {
+        const FeedLine *f = &feed[nfeed - 1 - k];
+        if (tick - f->tick > 120) continue;
+        char line[48]; int n = 0;
+        if (f->killer != 255) {
+            line[n++] = hud_colour(armor_rgb[actor_col[f->killer]]);
+            for (const char *s = feed_name(f->killer); *s && n < 18; s++) line[n++] = *s;
+            line[n++] = ' ';
+        }
+        line[n++] = TXT_ICON + f->icon;
+        if (f->head) line[n++] = TXT_ICON + ICON_KILL_HEADSHOT;
+        line[n++] = ' ';
+        line[n++] = hud_colour(armor_rgb[actor_col[f->victim]]);
+        for (const char *s = feed_name(f->victim); *s && n < 46; s++) line[n++] = *s;
+        line[n] = 0;
+        hud_text(4, 114 - row * 8, line);
+        row++;
+    }
+    // score: you vs leader
+    int lead = -1, ls = -999;
+    for (int i = 0; i < nact; i++) if (i != local_player && act[i].kills > ls) { ls = act[i].kills; lead = i; }
+    fmt_int(b, p->kills); obj_text(240 - 40, 24, b, PAL_CYAN);
+    if (lead >= 0) { fmt_int(b, act[lead].kills); obj_text(240 - 40, 34, b, PAL_RED); }
+    // fps (debug readout)
+    fmt_int(b, prof.fps_x10 / 10); obj_text(240 - 24, 150, b, PAL_GREY);
+    if (!p->alive) {
+        hud_world_blend(0, 0, 0);
+        if (!game_over) {
+            char r[24] = "RESPAWN IN "; fmt_int(r + 11, (p->respawn + 29) / 30);
+            obj_text_center(60, r, PAL_YELLOW);
+        }
+        oam_end();
+        return;
+    }
+    int pi = near_weapon_pickup(p);
+    if (radial_open) {
+        static const char *const names_r[8] = { "ZOOM", "GRENADE", "FLASHLIGHT", "CROUCH", "SCORE", "RELOAD", "MELEE", "PAUSE" };
+        char lab[28]; const char *v = "";
+        int pt = radial_pointed;
+        switch (pt) {
+        case W_RZOOM: v = zoom_levels(p) == 1 ? " -" : p->zoom ? " OFF" : " 2X"; if (p->weapon[p->cur] == W_SNIPER && p->zoom == 1) v = " 8X"; break;
+        case W_RGRENADE: v = p->nade_type ? ": PLASMA" : ": FRAG"; break;
+        case W_RFLASH: v = p->flashlight ? " OFF" : " ON"; break;
+        case W_RCROUCH: v = p->crouch ? ": STAND" : ""; break;
+        case W_RRELOAD: if (pi >= 0) v = ""; break;
+        }
+        lab[0] = 0;
+        if (pt >= 0) {
+            const char *n = (pt == W_RRELOAD && pi >= 0) ? "PICK UP " : names_r[pt];
+            int k = 0; while (*n) lab[k++] = *n++;
+            if (pt == W_RRELOAD && pi >= 0) { n = wdefs[pick[pi].kind].name; while (*n && k < 26) lab[k++] = *n++; }
+            while (*v && k < 27) lab[k++] = *v++;
+            lab[k] = 0;
+        }
+        hud_draw_radial(pt, radial_disabled(p), pt >= 0 ? lab : "QUICK MENU", pt >= 0 ? "RELEASE SELECT" : "POINT WITH D-PAD");
+        if (pt == W_RSCORE) draw_score_rows();
+    } else if (score_peek) {
+        obj_text_center(38, "SCOREBOARD", PAL_YELLOW);
+        draw_score_rows();
+    } else if (pi >= 0) {
+        char pl[40]; int n = 0;
+        pl[n++] = HUD_C_GOLD;
+        for (const char *s = wdefs[pick[pi].kind].name; *s; s++) pl[n++] = *s;
+        pl[n++] = HUD_C_BLUE;
+        for (const char *s = profile.layout == LAYOUT_HCE ? "  PRESS START" : "  SELECT+DOWN-LEFT"; *s; s++) pl[n++] = *s;
+        pl[n] = 0;
+        hud_text_center(104, pl);
+    }
+    hud_world_blend(radial_open, p->flashlight, p->alive && p->camo ? 4 + camo_vis(p) * 12 / 256 : 0);
+    if (stuck_flash && (stuck_flash & 2)) {           // stuck by a plasma grenade: blue screen-edge flash
+        for (int x = 0; x < 240; x += 16) { obj_add(x, 0, 0, 0, HUD_T_BAR_FULL, PAL_CYAN, 0); obj_add(x + 8, 152, 0, 0, HUD_T_BAR_FULL, PAL_CYAN, 0); }
+        for (int y = 16; y < 152; y += 16) { obj_add(0, y, 0, 0, HUD_T_BAR_FULL, PAL_CYAN, 0); obj_add(232, y + 8, 0, 0, HUD_T_BAR_FULL, PAL_CYAN, 0); }
+    }
+    if (game_over) obj_text_center(60, "GAME OVER", PAL_YELLOW);
+    HudState h;
+    int w = p->weapon[p->cur];
+    h.weapon = w == W_NONE ? -1 : w;
+    if (w != W_NONE) {
+        h.mag = p->mag[p->cur];
+        h.reserve = wdefs[w].energy ? -1 : p->reserve[p->cur];
+        if (wdefs[w].energy) h.mag = (p->mag[p->cur] + 9) / 10;     // battery percent
+        hud_set_weapon(w);
+    } else { h.mag = 0; h.reserve = 0; }
+    h.shield = p->shield; h.overshield = p->overshield;
+    h.shield_flash = p->alive && p->shield == 0 && p->overshield == 0 && tick % 40 < 7;   // depleted: the empty bar flashes (shield_colors.json)
+    h.vm_alpha = p->alive && p->camo ? 4 + camo_vis(p) * 12 / 256 : 0;               // camo: translucent viewmodel (OBJ blending)
+    if (h.vm_alpha >= 16) h.vm_alpha = 0;
+    h.shield_max = SHIELD_MAX; h.health = p->health; h.health_max = HEALTH_MAX;
+    h.frags = p->frags; h.plasmas = p->plasmas;
+    h.nade_type = p->nade_type; h.zoom = zoom_mult(p);
+    h.heat = w != W_NONE && wdefs[w].heat ? p->heat[p->cur] : -1;
+    h.overheat = p->overheat;
+    h.yaw = p->yaw;
+    h.meter_heat = w != W_NONE ? p->heat[p->cur] : 0;
+    h.meter_battery = w != W_NONE && wdefs[w].energy ? (p->mag[p->cur] + 9) / 10 : 0;
+    h.meter_charge = w == W_PPISTOL ? (p->charge >= PP_CHARGE_T ? 100 : p->charge * 100 / PP_CHARGE_T) : 0;
+    static int on_target;
+    if ((frames & 3) == 0 && w != W_NONE) { s32 sl; on_target = find_aim_target(p, 600, wdefs[w].range8, &sl, !det) >= 0; }
+    h.on_target = on_target;
+    int fired = fire_visual(local_player, w);
+    h.fire_frame = w == W_PPISTOL && p->charge >= PP_CHARGE_T ? 2 : (fired || (w == W_FLAME && p->flaming)) ? 1 : 0;
+    s32 bob = p->walk_phase ? fsin((u16)(p->walk_phase * 24)) : 0;
+    h.bob_x = (bob * 3) >> 14;
+    h.bob_y = ((bob < 0 ? -bob : bob) * 3 >> 14) + (p->reload ? 10 : 0) + (fired ? 2 : 0) + (avis[local_player].melee ? 5 : 0);
+    h.ndots = 0;
+    s32 sn = fsin(p->yaw), cs = fcos(p->yaw);
+    for (int i = 0; i < nact && h.ndots < 4; i++) {
+        Actor *a = &act[i];
+        if (i == local_player || !a->alive) continue;
+        s32 rx = x8(a) - x8(p), rz = z8(a) - z8(p);
+        s32 cx = (rx * cs - rz * sn) >> 14, cz = (rx * sn + rz * cs) >> 14;
+        s32 range = 9 * 256;
+        if (cx * cx + cz * cz > range * range) continue;
+        s32 moving = (a->vx < -40 || a->vx > 40 || a->vz < -40 || a->vz > 40 || a->fire_anim);
+        if (!moving) continue;
+        h.dot_x[h.ndots] = cx * 13 / range; h.dot_y[h.ndots] = -cz * 13 / range;
+        h.dot_pal[h.ndots] = PAL_DOT_RED; h.ndots++;
+    }
+    hud_draw(&h);
+    oam_end();
+}
+
+// Looping sounds, local console only (they read sim state, never write it):
+// the local player's plasma pistol charge hum, and the flame jet of the
+// nearest flamethrower that is firing (the local one first).
+int audio_loop(int event, s32 vol);
+void audio_loop_volume(int h, s32 vol);
+void audio_stop(int h);
+static int loop_h[2];
+static void loop_set(int k, int ev, s32 vol) {
+    if (vol <= 4) { if (loop_h[k]) { audio_stop(loop_h[k]); loop_h[k] = 0; } return; }
+    if (!loop_h[k]) loop_h[k] = audio_loop(ev, vol);
+    else audio_loop_volume(loop_h[k], vol);
+}
+static void ambient_sounds(int live);
+static void loop_sounds(void) {
+    Actor *p = &act[local_player];
+    int live = !paused && !quit_to_menu;
+    loop_set(0, EV_PLASMA_PISTOL_CHARGE, live && p->alive && p->weapon[p->cur] == W_PPISTOL && p->charge >= 6 ? 48 : 0);
+    s32 best = 0x7FFFFFFF;
+    for (int i = 0; i < nact; i++) {
+        Actor *a = &act[i];
+        if (!a->alive || !a->flaming || a->weapon[a->cur] != W_FLAME) continue;
+        s32 d = i == local_player ? 0 : player_dist8(x8(a), y8(a), z8(a));
+        if (d < best) best = d;
+    }
+    loop_set(1, EV_FLAME_LOOP, live && best != 0x7FFFFFFF ? 56 - (best >> 7) : 0);
+    ambient_sounds(live);
+}
+// Ambience (audio/ambient.json): the forest background at its gain, and the
+// creek stream at the loudest emitter's gain x distance attenuation (full
+// inside min, silent beyond max; volume only, DirectSound A is mono). Both
+// fade in over 2 s, duck a little when 3+ effects play, and stop on pause.
+void audio_ambient(int slot, int event, s32 vol);
+int audio_busy(void);
+static void ambient_sounds(int live) {
+    Actor *p = &act[local_player];
+    s32 fade = tick >= 60 ? 64 : (s32)tick * 64 / 60;
+    if (audio_busy() >= 3) fade = fade * 3 / 4;
+    s32 bg = live ? AMBIENT_BG_VOL * fade >> 6 : 0, st = 0;
+    if (live) {
+        s32 px = x8(p), py = y8(p) + EYE8, pz = z8(p);
+        for (int i = 0; i < AMBIENT_EMITTERS; i++) {
+            const int *e = &ambient_emitter[i * 6];
+            s32 dx = px - e[0], dy = py - e[1], dz = pz - e[2];
+            if (dx > e[5] || dx < -e[5] || dz > e[5] || dz < -e[5]) continue;
+            s32 d = (s32)isqrt((u32)(dx * dx + dy * dy + dz * dz));
+            s32 v = d <= e[4] ? e[3] : d >= e[5] ? 0 : e[3] * (e[5] - d) / (e[5] - e[4]);
+            if (v > st) st = v;
+        }
+        st = st * fade >> 6;
+    }
+    audio_ambient(0, 0, bg);                              // slot 0: the forest background's permutations
+    audio_ambient(1, 0, st);                              // slot 1: the stream's
+}
+static void loops_off(void) { loop_set(0, 0, 0); loop_set(1, 0, 0); audio_ambient(0, 0, 0); audio_ambient(1, 0, 0); }
+
+static void results_screen(void);
+
+static void pause_input(void) {
+    motion_rumble(0);
+    if (paused == 2) { controls_input(); return; }
+    int nitems = lockstep ? 3 : 4;       // link: RESUME / CONTROLS / LEAVE GAME (the match never pauses)
+    int ctl = lockstep ? 1 : 2;
+    if (key_hit & KEY_START) paused = 0;
+    if (key_hit & KEY_UP) { pause_sel = (pause_sel + nitems - 1) % nitems; sfx(SFX_MENU_MOVE, 0); }
+    if (key_hit & KEY_DOWN) { pause_sel = (pause_sel + 1) % nitems; sfx(SFX_MENU_MOVE, 0); }
+    if (key_hit & KEY_A) {
+        sfx(SFX_MENU_OK, 0);
+        if (pause_sel == 0) paused = 0;
+        else if (pause_sel == ctl) controls_open();
+        else if (!lockstep && pause_sel == 1) { match_init(); }
+        else quit_to_menu = 1;
+        ui_fire_latch = 1;
+    }
+}
+
+// Rumble: pulses from this tick's events, then off; never left on.
+static void rumble_tick(void) {
+    int on = rumble_t > 0 && profile.rumble && !paused && !quit_to_menu;
+    if (rumble_t) rumble_t--;
+    motion_rumble(on);
+}
+
+// Solo (and replay): ticks follow the VBlank clock, inputs apply at once.
+static int solo_ticks(u32 now, u32 *last) {
+    extern volatile u16 dbg_autoplay;
+    int n = 0;
+    while (now - *last >= 2 && n < 3) {
+        input_frame();
+        if (paused) { pause_input(); st_combo = 1; }       // the key that closes the pause is not a tap
+        else if (pause_pressed() && !game_over) { paused = 1; pause_sel = 0; }
+        else {
+            if (rep_mode == 2) { for (int h = 0; h < nhumans; h++) cmd_words[h] = tick < REP_TICKS && h < REP_HUMANS ? rep_words[tick][h] : NET_NEUTRAL2; }
+            else if (det && dbg_autoplay) cmd_words[local_player] = net_autopilot_word(local_player, tick + 1);
+            else if (!dbg_autoplay) {
+                if (profile.motion_mode != MOTION_OFF) motion_sample();
+                cmd_words[local_player] = build_word(&act[local_player], tick + 1);
+            }
+            sim_tick();
+            after_tick();
+            rumble_tick();
+        }
+        *last += 2; n++;
+    }
+    if (now - *last >= 2) *last = now;
+    return n;
+}
+
+// Lockstep: tick T runs only when every human's word for T is in; the local
+// word generated now is for T + D.
+static int lockstep_ticks(u32 now, u32 *last) {
+    extern volatile u16 dbg_autoplay;
+    int n = 0, d = link_match.delay;
+    while (now - *last >= 2 && n < 3 && !quit_to_menu) {
+        u32 t = tick + 1;
+        if (!net_ready(t)) break;
+        input_frame();
+        if (paused) { pause_input(); st_combo = 1; }
+        else if (pause_pressed() && !game_over) { paused = 1; pause_sel = 0; }
+        u32 w = NET_NEUTRAL2;
+        if (!paused && !quit_to_menu) {
+            if (dbg_autoplay) w = net_autopilot_word(local_player, t + d);
+            else {
+                if (profile.motion_mode != MOTION_OFF) motion_sample();
+                w = build_word(&act[local_player], t + d);
+            }
+        } else lk_neutral(t + d);
+        net_gen(t + d, w);
+        for (int h = 0; h < nhumans; h++) {
+            cmd_words[h] = net_word(h, t);
+            u32 la = net_left_at(h);
+            if (la && t >= la && !act[h].is_bot) { act[h].is_bot = 1; message(actor_name(h), " LEFT - BOT PLAYS"); }
+        }
+        sim_tick();
+        after_tick();
+        rumble_tick();
+        *last += 2; n++;
+    }
+    if (n) { wait_name = 0; if (now - *last >= 2) *last = now; return n; }
+    // Stalled on a missing word: keep at most 3 ticks of catch-up, keep the
+    // pause menu usable, and give up after 10 s of silence.
+    if (now - *last > 6) *last = now - 6;
+    u32 silent = 0;
+    int s = net_stalled_slot(tick + 1, &silent);
+    wait_name = s >= 0 && silent > 180 ? actor_name(s) : 0;
+    if (s >= 0 && silent > 60) {
+        input_frame();
+        if (paused) { pause_input(); st_combo = 1; } else if (pause_pressed()) { paused = 1; pause_sel = 0; }
+    }
+    if (s >= 0 && silent > 600 && !quit_to_menu) { link_match.end_msg = "CONNECTION LOST"; quit_to_menu = 2; }
+    motion_rumble(0);                    // stalled: no ticks, no pulses
+    return 0;
+}
+
+// ---- fixed-pose render benchmark (tools/mgba_harness.py poses): render-only
+// cost from every spawn and every 4th nav node (4 yaws each), cheapest of 3
+// frames per pose, so A/B decisions are free of the autoplay route noise.
+volatile u16 dbg_pose_bench;      // harness: 1 = run it at the next match start; 2 = done
+EWRAM_BSS u32 pose_result[8];     // total cycles, poses, tris drawn, worst pose cycles, worst pose index, pixels, billboard cycles, xform cycles
+static void pose_bench(void) {
+    u32 total = 0, tris = 0, worst = 0, wi = 0, n = 0, pix = 0, bbc = 0, xf = 0;
+    int np = WORLD_SPAWNS + (NAV_NODES + 3) / 4 * 4;
+    for (int i = 0; i < np; i++) {
+        Camera c = { 0 };
+        if (i < WORLD_SPAWNS) {
+            const s16 *sp = &world_spawns[i * 4];
+            c.x = sp[0]; c.y = sp[1] + EYE8; c.z = sp[2]; c.yaw = sp[3];
+        } else {
+            int k = i - WORLD_SPAWNS, nn = (k >> 2) * 4;
+            if (nn >= NAV_NODES) break;
+            c.x = nav_nodes[nn * 3]; c.y = nav_nodes[nn * 3 + 1] + EYE8; c.z = nav_nodes[nn * 3 + 2]; c.yaw = (u16)((k & 3) * 16384 + 3000);
+        }
+        u32 best = 0xFFFFFFFF, bt = 0, bp = 0, bb = 0, bx = 0;
+        for (int r = 0; r < 3; r++) {
+            render_begin(&c, video_backbuffer());
+            prof_acc.avg_bb = 0;
+            u32 t0 = timer_cycles();
+            render_end();
+            u32 dt = timer_cycles() - t0;
+            if (dt < best) { best = dt; bt = prof.tris_drawn; bp = prof.pixels; bb = prof_acc.avg_bb; bx = prof.transform; }
+        }
+        prof_acc.avg_bb = 0;
+        total += best; tris += bt; pix += bp; bbc += bb; xf += bx; n++;
+        video_flip();                 // show each pose (not timed): the screen must not look frozen
+        if (best > worst) { worst = best; wi = i; }
+    }
+    pose_result[0] = total; pose_result[1] = n; pose_result[2] = tris; pose_result[3] = worst; pose_result[4] = wi; pose_result[5] = pix; pose_result[6] = bbc; pose_result[7] = xf;
+    dbg_pose_bench = 2;
+}
+
+void match_run(void) {
+    extern volatile u16 dbg_link_loop;
+    if (dbg_link_loop && !link_match.active) {   // harness: lockstep against the loopback peer
+        link_match.active = 1; link_match.loopback = 1; link_match.human_mask = 3; link_match.self_id = 0;
+        link_match.delay = 3; link_match.seed = rng_peek() & 0x3FFFFF; link_match.map = setup.map;
+        if (setup.bots > 2) setup.bots = 2;
+    }
+    link_match.end_msg = 0;
+    match_init();
+    if (lockstep) { net_loop_reset(); net_match_begin(link_match.human_mask, link_match.self_id, link_match.delay, link_match.loopback); }
+    video_init_mode4();
+    for (int i = 0; i < 256; i++) PAL_BG[i] = world_palette[i];
+    {   // Armour colours into the player slots of the world palette (16 + slot*4).
+        u8 humans[MAX_ACTORS], cols[MAX_ACTORS];
+        for (int i = 0; i < MAX_ACTORS; i++) humans[i] = profile.armor;
+        // Humans wear their own profile colour (exchanged in the lobby); without it, an offset of ours.
+        for (int i = 0; i < nhumans && i < MAX_ACTORS; i++) {
+            humans[i] = (u8)((profile.armor + 3 * (i != local_player) * (i + 1)) % ARMOR_COLOURS);
+            if (lockstep && !link_match.loopback && i != local_player && (net_peer[human_id[i]].prof_bits & (1 << 11)))
+                humans[i] = net_peer[human_id[i]].armor;
+        }
+        armor_assign(cols, nact, humans, nhumans);
+        for (int i = 0; i < nact; i++) { armor_ramp(cols[i], &PAL_BG[16 + act[i].team * 4]); actor_col[i] = cols[i]; }
+    }
+    oam_hide_all();
+    hud_init();
+    if (dbg_pose_bench == 1) pose_bench();
+    u32 last = vblank_count, fps_t = vblank_count, worst = 0, net_cyc = 0;
+    frames = 0; fps_vb = 0; wait_name = 0;
+    link_isr_cycles = 0;
+    match_running = 1;
+    while (!quit_to_menu) {
+        u32 t0 = timer_cycles();
+        u32 now = vblank_count; int n;
+        if (lockstep) {
+            net_match_poll();
+            u32 tn = timer_cycles();
+            net_cyc += tn - t0;
+            n = lockstep_ticks(now, &last);
+            u32 tm = timer_cycles();
+            net_match_poll();                      // send this frame's words without waiting for the next
+            net_cyc += timer_cycles() - tm;
+            if (net_sync_lost && !quit_to_menu) { link_match.end_msg = net_sync_lost == 1 ? "SYNC LOST" : "LINK ERROR"; quit_to_menu = 2; }
+        } else n = solo_ticks(now, &last);
+        u32 t1 = timer_cycles();
+        loop_sounds();
+        draw_world();
+        draw_hud();
+        u32 t2 = timer_cycles();
+        prof.sim = t1 - t0;
+        prof.frame = t2 - t0;
+        if (prof.frame > worst) {
+            worst = prof.frame;
+            prof_acc.wf_sim = prof.sim; prof_acc.wf_xform = prof.transform; prof_acc.wf_raster = prof.raster; prof_acc.wf_ticks = n;
+        }
+        frames++;
+        Profile *ac = &prof_acc;
+        ac->avg_frame += prof.frame; ac->avg_sim += prof.sim; ac->avg_xform += prof.transform;
+        ac->avg_raster += prof.raster; ac->avg_tris += prof.tris_drawn; ac->pixels += prof.pixels; ac->binned += prof.binned;
+        if (vblank_count - fps_t >= 60) {
+            prof.fps_x10 = frames * 600 / (vblank_count - fps_t);
+            prof.worst_frame = worst; worst = 0;
+            prof.wf_sim = prof_acc.wf_sim; prof.wf_xform = prof_acc.wf_xform; prof.wf_raster = prof_acc.wf_raster; prof.wf_ticks = prof_acc.wf_ticks;
+            u32 *src = &ac->ticks, *dst = &prof.ticks;     // window sums -> per-frame averages
+            for (int i = 0; i < 16; i++) { dst[i] = src[i] / frames; src[i] = 0; }   // ticks .. avg_nstk
+            prof.link_isr = link_isr_cycles / frames; link_isr_cycles = 0;
+            prof.net = net_cyc / frames; net_cyc = 0;
+            dbg_printf("fps %d.%d frame %u clear %u xform %u raster %u sim %u tris %u",
+                       (int)(prof.fps_x10 / 10), (int)(prof.fps_x10 % 10), prof.frame, prof.clear, prof.transform, prof.raster, prof.sim, prof.tris_drawn);
+            frames = 0; fps_t = vblank_count;
+        }
+        if (rep_mode == 2 && rep_pass == 2) {      // replay pass 2: uneven frame times (catch-up ticks shift)
+            rep_frame_rng = rep_frame_rng * 1664525u + 1013904223u;
+            for (volatile u32 i = (rep_frame_rng >> 18) * 6; i; i--) ;
+        }
+        video_flip();
+    }
+    REG_BLDCNT = 0;
+    loops_off();
+    motion_rumble(0);
+    if (paused == 2) controls_close();
+    hud_text_wide(0);
+    video_flush();                    // no queued world frame may flip over the menus
+    if (lockstep) {
+        rep_info.sync_checks = net_hash_checks; rep_info.resends = net_resends;
+        if (quit_to_menu == 1) net_leave();                 // others continue with a bot in our slot
+        else for (int f = 0; f < 30; f++) { video_wait_vblank(); net_match_poll(); }   // answer last resends
+        net_match_end();
+        link_match.resume = !link_match.loopback;           // back to the System Link lobby
+        if (link_match.loopback) { link_match.active = 0; link_match.loopback = 0; }
+    }
+    match_running = 0;
+    if (quit_to_menu == 2) results_screen();
+    link_match.active = 0;
+}
+
+// ---------------------------------------------------------------- results
+static void results_screen(void) {
+    video_init_menu(menu_pal);         // also resets BG2Y: the match may have left it on row 80
+    u16 *pg = (u16 *)VRAM;
+    for (int k = 0; k < 8; k++) dma3_copy32(pg + k * 2400, menu_bitmap + k * 4800, 1200);   // chunks: link IRQs stay timely
+    REG_DISPCNT &= ~DCNT_PAGE;
+    int order[4] = { 0, 1, 2, 3 };
+    for (int i = 0; i < nact; i++) for (int j = i + 1; j < nact; j++)
+        if (act[order[j]].kills > act[order[i]].kills) { int t = order[i]; order[i] = order[j]; order[j] = t; }
+    text_draw_center(pg, 20, link_match.end_msg ? link_match.end_msg : "GAME OVER", MENU_TEXT_BASE + 4);
+    text_draw_center(pg, 36, act[order[0]].kills >= setup.score_limit && order[0] == local_player ? "YOU WIN" : "YOU LOSE", MENU_TEXT_BASE + 0);
+    text_draw(pg, 40, 60, "PLAYER", MENU_TEXT_BASE + 1);
+    text_draw(pg, 128, 60, "KILLS", MENU_TEXT_BASE + 1);
+    text_draw(pg, 176, 60, "DEATHS", MENU_TEXT_BASE + 1);
+    for (int i = 0; i < nact; i++) {
+        Actor *a = &act[order[i]];
+        char b[8];
+        u8 c = order[i] == local_player ? MENU_TEXT_BASE + 4 : MENU_TEXT_BASE + 0;
+        text_draw(pg, 40, 76 + i * 14, display_name(order[i]), c);
+        if (lockstep && a->is_bot && order[i] >= nhumans) text_draw(pg, 112, 76 + i * 14, "BOT", MENU_TEXT_BASE + 2);
+        fmt_int(b, a->kills); text_draw(pg, 144, 76 + i * 14, b, c);
+        fmt_int(b, a->deaths); text_draw(pg, 192, 76 + i * 14, b, c);
+    }
+    text_draw_center(pg, 140, "PRESS A", MENU_TEXT_BASE + 2);
+    for (;;) {
+        video_wait_vblank(); video_wait_vblank();
+        if (lockstep) link_poll();
+        input_frame();
+        if (key_hit & (KEY_A | KEY_START)) { sfx(SFX_MENU_OK, 0); break; }
+    }
+}

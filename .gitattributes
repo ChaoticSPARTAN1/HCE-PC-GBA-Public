@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.cmd text eol=crlf
+.githooks/* text eol=lf
+LICENSE text eol=lf
+# Pinned CC0 copies: byte-for-byte (the bake tools check their SHA-256 at run time).
+tools/bake/cc0/** -text
