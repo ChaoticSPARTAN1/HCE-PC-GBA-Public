@@ -160,7 +160,10 @@ IWRAM_CODE void col_slide(V3 *p, s32 radius, s32 height, int *on_ground) {
     // below then walk a handful of tris instead of the whole cell (the cell
     // pad 0.3 > radius keeps the start cell valid while the pushes move us).
     int n; const u16 *l = cell_list(p->x, p->z, &n);
-    static CTri cand[32] EWRAM_BSS; int nc = 0;      // EWRAM: 1152 B off the stack (col_slide is never re-entered)
+    // EWRAM: 1152 B off the stack (col_slide is never re-entered). It shares game.c's plan_path open list
+    // (never live at the same time): EWRAM budget.
+    extern u16 nav_open[]; CTri *const cand = (CTri *)nav_open; int nc = 0;
+    _Static_assert(sizeof(CTri) * 32 <= MAP_MAX_NAV_NODES * 2, "col_slide cand: plan_path's open list too small");
     s32 lim = radius * 3, yb = p->y + STEP + radius, yt = p->y + height - radius;
     for (int k = 0; k < n && nc < 32; k++) {
         const s16 *w = &col_tris[l[k] * 10];

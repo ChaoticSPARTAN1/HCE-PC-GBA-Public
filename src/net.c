@@ -45,6 +45,8 @@ u16 net_build_hash(void) {
     extern const u32 map_data_hash;
     h = (h ^ map_data_hash) * 16777619u;
     h = (h ^ MAP_COUNT) * 16777619u;
+    extern const u32 veh_data_hash;              // vehicle meshes, spheres and placements (tools/cook_vehicles.py)
+    h = (h ^ veh_data_hash) * 16777619u;
     h ^= NET_PROTO * 0x9E3779B9u;
     cached = ((h >> 11) ^ h) & 0x7FF;
     if (!cached) cached = 1;
@@ -83,6 +85,20 @@ const char *net_peer_name(int id) {
     return (p->prof_bits & NETP_NAME_BITS) == NETP_NAME_BITS && p->name[0] ? p->name : 0;
 }
 
+// Vehicle options: field 0/1 red/blue set, 2 respawn time, 3..14 custom counts (red's 6, blue's 6).
+#define VEH_FIELDS 15
+EWRAM_BSS static u8 veh_field_tx;
+static u16 veh_word(const NetSettings *c, int f) {
+    int v = f < 2 ? c->veh.vset[f] : f == 2 ? c->veh.vresp : c->veh.vcount[(f - 3) / 6][(f - 3) % 6];
+    return NET_MSG(M_VEH, (f << 7) | (v & 0x7F));
+}
+static void veh_word_rx(NetSettings *c, int v) {
+    int f = v >> 7, x = v & 0x7F;
+    if (f < 2) c->veh.vset[f] = x < 9 ? x : 0;
+    else if (f == 2) c->veh.vresp = x < 7 ? x : 0;
+    else if (f < VEH_FIELDS) c->veh.vcount[(f - 3) / 6][(f - 3) % 6] = x <= 4 ? x : 4;
+}
+
 static u16 settings_word(const NetSettings *c) {
     return NET_MSG(M_SETTINGS, (c->bots & 3) | ((c->difficulty & 3) << 2) | ((c->score_idx & 7) << 4) | (c->suicide ? 0 : 128) | (c->ladders == LADDERS_CLASSIC ? 256 : 0));   // bit 7: no suicide penalty; bit 8: ladders CLASSIC
 }
@@ -113,6 +129,7 @@ int net_lobby_frame(int ready, NetSettings *cfg, int is_host) {
             else if (id == 0 && !is_host) {          // the host is link id 0 on cable and wireless
                 if (t == M_SETTINGS && cfg) { cfg->bots = v & 3; cfg->difficulty = (v >> 2) & 3; cfg->score_idx = (v >> 4) & 7; cfg->suicide = !((v >> 7) & 1); cfg->ladders = (v >> 8) & 1 ? LADDERS_CLASSIC : LADDERS_LIFT; }
                 else if (t == M_MAP && cfg) cfg->map = v < MAP_COUNT ? v : 0;
+                else if (t == M_VEH && cfg) veh_word_rx(cfg, v);
                 else if (t == M_SEED_HI) { seed_hi = v; aim_seen = 0; seed_seen = 1; }
                 else if (t == M_SEED_LO) { seed_lo = v; seed_seen |= seed_seen & 1 ? 2 : 0; }
                 else if (t == M_AIMCFG) { int k = (v >> 4) & 7; if (k < 5) { net_aim[k] = v & 15; aim_seen |= 1 << k; } }
@@ -132,7 +149,10 @@ int net_lobby_frame(int ready, NetSettings *cfg, int is_host) {
         hello_vb = now;
         tx(NET_MSG(M_HELLO, NET_PROTO | (ready ? 16 : 0) | 32));
         tx(NET_MSG(M_BUILD, net_build_hash()));
-        if (is_host && cfg) { tx(settings_word(cfg)); tx(NET_MSG(M_MAP, cfg->map)); }
+        if (is_host && cfg) {
+            tx(settings_word(cfg)); tx(NET_MSG(M_MAP, cfg->map));
+            for (int k = 0; k < 4; k++) { tx(veh_word(cfg, veh_field_tx)); veh_field_tx = veh_field_tx + 1 == VEH_FIELDS ? 0 : veh_field_tx + 1; }
+        }
         for (int k = 0; k < 4; k++) { tx(profile_word(prof_field)); prof_field = prof_field == 12 ? 0 : prof_field + 1; }
     }
     return 0;
@@ -152,6 +172,7 @@ void net_lobby_launch(const NetSettings *cfg, u8 human_mask, u8 delay, u32 seed)
     for (int k = 0; k < 3; k++) {
         tx(settings_word(cfg));
         tx(NET_MSG(M_MAP, cfg->map));
+        for (int f = 0; f < VEH_FIELDS; f++) tx(veh_word(cfg, f));
         tx(NET_MSG(M_SEED_HI, net_start_seed >> 11));
         tx(NET_MSG(M_SEED_LO, net_start_seed));
         for (int id = 0; id < 5; id++) if (human_mask & (1 << id)) tx(NET_MSG(M_AIMCFG, (id << 4) | net_aim[id]));

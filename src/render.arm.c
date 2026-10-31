@@ -3,6 +3,7 @@
 // Hot paths are ARM code in IWRAM (this file is compiled with -marm).
 #include "engine.h"
 #include "map.h"
+#include "vehicle.h"
 
 // Hot per-map tables: IWRAM copies of map_cur's pointers (render_map_load).
 static const s16 *r_verts, *r_tris;
@@ -81,6 +82,28 @@ _Static_assert(MAP_MAX_TRIS < 0x4000, "item_ref: 0x8000 billboard, 0x4000 streak
 // or, with one frame, a UV scroll. Texels below WORLD_WATER_SOLID cover 3 of 4
 // pixels over the creek bed; the brighter crest texels draw solid.
 EWRAM_BSS static s32 water_su, water_sv;          // UV scroll, Q16 texels
+// Vehicle meshes (render_mesh): vertices transformed per instance into dtv,
+// visible triangles listed in dtri and binned with the world (item_ref 0xC000).
+#define MAXDV  1000                 // transformed vehicle vertices per frame (the near meshes keep the source shape: round 3)
+#define MAXDT  860                  // visible vehicle triangles per frame
+#define MAXDI  VEH_MAX              // vehicle instances per frame
+#define MAXDM  (VEH_TYPES * VEH_MAX_PAGES)   // their texture pages: one material per (atlas, page), shared by instances
+// A visible vehicle triangle: mi = the instance, ti = the mesh triangle (its corners are
+// dvb[mi] + VehTri.a/b/c in dtv; its page (material dmb[mi] + page), light and UVs come from
+// the mesh in ROM). Halfword fields only: dtv and dtri sit in the VRAM that no match frame
+// uses (page 1 rows 80-159, after the three 120x80 buffers; see sys.c buf_page/buf_row),
+// where byte stores are not allowed.
+typedef struct { u16 mi, ti; s16 bk; } DTri;
+#define dtv  ((TVert *)0x0600EB00)                   // MAXDV * 14 B = 14000
+#define dtri ((DTri *)0x060121B0)                    // MAXDT * 6 B = 5160, ends 0x060135D8 (runs: 0x06013600)
+_Static_assert(sizeof(TVert) == 14 && sizeof(DTri) == 6 && 0x0600EB00 + MAXDV * 14 <= 0x060121B0 && 0x060121B0 + MAXDT * 6 <= 0x06013600, "vehicle mesh buffers in the free VRAM");
+EWRAM_BSS static Mat dmat[MAXDM];
+EWRAM_BSS static const VehTri *dtris[MAXDI];        // per instance: its mesh triangles,
+EWRAM_BSS static u16 dvb[MAXDI];                    // its first vertex in dtv
+EWRAM_BSS static u8 dmb[MAXDI];                     // and its first material (pages follow)
+EWRAM_BSS static int ndi;
+EWRAM_BSS static int ndv, ndt, ndm;
+EWRAM_BSS u32 dbg_veh_cyc[3];     // harness: mesh transform+bin cycles, mesh raster cycles, frames with meshes (summed)
 
 u32 timer_cycles(void) {
     u32 hi = REG_TM2CNT_L, lo = REG_TM1CNT_L;
@@ -145,7 +168,7 @@ void render_begin(const Camera *c, u16 *target) {
     cull_kt = (s32)isqrt((u32)(focal * focal + sc_t * sc_t)) + 1;
     cull_kb = (s32)isqrt((u32)(focal * focal + sc_b * sc_b)) + 1;
     fb = target;
-    nbb = 0; nitems = 0; nst = nsp = 0;
+    nbb = 0; nitems = 0; nst = nsp = 0; ndv = ndt = ndm = ndi = 0;
     if (WORLD_WATER_FRAMES > 1) {   // render-side clock (VBlanks): never read by the sim
         u32 f = (vblank_count * WORLD_WATER_RATE / 60) % WORLD_WATER_FRAMES;
         mats[WORLD_WATER_MAT].tex = &world_water_frames[f * 4096];
@@ -728,6 +751,162 @@ IWRAM_CODE static void draw_world_tri(int ti) {
     for (int i = 1; i + 1 < n; i++) { SV a = s[0], b = s[i], c = s[i + 1]; draw_tri(&a, &b, &c, cm, m); }
 }
 
+// ---------------------------------------------------------------- vehicle meshes
+// Camera-space vertex -> screen and outcodes (as xform; ROM copy for meshes).
+// Thumb: these run from ROM, where 16-bit fetches beat ARM's two per instruction.
+#define ROM_THUMB __attribute__((target("thumb"), noinline))
+#define VEH_LOD_FAR  (8 * 256)           // beyond: the far mesh
+#define VEH_DRAW_FAR (40 * 256)          // beyond: not drawn (a Warthog is ~5 px wide there)
+ROM_THUMB static void dxform(TVert *t, s32 cx, s32 ry, s32 cz) {
+    t->cx = cx; t->cy = ry; t->cz = cz;
+    u32 code = 0;
+    s32 yf = ry * focal - cam_pitch * cz;
+    if (cz < NEAR) {
+        code = C_NEAR;
+        if (cx * focal < -60 * cz) code |= C_SL;
+        if (cx * focal > 60 * cz) code |= C_SR;
+        if (yf > 40 * cz) code |= C_ST;
+        if (yf < -40 * cz) code |= C_SB;
+    } else {
+        s32 xf = cx * focal;
+        if (xf < -GX * cz) code |= C_GL;
+        if (xf > GX * cz) code |= C_GR;
+        if (yf > GY * cz) code |= C_GT;
+        if (yf < -GY * cz) code |= C_GB;
+        if (!code) {
+            // 32-bit: inside the guard band |xf| <= GX * cz and r = 2^24 / cz, so
+            // xf * (r >> 2) <= 240 * 2^22 fits (no __aeabi_lmul in Thumb)
+            s32 r = (s32)(recip(cz) >> 2);
+            s32 sx = 960 + ((xf * r) >> 18);
+            s32 sy = 640 - ((yf * r) >> 18);
+            t->sx = sx; t->sy = sy;
+            if (sx < 0) code |= C_SL;
+            if (sx > VIEW_W * 16) code |= C_SR;
+            if (sy < 0) code |= C_ST;
+            if (sy > VIEW_H * 16) code |= C_SB;
+        } else {
+            if (code & C_GL) code |= C_SL; else if (code & C_GR) code |= C_SR;
+            if (code & C_GT) code |= C_ST; else if (code & C_GB) code |= C_SB;
+        }
+    }
+    t->code = code;
+}
+
+// One vehicle: body rotation (yaw, pitch, roll) and the turret group's yaw
+// about the cooked pivot, folded with the camera into one 3x3 matrix. Faces
+// are culled against the camera position in vehicle space (cooked planes).
+ROM_THUMB void render_mesh(const MeshInst *mi) {
+    const VehMesh *m = mi->mesh;
+    if (!mi->tex) return;
+    u32 q0 = timer_cycles();
+    s32 rx = mi->x - cam.x, ry = mi->y - cam.y, rz = mi->z - cam.z;
+    s32 ccz = (rx * sn + rz * cs) >> 14, ccx = (rx * cs - rz * sn) >> 14;
+    s32 rad = m->radius > m->height ? m->radius : m->height;
+    if (ccz + rad < NEAR || ccz - rad > VEH_DRAW_FAR) return;
+    if (ccx * focal - ccz * 60 > rad * cull_kx || -ccx * focal - ccz * 60 > rad * cull_kx) return;
+    if (ccz > VEH_LOD_FAR * (focal > FOCAL ? focal / FOCAL : 1) && mi->far) m = mi->far;   // zoomed: keep detail further out
+    if (ndi >= MAXDI) return;
+    int mb = 0;                                          // the atlas's materials (one per page), shared
+    while (mb < ndm && dmat[mb].tex != mi->tex) mb++;
+    if (mb == ndm && ndm + m->npages > MAXDM) return;
+    if (ndv + m->nverts > MAXDV && mi->far) m = mi->far; // vertex buffer full: the far mesh
+    if (ndv + m->nverts > MAXDV) return;
+    s32 sy = fsin(mi->yaw), cy = fcos(mi->yaw), sp = fsin((u16)mi->pitch), cp = fcos((u16)mi->pitch);
+    s32 sr = fsin((u16)mi->roll), cr = fcos((u16)mi->roll);
+    // World axes of the local frame (Q14): X right, Y up, Z forward.
+    s32 X0 = cy, X2 = -sy, Z0 = sy, Z2 = cy;                              // yaw
+    s32 Xr0 = (X0 * cr) >> 14, Xr1 = -sr, Xr2 = (X2 * cr) >> 14;        // roll about forward
+    s32 Yr0 = (X0 * sr) >> 14, Yr1 = cr, Yr2 = (X2 * sr) >> 14;
+    s32 Zp0 = (Z0 * cp + Yr0 * sp) >> 14, Zp1 = (Yr1 * sp) >> 14, Zp2 = (Z2 * cp + Yr2 * sp) >> 14;   // pitch about right
+    s32 Yp0 = (Yr0 * cp - Z0 * sp) >> 14, Yp1 = (Yr1 * cp) >> 14, Yp2 = (Yr2 * cp - Z2 * sp) >> 14;
+    // Camera rows: right (cs, 0, -sn), up, forward (sn, 0, cs).
+    s32 M00 = (Xr0 * cs - Xr2 * sn) >> 14, M01 = (Yp0 * cs - Yp2 * sn) >> 14, M02 = (Zp0 * cs - Zp2 * sn) >> 14;
+    s32 M10 = Xr1, M11 = Yp1, M12 = Zp1;
+    s32 M20 = (Xr0 * sn + Xr2 * cs) >> 14, M21 = (Yp0 * sn + Yp2 * cs) >> 14, M22 = (Zp0 * sn + Zp2 * cs) >> 14;
+    // Camera position in vehicle space (Q8), and in the turret group's space.
+    s32 lx = (-rx * Xr0 - ry * Xr1 - rz * Xr2) >> 14, ly = (-rx * Yp0 - ry * Yp1 - rz * Yp2) >> 14, lz = (-rx * Zp0 - ry * Zp1 - rz * Zp2) >> 14;
+    s32 ts = fsin((u16)mi->turret), tc = fcos((u16)mi->turret);
+    s32 px = m->pivot[0], pz = m->pivot[2];
+    s32 tdx = lx - px, tdz = lz - pz;
+    s32 tlx = px + ((tdx * tc - tdz * ts) >> 14), tlz = pz + ((tdx * ts + tdz * tc) >> 14);
+    TVert *base = &dtv[ndv];
+    const s16 *v = m->verts;
+    for (int i = 0; i < m->nverts; i++, v += 3) {
+        s32 x = v[0], y = v[1], z = v[2];
+        if (i >= m->nhull) {
+            s32 dx = x - px, dz = z - pz;
+            x = px + ((dx * tc + dz * ts) >> 14); z = pz + ((dz * tc - dx * ts) >> 14);
+        }
+        dxform(&base[i], ((M00 * x + M01 * y + M02 * z) >> 14) + ccx, ((M10 * x + M11 * y + M12 * z) >> 14) + ry,
+               ((M20 * x + M21 * y + M22 * z) >> 14) + ccz);
+    }
+    if (mb == ndm) {                                     // first instance of this atlas this frame
+        for (int k = 0; k < m->npages; k++) {
+            Mat *mt = &dmat[ndm + k];
+            mt->tex = mi->tex + k * 4096; mt->mode = M_TEX; mt->full = 0; mt->flat = 0;
+        }
+        ndm += m->npages;
+    }
+    dtris[ndi] = m->tris; dvb[ndi] = ndv; dmb[ndi] = mb;
+    const VehTri *t = m->tris;
+    for (int i = 0; i < m->ntris && ndt < MAXDT; i++, t++) {
+        s32 ex = t->group ? tlx : lx, ez = t->group ? tlz : lz;
+        if (t->nx * ex + t->ny * ly + t->nz * ez <= (s32)t->d * 127) continue;
+        TVert *A = &base[t->a], *B = &base[t->b], *C = &base[t->c];
+        if (A->code & B->code & C->code & (C_SL | C_SR | C_ST | C_SB | C_NEAR)) continue;
+        if (!((A->code | B->code | C->code) & C_GUARD)) {
+            s32 y0 = A->sy, y1 = A->sy;
+            if (B->sy < y0) y0 = B->sy; else if (B->sy > y1) y1 = B->sy;
+            if (C->sy < y0) y0 = C->sy; else if (C->sy > y1) y1 = C->sy;
+            if (((y0 + 7) >> 4) == ((y1 + 7) >> 4)) continue;
+        }
+        s32 bk = ((A->cz + B->cz + C->cz) * 21846) >> 21;
+        if (bk < 0) bk = 0;
+        if (bk >= NBUCKETS) bk = NBUCKETS - 1;
+        DTri *d = &dtri[ndt++];
+        d->mi = ndi; d->ti = i; d->bk = bk;
+    }
+    ndv += m->nverts; ndi++;
+    dbg_veh_cyc[0] += timer_cycles() - q0;
+}
+
+ROM_THUMB static void draw_dyn_tri_(const DTri *d);
+ROM_THUMB static void draw_dyn_tri(int i) {        // timed here: keeps draw_buckets (IWRAM) small
+    u32 q = timer_cycles();
+    draw_dyn_tri_(&dtri[i]);
+    dbg_veh_cyc[1] += timer_cycles() - q;
+}
+
+ROM_THUMB static void draw_dyn_tri_(const DTri *d) {
+    const VehTri *t = &dtris[d->mi][d->ti];
+    u32 vb = dvb[d->mi];
+    TVert *A = &dtv[vb + t->a], *B = &dtv[vb + t->b], *C = &dtv[vb + t->c];
+    const Mat *m = &dmat[dmb[d->mi] + t->page];
+    const s16 *w = t->uv;
+    s32 light = t->light;
+    s32 zs = A->cz + B->cz + C->cz;
+    if (zs > 0) light -= (zs * 21846) >> 26;
+    if (light < 1) light = 1;
+    const u16 *cm = &cmap[light << 8];
+    n_tris++;
+    if (!((A->code | B->code | C->code) & C_GUARD)) {
+        SV a = { A->sx, A->sy, w[0], w[1] }, b = { B->sx, B->sy, w[2], w[3] }, c = { C->sx, C->sy, w[4], w[5] };
+        draw_tri(&a, &b, &c, cm, m);
+        return;
+    }
+    CV p0[9], p1[9];
+    p0[0] = (CV){ A->cx, A->cy, A->cz, w[0], w[1] };
+    p0[1] = (CV){ B->cx, B->cy, B->cz, w[2], w[3] };
+    p0[2] = (CV){ C->cx, C->cy, C->cz, w[4], w[5] };
+    int n = 3;
+    CV *src = p0, *dst = p1, *sw;
+    if ((A->code | B->code | C->code) & C_NEAR) { n = clip_plane(src, n, dst, 0); sw = src; src = dst; dst = sw; if (n < 3) return; }
+    for (int pl = 1; pl <= 4; pl++) { n = clip_plane(src, n, dst, pl); sw = src; src = dst; dst = sw; if (n < 3) return; }
+    SV s[9];
+    for (int i = 0; i < n; i++) project(&src[i], &s[i]);
+    for (int i = 1; i + 1 < n; i++) { SV a = s[0], b = s[i], c = s[i + 1]; draw_tri(&a, &b, &c, cm, m); }
+}
+
 // One billboard row of a camouflaged actor or an overlay (ROM: rare, and IWRAM
 // is kept for the stack). 1..4: active camo, the sprite keeps mode-1 of every
 // 4 pixels (2x2 ordered dither) and marks the rest for refract_pass (1 = full
@@ -953,6 +1132,28 @@ static void set_cam_pvs(void) {
     if (pcx >= 0 && pcz >= 0 && pcx < PVS_W && pcz < PVS_H) cam_pvs = &world_pvs[world_pvs_index[pcz * PVS_W + pcx] * PVS_WORDS];
 }
 
+// Vehicles: hidden when every render cluster whose bounding sphere holds the
+// point is outside the camera cell's PVS (no holding cluster: drawn). The
+// holding clusters are searched again only after the point moved a unit.
+ROM_THUMB int render_visible8(s32 x, s32 y, s32 z, VisCache *vc) {
+    s32 dx = x - vc->x, dy = y - vc->y, dz = z - vc->z;
+    if (!vc->valid || dx * dx + dy * dy + dz * dz > 256 * 256) {
+        vc->x = x; vc->y = y; vc->z = z; vc->valid = 1; vc->n = 0;
+        const int *k = r_spheres;
+        for (int c = 0; c < WORLD_CLUSTERS && vc->n < 4; c++, k += 4) {
+            s32 rx = x - k[0], ry = y - k[1], rz = z - k[2], rad = k[3];
+            if (rx > rad || rx < -rad || rz > rad || rz < -rad || ry > rad || ry < -rad) continue;
+            if (rx * rx + ry * ry + rz * rz <= rad * rad) vc->c[vc->n++] = c;
+        }
+    }
+    if (!vc->n) return 1;
+    s32 pcx = (cam.x - PVS_X0) >> map_cur.pvs_shift, pcz = (cam.z - PVS_Z0) >> map_cur.pvs_shift;
+    if (pcx < 0 || pcz < 0 || pcx >= PVS_W || pcz >= PVS_H) return 1;
+    const unsigned int *pvs = &world_pvs[world_pvs_index[pcz * PVS_W + pcx] * PVS_WORDS];
+    for (int i = 0; i < vc->n; i++) if (pvs[vc->c[i] >> 5] & (1u << (vc->c[i] & 31))) return 1;
+    return 0;
+}
+
 // Foliage LOD: beyond its cooked distance an instance is one billboard (its
 // impostor cell) instead of its mesh clusters. Decided once per frame here,
 // from the instance centre's depth, so mesh and impostor never both draw.
@@ -1087,11 +1288,13 @@ static void glow_pass(void) {
     }
 }
 
+static void draw_dyn_tri(int i);
 IWRAM_CODE __attribute__((noclone, noinline)) static void draw_buckets(int b0, int b1) {
     for (int bk = b0; bk < b1; bk++) {                 // front to back (see cov)
         for (s16 it = bucket_head[bk]; it >= 0; it = item_next[it]) {
             u16 ref = item_ref[it];
-            if (ref & 0x8000) {
+            if ((ref & 0xC000) == 0xC000) draw_dyn_tri(ref & 0x3FFF);
+            else if (ref & 0x8000) {
                 u32 q = timer_cycles();
                 draw_billboard(&bbs[ref & 0x7FFF], bb_cz[ref & 0x7FFF]);
                 prof_acc.avg_bb += timer_cycles() - q;
@@ -1120,6 +1323,12 @@ void render_end(void) {
         bucket_head[bk] = nitems++;
     }
     bin_glow();
+    for (int i = 0; i < ndt && nitems < MAXITEMS; i++) {   // vehicle triangles
+        item_ref[nitems] = 0xC000 | i;
+        item_next[nitems] = bucket_head[dtri[i].bk];
+        bucket_head[dtri[i].bk] = nitems++;
+    }
+    if (ndt) dbg_veh_cyc[2]++;
     for (int i = 0; i < nsp && nitems < MAXITEMS; i++) {   // streak pieces at their mid depth
         s32 bk = (spc[i].az + spc[i].bz) >> 6;
         if (bk < 0) bk = 0;

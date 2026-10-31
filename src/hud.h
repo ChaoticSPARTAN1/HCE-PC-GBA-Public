@@ -12,7 +12,9 @@ typedef struct {
     int yaw;                  // player yaw (binary angle): assault rifle compass
     int overshield, shield_flash;   // overshield 0..2*shield_max (CE layers: red, then green); depleted-bar flash on
     int vm_alpha;             // active camo: viewmodel blend weight 1..15 of 16 (0 = opaque)
+    int vm_hidden;            // riding a third-person or weaponless seat: no viewmodel / hands / FP flash
 } HudState;
+extern unsigned short dbg_vm_drawn;   // harness: 1 when the last HUD frame drew the viewmodel
 
 void hud_init(void);
 void hud_set_weapon(int w);

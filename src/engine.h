@@ -107,7 +107,10 @@ void fmt_int(char *out, int v);
 // ---- states
 void menu_run(void);                 // returns when a match should start
 void match_run(void);                // returns when match ends
-typedef struct { u8 bots; u8 difficulty; u8 score_limit; u8 time_limit_min; u8 loadout[2]; u8 map; u8 suicide_penalty; u8 ladders; } MatchSetup;   // loadout: starting weapons (game.c W_*, 255 none); suicide_penalty 1: a suicide or fall costs a kill (CE Slayer)
+// Halo PC game-variant vehicle options (vehicle.h VSET_*): red's and blue's vehicle set, the
+// custom counts per team (warthog, ghost, scorpion, rocket warthog, banshee, gun turret), respawn time.
+typedef struct { u8 vset[2]; u8 vcount[2][6]; u8 vresp; } VehSettings;
+typedef struct { u8 bots; u8 difficulty; u8 score_limit; u8 time_limit_min; u8 loadout[2]; u8 map; u8 suicide_penalty; u8 ladders; VehSettings veh; } MatchSetup;   // loadout: starting weapons (game.c W_*, 255 none); suicide_penalty 1: a suicide or fall costs a kill (CE Slayer); veh at offset 9
 
 // ---- player profile (profile.c): armour colour, saved in SRAM
 #define ARMOR_COLOURS 18

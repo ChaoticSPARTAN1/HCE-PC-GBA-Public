@@ -22,7 +22,7 @@ extern volatile int oam_ready;
 #define REG_DMA0DAD REG32(0x040000B4)
 #define REG_DMA0CNT REG32(0x040000B8)
 
-MatchSetup setup = { 3, 1, 15, 10, { 1, 0 }, 0, 1, LADDERS_LIFT };   // starting weapons: assault rifle + pistol
+__attribute__((section(".ewram"))) MatchSetup setup = { 3, 1, 15, 10, { 1, 0 }, 0, 1, LADDERS_LIFT };   // EWRAM: IWRAM is the stack's; starting weapons: assault rifle + pistol
 
 // Test harness hooks (tools/mgba_harness.py writes these through the GDB
 // stub). Bit 15 of dbg_keys marks an override; zero on real hardware.

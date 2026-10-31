@@ -272,6 +272,7 @@ static void digits(int x, int y, int v, int width) {
     for (int i = 0; i < n; i++) obj_add(x + i * 8, y, 0, 0, T_HUD + HUD_T_DIGITS + (b[i] - '0'), 0, 0);
 }
 
+EWRAM_BSS unsigned short dbg_vm_drawn;
 void hud_draw(const HudState *h) {
     // Reticle centre (screen 120,80).
     if (h->weapon >= 0) obj_add(112, 72, 0, 1, T_WPN + (h->on_target ? 6 : 2), 0, 0);
@@ -320,7 +321,8 @@ void hud_draw(const HudState *h) {
         obj_add(4 + 16 + h->dot_x[i] - 4, 160 - 36 + 16 + h->dot_y[i] - 4, 0, 0, T_DOT, h->dot_pal[i], 0);
     obj_add(4, 160 - 36, 0, 2, T_HUD + HUD_T_RADAR, 0, 1);
     // Viewmodel last so it sits under the HUD: 32x32 cells at the source framing.
-    if (h->weapon >= 0 && h->zoom <= 1) {
+    dbg_vm_drawn = h->weapon >= 0 && h->zoom <= 1 && !h->vm_hidden;
+    if (dbg_vm_drawn) {
         int first, n, id;
         vm_frame_cells(h, &first, &n, &id);
         vm_frame(id, first, n);

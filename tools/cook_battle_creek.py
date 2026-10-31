@@ -54,6 +54,12 @@ STREAK_KEY_DIST = 2400   # ... when the cut has no entry this close (weighted RG
 TEX_EWRAM_CAP = None    # most BSP textures copied to EWRAM (None = all; tools/cook_map.py sets it)
 WATER_COLOURS = 12       # palette entries reserved for the textured creek water (unlit, like the sky)
 WATER_MIN_FRACTION = 0.1 # a water texture with fewer water-coloured texels is ignored (flat tint dither)
+# Vehicle key colours (merge-build2 step 2; RESULT3 2b sizing): set per map by tools/cook_map.py as
+# [(slots, [rgb texels of that vehicle group's atlases]), ...]. Each group gets its slots at the start of the
+# lit texture range (shaded through the colormap like any texture colour): a median cut of the group's
+# texels that the texture palette represents worst (CIELAB). Empty: no vehicle slots (as before).
+VEH_KEY_GROUPS = []
+VEH_KEY_DE = 12.0        # texels farther than this (CIELAB delta E) from every texture colour are the group's key texels
 WATER_SOLID_LUM = 150    # water colours at least this bright (crests) draw solid; the rest cover 3 of 4 pixels
 
 
@@ -409,6 +415,38 @@ class CWriter:
         self.header.append('#define %s %s' % (name, value))
 
 
+def _lab(c):
+    import numpy as np
+    c = np.asarray(c, dtype=np.float64) / 255.0
+    c = np.where(c > 0.04045, ((c + 0.055) / 1.055) ** 2.4, c / 12.92)
+    M = np.array([[0.4124, 0.3576, 0.1805], [0.2126, 0.7152, 0.0722], [0.0193, 0.1192, 0.9505]])
+    xyz = c @ M.T / np.array([0.95047, 1.0, 1.08883])
+    f = np.where(xyz > 0.008856, np.cbrt(xyz), 7.787 * xyz + 16 / 116)
+    return np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], -1)
+
+
+def veh_key_colours(cut):
+    """VEH_KEY_GROUPS -> key colours: per group (in order), the median cut (its slot count) of the group's
+    texels farther than VEH_KEY_DE from the texture colours and the keys chosen so far; with fewer than
+    64 such texels, the group's 64 worst. Deterministic (PIL median cut)."""
+    import numpy as np
+    keys = []
+    for n, px in VEH_KEY_GROUPS:
+        pal = _lab(np.array(cut + keys, dtype=np.float64))
+        P = np.array(px, dtype=np.float64)
+        L = _lab(P)
+        d = np.sqrt(((L[:, None, :] - pal[None, :, :]) ** 2).sum(-1).min(1))
+        order = np.argsort(-d, kind='stable')
+        sel = order[:max(int((d > VEH_KEY_DE).sum()), min(64, len(order)))]
+        pts = [tuple(int(v) for v in P[i]) for i in sorted(sel)]
+        im = Image.new('RGB', (len(pts), 1)); im.putdata(pts)
+        qp = im.quantize(colors=n, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE).getpalette()
+        got = [tuple(qp[i * 3:i * 3 + 3]) for i in range(n)]
+        keys += got
+        print('vehicle keys: %d texels (%d over dE %.0f) -> %s' % (len(px), int((d > VEH_KEY_DE).sum()), VEH_KEY_DE, got))
+    return keys
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     verts, tris = load_mesh()
@@ -636,9 +674,13 @@ def main():
     TEXL = WAT0 + len(water_cols)                            # first texture-only entry
     pimg = Image.new('RGB', (len(samples), 1))
     pimg.putdata(samples)
-    q = pimg.quantize(colors=256 - TEXL, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
-    qp = q.getpalette()[:(256 - TEXL) * 3]
-    palette = reserved + [tuple(qp[i * 3:i * 3 + 3]) for i in range(256 - TEXL)]
+    nkeys = sum(n for n, px in VEH_KEY_GROUPS)
+    q = pimg.quantize(colors=256 - TEXL - nkeys, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+    qp = q.getpalette()[:(256 - TEXL - nkeys) * 3]
+    cut = [tuple(qp[i * 3:i * 3 + 3]) for i in range(256 - TEXL - nkeys)]
+    veh_keys = veh_key_colours(cut) if nkeys else []
+    palette = reserved + veh_keys + cut
+    veh_key_slots = list(range(TEXL, TEXL + len(veh_keys)))
     sky_set = set(sky_slots) | set(sat_slots) | set(water_slots)
 
     cache = {}
@@ -1078,7 +1120,7 @@ def main():
     # Which entries are unlit sky and where texture colours start (sprite cookers
     # that map into the world palette can skip the sky range).
     (OUT / 'world_palette_meta.json').write_text(json.dumps(dict(sky=sky_slots, tex0=TEX0, saturated=sat_slots, water=water_slots,
-                                                               water_solid=water_solid, texl=TEXL)))
+                                                               water_solid=water_solid, texl=TEXL, veh_keys=veh_key_slots)))
     (OUT / 'world_data.c').write_text('#include "world_data.h"\n' + '\n'.join(w.parts) + '\n')
     (OUT / 'world_data.h').write_text('#pragma once\n' + '\n'.join(w.header) + '\n')
     # debug preview of the palette and textures

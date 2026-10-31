@@ -45,9 +45,9 @@ LINK_IWRAM_OBJ := $(OBJ)/link_wl_iwram.o
 endif
 LDFLAGS := -specs=gba.specs $(ARCH) -Wl,-Map,$(TARGET).map
 
-THUMB_SRC := src/sys.c src/map.c src/game.c src/menu.c src/hud.c src/text_sound.c src/audio.c src/radial.c src/profile.c src/motion.c src/controls.c src/net.c
+THUMB_SRC := src/sys.c src/map.c src/game.c src/menu.c src/hud.c src/text_sound.c src/audio.c src/radial.c src/profile.c src/motion.c src/controls.c src/net.c src/vehicle.c
 ARM_SRC   := src/render.arm.c src/collide.arm.c
-DATA_SRC  := $(MAP_SRC) $(GEN)/map_table.c $(GEN)/art_data.c $(GEN)/radial_data.c
+DATA_SRC  := $(MAP_SRC) $(GEN)/map_table.c $(GEN)/art_data.c $(GEN)/radial_data.c $(GEN)/vehicle_data.c
 OBJS := $(patsubst src/%.c,$(OBJ)/%.o,$(THUMB_SRC) $(ARM_SRC)) $(patsubst $(GEN)/%.c,$(OBJ)/%.o,$(DATA_SRC)) $(OBJ)/music.o $(OBJ)/sfx.o $(OBJ)/link.o $(LINK_IWRAM_OBJ)
 
 all: $(TARGET).gba
@@ -56,11 +56,14 @@ all: $(TARGET).gba
 # package, then tools/pack_maps.py links them into one runtime map table
 # (src/map.h). The first map of MAPS is the default and the reference palette
 # the world sprites are cooked into (tools/cook_art.py).
+# Sprite sheets that are not world palette inputs (cook_art.py world_sprite_images): a new one
+# must not re-cook every world.
+NOT_PALETTE := assets-local/baked/sprites/soldier_seated.png
 COOK_DEPS := tools/cook_map.py tools/cook_battle_creek.py tools/cook_art.py tools/pvs_battle_creek.py
 world_dir = $(if $(filter beavercreek,$(1)),assets-local/baked/world,assets-local/baked/maps/$(1)/world)
 
 .SECONDEXPANSION:
-$(GEN)/maps/%/world_data.c $(GEN)/maps/%/world_data.h $(GEN)/maps/%/world_palette.json: $(COOK_DEPS) assets-local/maps/%/map.json $$(wildcard $$(call world_dir,$$*)/* assets-local/baked/sky/$$*_sky.png assets-local/baked/sprites/*.png)
+$(GEN)/maps/%/world_data.c $(GEN)/maps/%/world_data.h $(GEN)/maps/%/world_palette.json: $(COOK_DEPS) assets-local/maps/%/map.json $$(filter-out $(NOT_PALETTE),$$(wildcard $$(call world_dir,$$*)/* assets-local/baked/sky/$$*_sky.png assets-local/baked/sprites/*.png))
 	$(PY) -B -W ignore tools/cook_map.py $*
 
 $(GEN)/world_palette.json: $(GEN)/maps/$(REF_MAP)/world_palette.json
@@ -73,6 +76,12 @@ $(GEN)/map_table.c $(GEN)/map_table.h $(MAP_SRC) &: tools/pack_maps.py tools/coo
 
 $(GEN)/art_data.c $(GEN)/art_data.h: tools/cook_art.py $(GEN)/world_palette.json $(wildcard art/*/*.png art/hud/*.json assets-local/baked/*/*.png assets-local/baked/*/*.json)
 	$(PY) -B -W ignore tools/cook_art.py
+
+# Vehicle meshes (tools/bake/bake_vehicles.py) and placements, atlases in each map's palette.
+$(GEN)/vehicle_data.c: tools/cook_vehicles.py $(GEN)/map_table.h $(wildcard assets-local/baked/vehicles/* assets-local/baked/vehicles/placements/*.json) $(foreach m,$(MAPS),$(GEN)/maps/$(m)/world_palette.json)
+	$(PY) -B tools/cook_vehicles.py $(MAPS)
+
+$(OBJ)/vehicle_data.o: src/vehicle.h
 
 # Weapon tuning from the owned tags (assets-local/baked/weapons/tuning.json): integer constants for the sim.
 $(GEN)/tuning_data.h: tools/cook_tuning.py $(wildcard assets-local/baked/weapons/tuning.json)
@@ -101,7 +110,7 @@ $(OBJ)/sfx.o: $(GEN)/sfx.s $(GEN)/sfx.bin | $(OBJ)
 $(GEN)/sin_lut.inc $(GEN)/atan_lut.inc $(GEN)/recip_lut.inc: tools/gen_tables.py
 	$(PY) -B tools/gen_tables.py
 
-HEADERS := src/gba.h src/engine.h src/map.h src/hud.h src/radial.h src/link.h src/net.h src/motion.h src/controls.h $(GEN)/tuning_data.h $(GEN)/radial_data.h $(GEN)/map_table.h $(GEN)/art_data.h $(GEN)/sin_lut.inc $(GEN)/atan_lut.inc $(GEN)/recip_lut.inc
+HEADERS := src/gba.h src/engine.h src/map.h src/vehicle.h src/hud.h src/radial.h src/link.h src/net.h src/motion.h src/controls.h $(GEN)/tuning_data.h $(GEN)/radial_data.h $(GEN)/map_table.h $(GEN)/art_data.h $(GEN)/sin_lut.inc $(GEN)/atan_lut.inc $(GEN)/recip_lut.inc
 
 $(OBJ)/%.arm.o: src/%.arm.c $(HEADERS) | $(OBJ)
 	$(CC) $(CFLAGS) -marm -O3 -c $< -o $@

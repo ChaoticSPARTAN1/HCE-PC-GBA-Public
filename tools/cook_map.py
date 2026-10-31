@@ -203,6 +203,34 @@ def compat_inputs(name, src, true_pickups=False, log=print, max_tris=None, vligh
     return info
 
 
+# Vehicle key colours (merge-build2 step 2; RESULT3 2b): palette slots per vehicle map for the hues its
+# vehicles need that the world palette lacks (Covenant purple + glow, Scorpion olive, Warthog camo green,
+# Rocket Warthog yellow). Groups (slot counts as RESULT3 sized them, at most 10 per map): the placement
+# types of tools/cook_vehicles.py -> baked atlases.
+VEH_KEY_SPEC = [(4, ('ghost', 'ghost_pc', 'banshee'), ('ghost', 'banshee')),
+                (2, ('scorpion',), ('scorpion',)),
+                (2, ('warthog', 'warthog_mp'), ('warthog',)),
+                (2, ('rwarthog',), ('rwarthog',))]
+
+
+def veh_key_groups(name):
+    import os
+    from PIL import Image
+    vdir = ROOT / 'assets-local' / 'baked' / os.environ.get('HCE_VEH_SUBDIR', 'vehicles')
+    pf = vdir / 'placements' / (name + '.json')
+    if not pf.is_file():
+        return []
+    placed = {p['vehicle'] for p in json.loads(pf.read_text())['placements']}
+    groups = []
+    for n, kinds, atlases in VEH_KEY_SPEC:
+        if placed & set(kinds):
+            px = []
+            for a in atlases:
+                px += [tuple(c) for c in Image.open(vdir / (a + '_atlas.png')).convert('RGB').getdata()]
+            groups.append((n, px))
+    return groups
+
+
 def cook(name, out=None, true_pickups=False, log=print, pvs_cell=None, cluster=None, nav_step=None):
     prof = PROFILES.get(name, {})
     pvs_cell = pvs_cell or prof.get('pvs_cell', 1)
@@ -237,6 +265,7 @@ def cook(name, out=None, true_pickups=False, log=print, pvs_cell=None, cluster=N
         return r if len(r) == 3 else (r[0], r[1], [])
     cbc.load_scenery = load_scenery
     cbc.VLIGHT = None
+    cbc.VEH_KEY_GROUPS = veh_key_groups(name)
     cbc.VLIGHT_OVERRIDE = vlight or None     # light for a clipped / simplified vertex list
     if name != 'beavercreek':          # nav floors over the whole height range (Battle Creek keeps its cook)
         cbc.NAV_PROBE = None

@@ -385,7 +385,11 @@ def poses():
     try:
         boot_to_menu(s)
         s.u16('dbg_pose_bench', 1)
+        veh = bool(os.environ.get('HCE_POSE_VEH'))   # round 3: the match's (default) vehicles drawn in every pose
+        if veh:
+            s.u16('dbg_pose_veh', 1)
         start_quick_battle(s)
+        c0, d0 = veh_cost(s), s.u32s('dbg_veh_drawn', 1)[0]
         for _ in range(300):              # big maps: 600+ poses
             if s.u16('dbg_pose_bench') == 2:
                 break
@@ -394,6 +398,12 @@ def poses():
         res = dict(total_cycles=r[0], poses=r[1], mean_cycles=round(r[0] / max(1, r[1])), mean_tris=round(r[2] / max(1, r[1]), 1),
                    worst_cycles=r[3], worst_pose=r[4], mean_pixels=round(r[5] / max(1, r[1])),
                    mean_billboard_cycles=round(r[6] / max(1, r[1])), mean_xform_cycles=round(r[7] / max(1, r[1])))
+        if veh:
+            c1, d1 = veh_cost(s), s.u32s('dbg_veh_drawn', 1)[0]
+            n = max(1, d1 - d0)
+            res.update(vehicles_drawn=d1 - d0, frames=3 * r[1], veh_xform_bin_per_vehicle=(c1[0] - c0[0]) // n,
+                       veh_raster_per_vehicle=(c1[1] - c0[1]) // n, veh_cycles_per_vehicle=(c1[0] - c0[0] + c1[1] - c0[1]) // n,
+                       frames_with_vehicles=c1[2] - c0[2])
         print(json.dumps(res, indent=2))
         (SHOTS / 'poses.json').write_text(json.dumps(res, indent=2))
     finally:
@@ -2038,6 +2048,618 @@ def determinism(ticks=900, selftest=False):
     finally:
         s.close()
 
+# ---- vehicles (src/vehicle.h Vehicle, 68 bytes; game.c actor_veh/actor_seat)
+VEH_SIZE = 68
+PROJ_SIZE, MAX_PROJ = 32, 48
+P_VBOLT, P_TBOLT, P_SHELL, P_VFUELROD = 10, 11, 12, 13
+VEH_TYPES = ['warthog', 'ghost', 'scorpion', 'banshee', 'rwarthog', 'turret', 'warthog_mp', 'wraith']
+# vehicle.c veh_info enter8 / seat8 (the model's '<seat> enter' and seat markers, Q8 x right, y up, z fwd)
+_HOG_ENTER = [(-154, 0, -6), (0, 0, -304), (154, 0, -6)]
+VEH_ENTER = dict(warthog=_HOG_ENTER, warthog_mp=_HOG_ENTER, rwarthog=_HOG_ENTER, ghost=[(0, 29, -19)],
+                 scorpion=[(-300, 19, 8), (-324, 19, 69), (313, 19, 94), (-343, 19, -144), (346, 19, -124)],
+                 banshee=[(0, 97, -278)], turret=[(0, 134, -15)])
+
+
+def vehicle(s, i):
+    raw = s.g.read(s.sym['veh'] + i * VEH_SIZE, VEH_SIZE)
+    x, y, z, vx, vy, vz = struct.unpack('<6i', raw[0:24])
+    yaw, pitch, roll, turret, speed, idle = struct.unpack('<H5h', raw[24:36])
+    cooldown, cooldown2 = struct.unpack('<2h', raw[36:40])
+    typ, alive, place_i = raw[48], raw[49], raw[51]
+    seats = [b - 256 if b > 127 else b for b in raw[55:60]]
+    upend, turn = raw[61], struct.unpack('<h', raw[64:66])[0]
+    return dict(x=x / 4096, y=y / 4096, z=z / 4096, speed=(abs(vx) + abs(vz)) / 4096, vy=vy / 4096, yaw=yaw, pitch=pitch, roll=roll, upend=upend, turn=turn,
+                turret=turret, idle=idle, place=place_i, cooldown=cooldown, cooldown2=cooldown2, loaded=raw[53], type=VEH_TYPES[typ] if typ < len(VEH_TYPES) else typ, alive=alive, seats=seats)
+
+
+def proj_types(s):
+    raw = s.g.read(s.sym['proj'], PROJ_SIZE * MAX_PROJ)
+    return [raw[i * PROJ_SIZE + 24] for i in range(MAX_PROJ)]
+
+
+def set_vehicle_options(s, red, blue, counts=None, resp=0):
+    """MatchSetup.veh (engine.h): vset[2] at +9, vcount[2][6] at +11, vresp at +23
+    (after Build 1's suicide_penalty +7 and ladders +8)."""
+    base = s.sym['setup']
+    c = counts or [[0] * 6, [0] * 6]
+    s.g.write(base + 9, bytes([red, blue] + c[0] + c[1] + [resp]))
+
+
+def vehicle_count(s):
+    return struct.unpack('<i', s.g.read(s.sym['nveh'], 4))[0]
+
+
+def set_vehicle_pos(s, i, x, z, yaw=None):
+    """Harness only (solo, not lockstep): move vehicle i (units); it settles on the floor."""
+    base = s.sym['veh'] + i * VEH_SIZE
+    s.g.write(base, struct.pack('<i', int(x * 4096)))
+    s.g.write(base + 8, struct.pack('<i', int(z * 4096)))
+    s.g.write(base + 12, struct.pack('<3i', 0, 0, 0))
+    if yaw is not None:
+        s.g.write(base + 24, struct.pack('<H', yaw))
+
+
+def actor_full(s, k):
+    raw = s.g.read(s.sym['act'] + k * ACTOR_SIZE, 84)
+    x, y, z = struct.unpack('<3i', raw[0:12])
+    yaw, = struct.unpack('<H', raw[24:26])
+    shield, health = struct.unpack('<2h', raw[28:32])
+    kills, deaths = struct.unpack('<2h', raw[78:82])
+    return dict(x=x / 4096, y=y / 4096, z=z / 4096, yaw=yaw, shield=shield, health=health, alive=raw[34], kills=kills, deaths=deaths)
+
+
+def riding(s, k=0):
+    v = s.g.read(s.sym['actor_veh'] + k, 1)[0]
+    return -1 if v > 127 else v
+
+
+def veh_cost(s):
+    return s.u32s('dbg_veh_cyc', 3)
+
+
+def board(s, i, seat=0, side=None):
+    """Walk-free boarding: drop the player at the seat's entry point (vehicle.c enter8, the
+    CE entry test is 1.0 wu from it or the seat marker), then START tap (HCE: use); up to 3 tries."""
+    import math
+    for _ in range(3):
+        v = vehicle(s, i)
+        a = v['yaw'] / 65536 * 2 * math.pi
+        ex, ey, ez = [c / 256 for c in VEH_ENTER[v['type']][seat]]
+        px, pz = v['x'] + math.cos(a) * ex + math.sin(a) * ez, v['z'] - math.sin(a) * ex + math.cos(a) * ez
+        place(s, 0, px, v['y'] + ey + 0.3, pz, v['yaw'], 3); s.run(0.6); unplace(s, 0); s.run(0.4)
+        tick_tap(s, 'START', 2, after=0.6)
+        if riding(s) == i:
+            break
+    return riding(s)
+
+
+def vehicletest():
+    """Blood Gulch (HCE_MAP, default bloodgulch): look at each vehicle, board the
+    Warthog, drive, splatter the bot, leave; Ghost: drive and shoot; Scorpion:
+    destroy the empty Warthog with the cannon and wait for nothing else to
+    break. Mesh cost from dbg_veh_cyc. Exit code 0 when every step passed."""
+    os.environ.setdefault('HCE_MAP', 'bloodgulch')
+    s = Session()
+    res = {}
+    try:
+        boot_to_menu(s, 'HCE')
+        set_loadout(s, 1, 0, bots=1)
+        start_quick_battle(s)
+        s.run(1.0)
+        n = vehicle_count(s)
+        vs = [vehicle(s, i) for i in range(n)]
+        res['vehicles'] = [(v['type'], round(v['x'], 1), round(v['y'], 1), round(v['z'], 1)) for v in vs]
+        place(s, 1, vs[0]['x'] + 30, vs[0]['y'] + 2, vs[0]['z'] + 30, 0, 3)      # park the bot out of the way
+        BOT_HOLD['pos'] = (vs[0]['x'] + 30, vs[0]['y'] + 2, vs[0]['z'] + 30)
+        import math
+        # 1. every type from outside, 4 units off its nose-left quarter
+        seen = set()
+        for i, v in enumerate(vs):
+            if v['type'] in seen:
+                continue
+            seen.add(v['type'])
+            a = v['yaw'] / 65536 * 2 * math.pi + 0.8
+            d = 4.5 if v['type'] != 'scorpion' else 7.0
+            px, pz = v['x'] + math.sin(a) * d, v['z'] + math.cos(a) * d
+            place(s, 0, px, v['y'] + 1.5, pz, yaw_to(px, pz, v['x'], v['z']), 3)
+            c0 = veh_cost(s); s.run(1.2); c1 = veh_cost(s)
+            fr = max(1, c1[2] - c0[2])
+            res['look_' + v['type']] = dict(xform_bin_cycles=(c1[0] - c0[0]) // fr, raster_cycles=(c1[1] - c0[1]) // fr, fps=s.profile()['fps_x10'] / 10)
+            s.shot('v1-look-%s' % v['type'])
+        unplace(s, 0); s.run(0.3)
+        # 2. board the Warthog and drive
+        wi = next(i for i, v in enumerate(vs) if v['type'] in ('warthog', 'warthog_mp'))
+        r = board(s, wi)
+        res['enter_warthog'] = r == wi
+        s.run(0.3)
+        res['vm_hidden_chase'] = vm_drawn(s) == 0
+        s.shot('v2-warthog-seated')
+        w0 = vehicle(s, wi)
+        c0 = veh_cost(s)
+        s.hold(['UP'], 3.0)
+        w1 = vehicle(s, wi)
+        c1 = veh_cost(s)
+        fr = max(1, c1[2] - c0[2])
+        res['drive'] = dict(moved=round(math.hypot(w1['x'] - w0['x'], w1['z'] - w0['z']), 2), speed=round(w1['speed'], 3),
+                            pitch=w1['pitch'], roll=w1['roll'], fps=s.profile()['fps_x10'] / 10,
+                            xform_bin_cycles=(c1[0] - c0[0]) // fr, raster_cycles=(c1[1] - c0[1]) // fr)
+        s.shot('v3-warthog-driving')
+        s.hold(['UP', 'RIGHT'], 1.2); s.shot('v4-warthog-turning')
+        # 3. splatter, deterministic: stop, aim along the hull (no steering), hold the bot
+        #    on the floor (place mode 1) 6 units ahead of the hood, drive straight at it
+        s.keys([]); s.run(2.0)
+        w2 = vehicle(s, wi)
+        s.g.write(s.sym['act'] + 24, struct.pack('<H', w2['yaw']))   # the driver's aim = the hull's heading
+        a = w2['yaw'] / 65536 * 2 * math.pi
+        bx, bz = w2['x'] + math.sin(a) * 6, w2['z'] + math.cos(a) * 6
+        b0 = actor_full(s, 1)
+        place(s, 1, bx, w2['y'] + 0.02, bz, 0, 1)
+        s.run(0.3)
+        s.keys(['UP'])
+        killed = False
+        for _ in range(16):
+            s.run(0.25)
+            b = actor_full(s, 1)
+            if b['deaths'] > b0['deaths']:
+                killed = True
+                break
+        s.keys([])
+        s.shot('v5-splatter')
+        unplace(s, 1)
+        res['splatter'] = dict(killed=killed, kills_player=actor_full(s, 0)['kills'])
+        s.run(1.0)
+        # 4. leave
+        tick_tap(s, 'START', 2, after=0.6)
+        res['exit_warthog'] = riding(s) == -1
+        s.run(0.3)
+        res['vm_back_on_foot'] = vm_drawn(s) == 1
+        s.shot('v6-exit')
+        # 5. Ghost: board, drive, fire bolts
+        gi = next(i for i, v in enumerate(vs) if v['type'] == 'ghost')
+        res['enter_ghost'] = board(s, gi) == gi
+        g0 = vehicle(s, gi)
+        s.hold(['UP'], 2.0)
+        g1 = vehicle(s, gi)
+        res['ghost_drive'] = dict(moved=round(math.hypot(g1['x'] - g0['x'], g1['z'] - g0['z']), 2), hover=round(g1['y'], 2))
+        s.keys(['R']); s.run(0.3); s.shot('v7-ghost-fire'); s.run(0.7); s.keys([])
+        tick_tap(s, 'START', 2, after=0.6)
+        res['exit_ghost'] = riding(s) == -1
+        # 6. Scorpion: put the (empty) Warthog 8 units ahead and shell it: it must stay (no body vitality)
+        si = next(i for i, v in enumerate(vs) if v['type'] == 'scorpion')
+        res["enter_scorpion"] = board(s, si) == si
+        sc = vehicle(s, si)
+        a = actor_full(s, 0)['yaw'] / 65536 * 2 * math.pi
+        set_vehicle_pos(s, wi, sc['x'] + math.sin(a) * 8, sc['z'] + math.cos(a) * 8)
+        s.run(0.8); s.shot('v8-scorpion-aim')
+        shells = 0
+        for k in range(3):
+            tick_tap(s, 'R', 2, after=0.1)
+            # fired: the cannon chambers (cooldown set to 4 s); the shell itself may already
+            # have hit the Warthog 8 units ahead (3.33 wu/tick) before this read
+            if riding(s) == si and (P_SHELL in proj_types(s) or vehicle(s, si)['cooldown'] > 0):
+                shells += 1
+            if k == 0:
+                s.shot('v9-scorpion-fire')
+            s.run(4.2)                                    # the cannon chambers every round: 4 s
+        s.run(0.3); s.shot('v10-warthog-shelled')
+        wd = vehicle(s, wi)
+        res['shell'] = dict(shells_seen=shells, warthog_alive=wd['alive'])
+        tick_tap(s, 'START', 2, after=0.6)
+        s.run(2.0)
+        # seated riders from outside: the bot in every seat of each type here
+        res['riders'] = {}
+        for t in ('warthog', 'ghost', 'scorpion'):
+            ti = next(i for i, v in enumerate(vs) if v['type'] == t)
+            res['riders'][t] = [rider_shot(s, ti, t, st, 'v11') for st in RIDER_SEATS[t]]
+        res['still_running'] = in_match(s)
+        res['fps_end'] = s.profile()['fps_x10'] / 10
+        ok = all([res['enter_warthog'], res['drive']['moved'] > 3, res['splatter']['killed'], res['exit_warthog'],
+                  res['enter_ghost'], res['ghost_drive']['moved'] > 1, res['exit_ghost'], res['enter_scorpion'],
+                  res['shell']['shells_seen'] >= 2, res['shell']['warthog_alive'], res['still_running'],
+                  res['vm_hidden_chase'], res['vm_back_on_foot'], all(all(x) for x in res['riders'].values())])
+        res['ok'] = ok
+        print(json.dumps(res, indent=1))
+        (SHOTS / 'vehicletest.json').write_text(json.dumps(res, indent=2))
+        return 0 if ok else 1
+    finally:
+        s.close()
+
+
+def bansheetest():
+    """Banshee map (HCE_MAP, default gephyrophobia): board, fly (throttle, climb by
+    aiming up), fire both triggers (bolts: R, fuel rod: L), exit."""
+    import math
+    os.environ.setdefault('HCE_MAP', 'gephyrophobia')
+    s = Session()
+    res = {}
+    try:
+        boot_to_menu(s, 'HCE')
+        set_loadout(s, 1, 0, bots=1)
+        start_quick_battle(s)
+        s.run(1.0)
+        n = vehicle_count(s)
+        vs = [vehicle(s, i) for i in range(n)]
+        res['vehicles'] = [v['type'] for v in vs]
+        place(s, 1, vs[0]['x'] + 40, vs[0]['y'] + 2, vs[0]['z'] + 40, 0, 3)
+        bi = next(i for i, v in enumerate(vs) if v['type'] == 'banshee')
+        v = vs[bi]
+        a = v['yaw'] / 65536 * 2 * math.pi + 0.8
+        px, pz = v['x'] + math.sin(a) * 4.5, v['z'] + math.cos(a) * 4.5
+        place(s, 0, px, v['y'] + 1.5, pz, yaw_to(px, pz, v['x'], v['z']), 3)
+        c0 = veh_cost(s); s.run(1.2); c1 = veh_cost(s)
+        fr = max(1, c1[2] - c0[2])
+        res['look'] = dict(xform_bin_cycles=(c1[0] - c0[0]) // fr, raster_cycles=(c1[1] - c0[1]) // fr, fps=s.profile()['fps_x10'] / 10)
+        s.shot('b1-look-banshee')
+        unplace(s, 0); s.run(0.3)
+        res['enter'] = board(s, bi) == bi
+        s.shot('b2-seated')
+        b0 = vehicle(s, bi)
+        s.keys(['UP']); s.run(1.5)
+        s.g.write(s.sym['act'] + 26, struct.pack('<h', 4000))     # aim up (pitch): the nose follows
+        s.run(2.0)
+        b1 = vehicle(s, bi)
+        s.shot('b3-flying')
+        res['fly'] = dict(moved=round(math.hypot(b1['x'] - b0['x'], b1['z'] - b0['z']), 2), climbed=round(b1['y'] - b0['y'], 2),
+                          pitch=b1['pitch'], roll=b1['roll'], fps=s.profile()['fps_x10'] / 10)
+        s.g.write(s.sym['act'] + 26, struct.pack('<h', 0))
+        s.keys(['UP', 'RIGHT']); s.run(1.0); s.shot('b4-banking')
+        res['bank_roll'] = vehicle(s, bi)['roll']
+        s.keys(['R']); s.run(0.25)
+        bolts = proj_types(s).count(P_VBOLT)
+        s.shot('b5-bolts'); s.run(0.5); s.keys([])
+        tick_tap(s, 'L', 2, after=0.15)
+        rods = proj_types(s).count(P_VFUELROD)
+        s.shot('b6-fuelrod'); s.run(1.5); s.shot('b7-fuelrod-blast')
+        res['fire'] = dict(bolts=bolts, fuel_rods=rods)
+        s.keys([]); s.run(2.0)                            # throttle off: it slows and hovers
+        tick_tap(s, 'START', 2, after=1.0)
+        res['exit'] = riding(s) == -1
+        s.run(1.5); s.shot('b8-exit')
+        res['banshee_after_exit'] = vehicle(s, bi)
+        res['still_running'] = in_match(s)
+        ok = all([res['enter'], res['fly']['moved'] > 2, res['fly']['climbed'] > 0.3, bolts > 0, rods > 0, res['exit'], res['still_running']])
+        res['ok'] = ok
+        print(json.dumps(res, indent=1))
+        (SHOTS / 'bansheetest.json').write_text(json.dumps(res, indent=2))
+        return 0 if ok else 1
+    finally:
+        s.close()
+
+
+def wraithshots():
+    """Wraith preview (VT_WRAITH, merge-build2 step 1b): on Blood Gulch (HCE_MAP), retype the first Scorpion
+    placement's vehicle to the Wraith, let it settle, and photograph it with the GBA renderer from a 3/4
+    front view at 5 units, the side at 5 units and far away (far mesh LOD, beyond the 8-unit switch).
+    Shots: wraith-34front, wraith-side, wraith-far (+ '-clean' without the OBJ layer)."""
+    import math
+    os.environ.setdefault('HCE_MAP', 'bloodgulch')
+    s = Session()
+    res = {}
+    try:
+        boot_to_menu(s, 'HCE')
+        set_loadout(s, 1, 0, bots=1)
+        start_quick_battle(s)
+        s.run(1.0)
+        n = vehicle_count(s)
+        vs = [vehicle(s, i) for i in range(n)]
+        res['vehicles'] = [v['type'] for v in vs]
+        wi = next(i for i, v in enumerate(vs) if v['type'] == 'scorpion')
+        s.g.write(s.sym['veh'] + wi * VEH_SIZE + 48, bytes([VEH_TYPES.index('wraith')]))   # Vehicle.type
+        place(s, 1, vs[0]['x'] + 40, vs[0]['y'] + 2, vs[0]['z'] + 40, 0, 3)                # the bot, out of the way
+        s.run(2.0)
+        v = vehicle(s, wi)
+        res['wraith'] = v
+        views = [('34front', math.pi / 4, 5.0), ('side', math.pi / 2, 5.0), ('far', math.pi / 4, 14.0)]
+        res['views'] = {}
+        for tag, da, dist in views:
+            a = v['yaw'] / 65536 * 2 * math.pi + da
+            px, pz = v['x'] + math.sin(a) * dist, v['z'] + math.cos(a) * dist
+            place(s, 0, px, v['y'] + 1.5, pz, yaw_to(px, pz, v['x'], v['z']), 3)
+            s.run(1.0)
+            c0 = veh_cost(s); s.run(1.2); c1 = veh_cost(s)
+            fr = max(1, c1[2] - c0[2])
+            res['views'][tag] = dict(dist=dist, angle_deg=round(math.degrees(da)), frames_with_vehicles=c1[2] - c0[2],
+                                     xform_bin_cycles=(c1[0] - c0[0]) // fr, raster_cycles=(c1[1] - c0[1]) // fr,
+                                     fps=s.profile()['fps_x10'] / 10)
+            s.shot('wraith-' + tag)
+            s.shot('wraith-%s-clean' % tag, objs=False)
+        res['type_after'] = vehicle(s, wi)['type']
+        res['still_running'] = in_match(s)
+        ok = res['type_after'] == 'wraith' and res['still_running'] and all(x['frames_with_vehicles'] > 0 for x in res['views'].values())
+        res['ok'] = ok
+        print(json.dumps(res, indent=1))
+        (SHOTS / 'wraithshots.json').write_text(json.dumps(res, indent=2))
+        return 0 if ok else 1
+    finally:
+        s.close()
+
+
+def vehwatch():
+    os.environ.setdefault('HCE_MAP', 'bloodgulch')
+    s = Session()
+    try:
+        boot_to_menu(s, 'HCE')
+        set_loadout(s, 1, 0, bots=1)
+        start_quick_battle(s)
+        for k in range(16):
+            s.run(0.5)
+            n = vehicle_count(s)
+            print(k, [(v['type'][:2], round(v['x'], 1), round(v['y'], 2), round(v['z'], 1), v['alive'], round(v['vy'], 3)) for v in (vehicle(s, i) for i in range(n))], flush=True)
+    finally:
+        s.close()
+
+
+def vehspawn():
+    """Vehicle options: DEFAULT, NONE, WARTHOGS (only warthogs), CUSTOM 1 ghost per
+    team (HCE_MAP, default bloodgulch). One fresh boot per setting."""
+    os.environ.setdefault('HCE_MAP', 'bloodgulch')
+    cases = [('default', 0, 0, None), ('none', 1, 1, None), ('warthogs', 2, 2, None),
+             ('custom_1_ghost', 8, 8, [[0, 1, 0, 0, 0, 0], [0, 1, 0, 0, 0, 0]])]
+    res = {}
+    for name, red, blue, counts in cases:
+        s = Session()
+        try:
+            boot_to_menu(s, 'HCE')
+            set_loadout(s, 1, 0, bots=1)
+            set_vehicle_options(s, red, blue, counts)
+            start_quick_battle(s)
+            s.run(1.0)
+            n = vehicle_count(s)
+            res[name] = sorted(vehicle(s, i)['type'] for i in range(n))
+            s.shot('s-%s' % name)
+        finally:
+            s.close()
+    ok = (len(res['default']) > 0 and res['none'] == [] and len(res['warthogs']) > 0 and set(res['warthogs']) <= {'warthog', 'warthog_mp'}
+          and set(res['custom_1_ghost']) <= {'ghost'} and 1 <= len(res['custom_1_ghost']) <= 2)
+    res['ok'] = ok
+    print(json.dumps(res, indent=1))
+    (SHOTS / 'vehspawn.json').write_text(json.dumps(res, indent=2))
+    return 0 if ok else 1
+
+
+
+# ---- round 3: every vehicle map, every type (build/gen/vehicle_places.json from tools/cook_vehicles.py)
+VCLASS = [0, 1, 2, 3, 4, 5, 0]                 # vehicle.c vclass: mp_warthog counts as a Warthog
+VSET_TYPE = [0, 1, 2, 4, 3, 5]                 # vehicle.c vset_type: WARTHOG, GHOST, SCORPION, ROCKET WARTHOG, BANSHEE, GUN TURRET
+VSET_NAMES = ['default', 'none', 'warthogs', 'ghosts', 'scorpions', 'rwarthogs', 'banshees', 'turrets', 'custom']
+VEH_MAX = 32
+RIDER_SEATS = dict(warthog=(0, 1, 2), warthog_mp=(0, 1, 2), rwarthog=(0, 1, 2), scorpion=(0, 1), ghost=(0,), banshee=(0,), turret=(0,))
+
+
+def session_wait(tries=120):
+    """A new Session, waiting for the shared GDB port (another harness may also use it):
+    multi-boot modes must not restart from scratch when one boot loses the race."""
+    for k in range(tries):
+        try:
+            return Session()
+        except (SystemExit, OSError, TimeoutError, ConnectionError):
+            time.sleep(15)
+    raise SystemExit('mgba_harness: GDB port never came free')
+
+
+BOT_HOLD = {}                                       # where the harness holds the bot between rider shots
+
+
+def seat_actor(s, k, i, seat):
+    """Harness (game.c dbg_seat): seat actor k in vehicle i's seat; seat 7: leave."""
+    s.g.write(s.sym['dbg_seat'], struct.pack('<H', 0x8000 | (k << 8) | (i << 3) | seat))
+    s.run(0.3)
+
+
+def vm_drawn(s):
+    return s.u16('dbg_vm_drawn')
+
+
+def rider_shot(s, i, vtype, seat, tag):
+    """The bot (actor 1) seated in vehicle i's seat, seen from outside (4.5 wu off the nose-left;
+    the Scorpion 7): its seated sprite. Returns 1 when it sat (its actor_veh is i)."""
+    import math
+    unplace(s, 1)
+    seat_actor(s, 1, i, seat)
+    sat = riding(s, 1) == i
+    v = vehicle(s, i)
+    a = v['yaw'] / 65536 * 2 * math.pi + 0.8
+    d = 7.0 if vtype == 'scorpion' else 4.5
+    px, pz = v['x'] + math.sin(a) * d, v['z'] + math.cos(a) * d
+    place(s, 0, px, v['y'] + 1.5, pz, yaw_to(px, pz, v['x'], v['z']), 3)
+    s.run(0.8)
+    s.shot('%s-%s-rider-seat%d' % (tag, vtype, seat))
+    unplace(s, 0)
+    seat_actor(s, 1, 0, 7)
+    # hold the bot again where it was held before (its spawn): beside the vehicle it would
+    # take the seat back once its re-entry wait is over
+    hx, hy, hz = BOT_HOLD.get('pos') or (lambda b: (b['x'], b['y'] + 0.5, b['z']))(actor_full(s, 1))
+    place(s, 1, hx, hy, hz, 0, 3)
+    s.run(0.3)
+    return int(sat)
+
+
+def expected_spawns(m, types, red, blue, counts, gt=0):
+    """The placements vehicle.c veh_spawn_allowed spawns (independent restatement; slayer = 0)."""
+    out, placed = [], {}
+    for i, p in enumerate(m['places']):
+        side = 1 if p['team'] == 1 else 0
+        st = (red, blue)[side]
+        d = a = 1
+        if m['flagged']:
+            d, a = (p['flags'] >> gt) & 1, (p['flags'] >> (8 + gt)) & 1
+        c = VCLASS[types.index(p['type'])]
+        if st == 0:
+            ok = d
+        elif st == 1 or not a:
+            ok = 0
+        elif st == 8:
+            k = VSET_TYPE.index(c)
+            ok = placed.get((side, c), 0) < counts[side][k]
+            if ok:
+                placed[(side, c)] = placed.get((side, c), 0) + 1
+        else:
+            ok = VSET_TYPE[st - 2] == c
+        if ok and len(out) < VEH_MAX:
+            out.append(i)
+    return out
+
+
+def veh_try(s, i, vtype):
+    """Board vehicle i, drive (turret: aim) and fire its weapon, leave."""
+    import math
+    r = {}
+    gun_seat = 1 if vtype in ('warthog', 'warthog_mp', 'rwarthog') else 0
+    v = vehicle(s, i)                              # in-game look from outside, 4.5 wu off its nose-left
+    a = v['yaw'] / 65536 * 2 * math.pi + 0.8
+    d = 7.0 if vtype == 'scorpion' else 4.5
+    px, pz = v['x'] + math.sin(a) * d, v['z'] + math.cos(a) * d
+    place(s, 0, px, v['y'] + 1.5, pz, yaw_to(px, pz, v['x'], v['z']), 3)
+    c0 = veh_cost(s); s.run(1.2); c1 = veh_cost(s)
+    fr = max(1, c1[2] - c0[2])
+    r['look'] = dict(xform_bin_cycles=(c1[0] - c0[0]) // fr, raster_cycles=(c1[1] - c0[1]) // fr, fps=s.profile()['fps_x10'] / 10)
+    s.shot('vm-%s-look' % vtype)
+    unplace(s, 0); s.run(0.3)
+    r['riders'] = [rider_shot(s, i, vtype, st, 'vm') for st in RIDER_SEATS.get(vtype, (0,))]
+    r['vm_on_foot'] = vm_drawn(s)
+    r['enter'] = board(s, i, 0) == i
+    if not r['enter']:
+        r['ok'] = False
+        return r
+    s.run(0.3)
+    r['vm_hidden_seated'] = vm_drawn(s) == 0             # third-person seat: no viewmodel / hands
+    s.shot('vm-%s-seated' % vtype)
+    v0 = vehicle(s, i)
+    if vtype == 'turret':
+        y0 = v0['turret']
+        s.g.write(s.sym['act'] + 24, struct.pack('<H', (actor_full(s, 0)['yaw'] + 8192) & 0xFFFF))   # aim 45 deg right
+        s.run(0.8)
+        r['aim'] = (vehicle(s, i)['turret'] - y0) & 0xFFFF
+        r['drive_or_aim'] = r['aim'] != 0
+    else:
+        peak = 0.0
+        for keys in (['UP'], ['DOWN']):            # forward; if a wall stops it at once, reverse
+            s.keys(keys)
+            t0 = s.u32s('tick', 1)[0]
+            while s.u32s('tick', 1)[0] - t0 < 60:  # 2 s of sim time (30 Hz ticks), whatever the frame rate
+                s.run(0.2)
+                peak = max(peak, vehicle(s, i)['speed'])
+            s.keys([])
+            v1 = vehicle(s, i)
+            r['moved'] = round(math.hypot(v1['x'] - v0['x'], v1['z'] - v0['z']), 2)
+            if r['moved'] > 1.0 or vtype != 'scorpion' and peak > 0.05:
+                break
+        r['peak_speed'] = round(peak, 3)
+        r['drive_or_aim'] = r['moved'] > 1.0 or peak > 0.05
+        s.shot('vm-%s-driving' % vtype)
+        s.keys([])
+        s.run(1.5)
+    if gun_seat != 0:                              # the Warthogs' gun is the gunner's: leave, board the gunner seat
+        tick_tap(s, 'START', 2, after=0.8)
+        r['enter_gunner'] = board(s, i, gun_seat) == i
+    if vtype == 'scorpion':
+        r['seat'] = s.g.read(s.sym['actor_seat'], 1)[0]
+        fired = False
+        for _ in range(3):                         # the cannon fires on the press edge; retry a missed tap
+            tick_tap(s, 'R', 2, after=0.1)
+            for _ in range(8):                     # at 3-5 FPS the shot can land a few frames after the tap
+                fired = vehicle(s, i)['cooldown'] > 0 or P_SHELL in proj_types(s)
+                if fired:
+                    break
+                s.run(0.2)
+            if fired:
+                break
+    else:
+        r['seat'] = s.g.read(s.sym['actor_seat'], 1)[0]
+        s.keys(['R'])
+        fired = False
+        for _ in range(4):                         # sampled: the chain gun's cooldown is under 4 ticks
+            s.run(0.1)
+            v2 = vehicle(s, i)
+            fired = fired or v2['cooldown'] > 0 or v2['loaded'] > 0 or any(t in proj_types(s) for t in (P_VBOLT, P_TBOLT, 1))
+        s.shot('vm-%s-fire' % vtype)
+        s.keys([])
+        s.run(0.3)
+    if vtype == 'banshee':
+        tick_tap(s, 'L', 2, after=0.15)
+        r['fuel_rod'] = vehicle(s, i)['cooldown2'] > 0 or P_VFUELROD in proj_types(s)
+        fired = fired and r['fuel_rod']
+    r['fire'] = bool(fired)
+    tick_tap(s, 'START', 2, after=0.8)
+    r['exit'] = riding(s) == -1
+    s.run(0.3)
+    r['vm_back'] = vm_drawn(s) == 1                       # restored on exit
+    r['ok'] = all([r['enter'], r['drive_or_aim'], r.get('enter_gunner', True), r['fire'], r['exit'],
+                   r['vm_hidden_seated'], r['vm_back'], all(r['riders'])])
+    return r
+
+
+def vehmaps():
+    """Every vehicle map (HCE_MAPS, default the 8 vehicle maps): for DEFAULT, NONE, each single
+    type the map places and CUSTOM (4 of each per team), the spawned placements must equal the
+    expected ones (the spawn rules restated here); then in the CUSTOM match board, drive (turret:
+    aim) and fire every vehicle type the map has, and leave. One fresh boot per setting."""
+    maps = (os.environ.get('HCE_MAPS') or 'bloodgulch sidewinder dangercanyon icefields timberland gephyrophobia infinity deathisland').split()
+    vp = json.loads((ROOT / 'build' / 'gen' / 'vehicle_places.json').read_text())
+    types = vp['types']
+    allres = {}
+    for name in maps:
+        m = vp['maps'][name]
+        classes = sorted({VCLASS[types.index(p['type'])] for p in m['places']})
+        cases = [('default', 0, 0, None), ('none', 1, 1, None)]
+        cases += [(VSET_NAMES[2 + VSET_TYPE.index(c)], 2 + VSET_TYPE.index(c), 2 + VSET_TYPE.index(c), None) for c in classes]
+        cases += [('custom', 8, 8, [[4] * 6, [4] * 6])]
+        res = dict(placements=len(m['places']), source=m['source'], by_type={}, settings={}, types={})
+        for p in m['places']:
+            res['by_type'][p['type']] = res['by_type'].get(p['type'], 0) + 1
+        os.environ['HCE_MAP'] = name
+        prev = SHOTS / ('vehmaps-%s.json' % name)
+        if os.environ.get('HCE_RESUME') and prev.is_file() and json.loads(prev.read_text()).get('ok') is not None:
+            allres[name] = json.loads(prev.read_text())       # resume after an interrupted run: map already done
+            continue
+        for cname, red, blue, counts in cases:
+            s = session_wait()
+            try:
+                boot_to_menu(s, 'HCE')
+                set_loadout(s, 1, 0, bots=1)              # one bot: held still, seated only for the rider shots
+                set_vehicle_options(s, red, blue, counts)
+                start_quick_battle(s)
+                s.run(1.0)
+                n = vehicle_count(s)
+                vs = [vehicle(s, i) for i in range(n)]
+                got = [v['place'] for v in vs]
+                want = expected_spawns(m, types, red, blue, counts or [[0] * 6, [0] * 6])
+                st = dict(spawned=len(got), expected=len(want), match=got == want,
+                          types=sorted({v['type'] for v in vs}))
+                res['settings'][cname] = st
+                print(name, cname, json.dumps(st), flush=True)
+                if cname == 'default':
+                    s.shot('vm-%s-default' % name)
+                if cname == 'custom':
+                    b = actor_full(s, 1)
+                    BOT_HOLD['pos'] = (b['x'], b['y'] + 0.5, b['z'])
+                    place(s, 1, b['x'], b['y'] + 0.5, b['z'], 0, 3)   # hold the bot (at its spawn)
+                    for t in types:
+                        idx = [i for i, v in enumerate(vs) if v['type'] == t]
+                        if not idx:
+                            continue
+                        tried = []
+                        for vi in idx[:4]:             # another placement when its driver entry point is unreachable
+                            r = veh_try(s, vi, t)
+                            tried.append(vi)
+                            if r.get('enter'):
+                                break
+                        r['tried'] = tried
+                        r['default_spawned'] = t in res['settings']['default']['types']
+                        res['types'][t] = r
+                        print(name, t, json.dumps(r), flush=True)
+                    res['still_running'] = in_match(s)
+            finally:
+                s.close()
+        res['ok'] = (all(v['match'] for v in res['settings'].values()) and res['settings']['none']['spawned'] == 0
+                     and all(r.get('ok') for r in res['types'].values()) and res.get('still_running', False))
+        allres[name] = res
+        (SHOTS / ('vehmaps-%s.json' % name)).write_text(json.dumps(res, indent=1))
+    ok = all(r['ok'] for r in allres.values())
+    print(json.dumps({k: v['ok'] for k, v in allres.items()}, indent=1))
+    (SHOTS / 'vehmaps.json').write_text(json.dumps(allres, indent=1))
+    return 0 if ok else 1
+
 
 # ---- gameplay fixes: ammo, jumps, teleporters, ladders, reachability, credits
 A_WEAPON, A_MAG, A_RESERVE, A_CUR, A_FRAGS, A_PLASMAS = 40, 42, 46, 50, 51, 52
@@ -2558,6 +3180,18 @@ if __name__ == '__main__':
         sys.exit(reachtest(sys.argv[2:] or None))
     elif mode == 'creditstest':
         sys.exit(creditstest())
+    elif mode == 'vehicletest':
+        sys.exit(vehicletest())
+    elif mode == 'bansheetest':
+        sys.exit(bansheetest())
+    elif mode == 'wraithshots':
+        sys.exit(wraithshots())
+    elif mode == 'vehwatch':
+        vehwatch()
+    elif mode == 'vehspawn':
+        sys.exit(vehspawn())
+    elif mode == 'vehmaps':
+        sys.exit(vehmaps())
     elif mode == 'determinism':
         args = [a for a in sys.argv[2:] if not a.startswith('--')]
         determinism(int(args[0]) if args else 900, '--selftest' in sys.argv)

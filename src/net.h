@@ -2,8 +2,9 @@
 // 16-bit words of link.h. See docs/LINK-MULTIPLAYER.md.
 #pragma once
 #include "gba.h"
+#include "engine.h"
 
-#define NET_PROTO   5              // bump on any wire-format or sim change that breaks lockstep
+#define NET_PROTO   6              // bump on any wire-format or sim change that breaks lockstep (6: Build 1 + vehicles)
                                    // 2: two command words per tick (analog turn + pitch), profiles, aim settings
                                    // 3: M_MAP; 4: SETTINGS bit 7 = suicide penalty off
                                    // 5: SETTINGS bit 8 = ladders CLASSIC; teleporters, ladders, CE jump/gravity/air control in the sim
@@ -13,7 +14,7 @@
 #define NET_TYPE(w) (((w) >> 11) & 15)
 #define NET_MSG(t, p) ((u16)(((t) << 11) | ((p) & 0x7FF)))
 enum { M_HELLO = 1, M_BUILD, M_SETTINGS, M_SEED_HI, M_SEED_LO, M_START, M_LEAVE,
-       M_HASH_HI, M_HASH_LO, M_RESEND, M_REWIND, M_PROFILE, M_AIMCFG, M_MAP };   // M_MAP: map_table index
+       M_HASH_HI, M_HASH_LO, M_RESEND, M_REWIND, M_PROFILE, M_AIMCFG, M_MAP, M_VEH };   // M_MAP: map_table index; M_VEH: vehicle options (field << 7 | value)
 
 // ---- lobby
 // Profile fields arrive one M_PROFILE word each (field << 7 | value):
@@ -21,7 +22,7 @@ enum { M_HELLO = 1, M_BUILD, M_SETTINGS, M_SEED_HI, M_SEED_LO, M_START, M_LEAVE,
 #define NETP_NAME_BITS 0x07FF
 typedef struct { u8 present, ready, proto, in_lobby, has_build; u16 build; u32 seen;
                  char name[12]; u8 armor, aimcfg; u16 prof_bits; } NetPeer;
-typedef struct { u8 bots, difficulty, score_idx, map, suicide, ladders; } NetSettings;   // suicide: 1 = suicide costs a kill; ladders: LADDERS_*
+typedef struct { u8 bots, difficulty, score_idx, map, suicide, ladders; VehSettings veh; } NetSettings;   // suicide: 1 = suicide costs a kill; ladders: LADDERS_*
 extern NetPeer net_peer[5];
 extern u8 net_start_mask, net_start_delay;
 extern u8 net_aim[5];                      // per link id for the match (assist | auto vertical << 3), agreed in START

@@ -525,6 +525,19 @@ def main():
                 data.append(nearest((r, g, b)))
         w.array('unsigned char', 'spr_' + name, data, 32)
         w.define('SPR_%s_W' % name.upper(), im.width)
+    # Seated riders (tools/bake/bake_soldier_seated.py): 8 facings x 8 seat poses, 32x48. Not a
+    # palette input (world_sprite_images feeds the map cook's palette): the soldier sheets' colours
+    # are already there, so this sheet takes the nearest entries and never forces a world re-cook.
+    seated = find('sprites/soldier_seated.png')
+    if seated is None or seated.size != (256, 384):
+        seated = Image.new('RGBA', (256, 384), (0, 0, 0, 0))
+    data = [0 if not a else TEAM_KEYS[(r, g, b)] if (r, g, b) in TEAM_KEYS else nearest((r, g, b)) for r, g, b, a in seated.getdata()]
+    w.array('unsigned char', 'spr_soldier_seated', data, 32)
+    w.define('SPR_SOLDIER_SEATED_W', seated.width)
+    # seated rows: how far below the seat marker each row's ground line is (world Q8)
+    sj = ROOT / 'assets-local' / 'baked' / 'sprites' / 'soldier_seated.json'
+    rows = json.loads(sj.read_text())['rows'] if sj.is_file() else []
+    w.array('short', 'seated_lift8', [int(round(r['lift'] * 256)) for r in rows] or [0] * 8, 8)
 
     # Active camo: the refracted scene times the globals tint (sprites/powerfx.json
     # camo.tint), as a map from palette index to the nearest index of the tinted colour.
