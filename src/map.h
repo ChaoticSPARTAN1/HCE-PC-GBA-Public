@@ -35,9 +35,16 @@ typedef struct {
     const u8 *nav_ecost;                  // per edge: length >> 4, + 1 (cooked)
     const u8 *spr_remap;                  // world sprites are cooked in map 0's palette: index -> this palette
     const u8 *preview;                    // 96x64 menu-palette card, or 0
+    // Traversal (tools/cook_traversal.py via pack_maps.py)
+    const u8 *nav_kind;                   // per edge: 0 walk, 1 teleport, 2 ladder, 3+J jump (J: takeoff 1/16 units before the landing node), 255 drop
+    const s16 *tp; u16 n_tp;              // netgame teleporter flags, block order: x, y, z (Q8 feet), yaw, kind (1 entrance, 2 exit) | id << 8
+    const s16 *ladders; u16 n_ladders;    // cx, cz, nx, nz (Q14, out of the face), half width, y0, climb top, landing x, y, z, exit dir x, z (Q14)
+    const s16 *glow; u16 n_glow;          // teleporter shield field tris: 3 x (x, y, z) Q8, 3 x (u, v) Q4 texels of the 64x64 maps
+    const u8 *glow_lut;                   // 3 x 256: palette index -> index with the shield colour added (levels 1..3)
 } MapDesc;
 
 extern const MapDesc *const map_table[MAP_COUNT];
+extern const unsigned char glow_static[4096], glow_plasma[4096];   // teleporter shield maps (pack_maps.py)
 extern MapDesc map_cur;
 extern u8 map_id;                         // index of map_cur in map_table
 void map_select(int id);                  // outside any frame (match start)
@@ -104,3 +111,4 @@ void collide_map_load(void);              // collide.arm.c
 #define nav_list           (map_cur.nav_edges)
 #define NAV_NODES          (map_cur.n_nav_nodes)
 #define NAV_EDGES          (map_cur.n_nav_edges)
+enum { NAVK_WALK, NAVK_TELE, NAVK_LADDER, NAVK_JUMP0, NAVK_DROP = 255 };

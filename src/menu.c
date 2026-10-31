@@ -73,7 +73,7 @@ static int list_menu(const char *title, const char *const *items, int n, const u
             if (i == *sel) fill_rect(pg, MENU_HL_X, y - 2, w, MENU_HL_H - 1, C_DARK);
             text_draw(pg, MENU_ITEM_X, y, items[i], disabled && disabled[i] ? C_GREY : (i == *sel ? C_WHITE : C_CYAN));
         }
-        if (disabled && disabled[*sel]) text_draw_center(pg, 148, "NOT IN THIS BUILD YET", C_GREY);
+        if (disabled && disabled[*sel]) text_draw_center(pg, 152, "NOT IN THIS BUILD YET", C_GREY);
         menu_show();
         wait_tick();
         if (key_hit & KEY_UP) { *sel = (*sel + n - 1) % n; sfx(SFX_MENU_MOVE, 0); }
@@ -120,7 +120,7 @@ static const char *const gun_names[NUM_WEAPONS + 1] = { "PISTOL", "AR", "SNIPER"
 __attribute__((noinline)) static int quick_battle(void) {
     static const char *const diffs[4] = { "EASY", "NORMAL", "HEROIC", "LEGENDARY" };
     static const u8 limits[5] = { 5, 10, 15, 25, 50 };
-    enum { ROWS = 8, R_START = 8 };
+    enum { ROWS = 9, R_START = 9 };
     int sel = R_START;
     int li = 2;
     for (int i = 0; i < 5; i++) if (limits[i] == setup.score_limit) li = i;
@@ -138,7 +138,8 @@ __attribute__((noinline)) static int quick_battle(void) {
         char b[16];
         // STARTING WEAPONS: GUN 1 / GUN 2 (default assault rifle + pistol; GUN 2 may be NONE)
         // SUICIDE: the suicide penalty (CE Slayer: a suicide or fall costs a kill), saved in the profile
-        const char *labels[ROWS] = { "MAP", "GAME", "BOTS", "SKILL", "SCORE", "GUN 1", "GUN 2", "SUICIDE" };
+        // LADDERS: LIFT (Halo 2 style lift, the user's design) or CLASSIC (CE climbing), saved in the profile
+        const char *labels[ROWS] = { "MAP", "GAME", "BOTS", "SKILL", "SCORE", "GUN 1", "GUN 2", "SUICIDE", "LADDERS" };
         const char *vals[ROWS];
         char mb[12]; fmt_int(mb, setup.map + 1);
         { int k = 0; while (mb[k]) k++; const char *of = " OF "; for (int j = 0; of[j]; j++) mb[k++] = of[j]; fmt_int(mb + k, MAP_COUNT); }
@@ -149,13 +150,15 @@ __attribute__((noinline)) static int quick_battle(void) {
         vals[5] = gun_names[setup.loadout[0] < NUM_WEAPONS ? setup.loadout[0] : 1];
         vals[6] = gun_names[setup.loadout[1] < NUM_WEAPONS ? setup.loadout[1] : NUM_WEAPONS];
         vals[7] = setup.suicide_penalty ? "ON" : "OFF";
+        vals[8] = setup.ladders == LADDERS_CLASSIC ? "CLASSIC" : "LIFT";
         for (int i = 0; i < ROWS; i++) {
-            int y = 28 + i * 11;
+            int y = 28 + i * 10;
             if (i == sel) fill_rect(pg, 6, y - 2, 118, 11, C_DARK);
             text_draw(pg, 10, y, labels[i], i == sel ? C_WHITE : C_GREY);
-            text_draw(pg, i == 7 ? 74 : i >= 5 ? 58 : 56, y, vals[i], i == 1 ? C_GREY : C_CYAN);
+            text_draw(pg, i >= 7 ? 74 : i >= 5 ? 58 : 56, y, vals[i], i == 1 ? C_GREY : C_CYAN);
         }
         if (sel == 7) text_draw_center(pg, 135, setup.suicide_penalty ? "SUICIDE PENALTY: ON (-1)" : "SUICIDE PENALTY: OFF", C_GREY);
+        if (sel == 8) text_draw_center(pg, 135, setup.ladders == LADDERS_CLASSIC ? "LADDERS: CLIMB (CE)" : "LADDERS: LIFT YOU UP", C_GREY);
         int sy = 122;
         if (sel == R_START) fill_rect(pg, 6, sy - 4, 118, 16, C_DARK);
         text_draw(pg, 18, sy, "START GAME", sel == R_START ? C_YELLOW : C_WHITE);
@@ -182,11 +185,14 @@ __attribute__((noinline)) static int quick_battle(void) {
                 setup.loadout[1] = v == NUM_WEAPONS ? 255 : v;
             }
             if (sel == 7) setup.suicide_penalty ^= 1;
+            if (sel == 8) setup.ladders ^= 1;
             setup.score_limit = limits[li];
             sfx(SFX_MENU_MOVE, 0);
         }
         if ((key_hit & (KEY_B | KEY_START)) || ((key_hit & KEY_A) && sel == R_START)) {
-            if (profile.suicide_penalty != setup.suicide_penalty) { profile.suicide_penalty = setup.suicide_penalty; profile_save(); }
+            if (profile.suicide_penalty != setup.suicide_penalty || profile.ladders != setup.ladders) {
+                profile.suicide_penalty = setup.suicide_penalty; profile.ladders = setup.ladders; profile_save();
+            }
         }
         if (key_hit & KEY_B) { sfx_event(EV_MENU_BACK, 0, 3); return 0; }
         if ((key_hit & KEY_START) || ((key_hit & KEY_A) && sel == R_START)) { sfx(SFX_MENU_OK, 0); return 1; }
@@ -291,6 +297,45 @@ static void text_page(const char *title, const char *const *lines, int n) {
     text_draw_center(pg, 146, "B BACK", C_GREY);
     menu_show();
     for (;;) { wait_tick(); if (key_hit & (KEY_A | KEY_B | KEY_START)) { sfx(SFX_MENU_MOVE, 0); return; } }
+}
+
+// CREDITS (main menu, below GAME DEMOS; also under SETTINGS): the menu's small Halo-blue
+// font, scrolled a line at a time with UP/DOWN (L/R a page), B back. No original-game
+// staff section: the owned caches hold no credits text (the game plays its credits as a
+// movie), so nothing is listed from memory.
+static const char *const credit_lines[] = {
+    "HCE+PC GBA", "BY CHAOTICSPARTAN1", "AND CONTRIBUTORS", "A FREE FAN PROJECT", "",
+    "LINK: GBA-LINK-CONNECTION", "- MIT, (C) RODRIGO ALFONSO", "",
+    "MAP DATA FROM YOUR OWN", "LEGALLY OBTAINED COPIES", "",
+    "NOT AFFILIATED WITH", "MICROSOFT OR NINTENDO" };
+#define CREDIT_LINES ((int)(sizeof(credit_lines) / sizeof(credit_lines[0])))
+#define CREDIT_ROWS 9
+EWRAM_BSS volatile u16 dbg_credits_top;      // harness: first line shown (read back)
+__attribute__((noinline)) static void credits_page(void) {
+    menu_video(menu_pal);
+    int top = 0, last = CREDIT_LINES - CREDIT_ROWS;
+    for (;;) {
+        u16 *pg = menu_page();
+        dma3_copy32(pg, menu_bitmap, 240 * 160 / 4);
+        text_draw(pg, 16, 16, "CREDITS", C_YELLOW);
+        fill_rect(pg, 16, 27, 208, 1, C_CYAN);
+        for (int i = 0; i < CREDIT_ROWS && top + i < CREDIT_LINES; i++) {
+            const char *s = credit_lines[top + i];
+            text_draw(pg, 16, 34 + i * 11, s, s[0] == '-' ? C_GREY : top + i < 3 ? C_WHITE : C_CYAN);
+        }
+        if (top > 0) text_draw(pg, 228, 34, "^", C_GREY);
+        if (top < last) text_draw(pg, 228, 34 + (CREDIT_ROWS - 1) * 11, "v", C_GREY);
+        text_draw_center(pg, 146, top < last ? "UP/DOWN SCROLL  B BACK" : "B BACK", C_GREY);
+        dbg_credits_top = top;
+        menu_show();
+        wait_tick();
+        int d = (key_hit & KEY_DOWN) ? 1 : (key_hit & KEY_UP) ? -1 : (key_hit & KEY_R) ? CREDIT_ROWS : (key_hit & KEY_L) ? -CREDIT_ROWS : 0;
+        if (d) {
+            int v = top + d; v = v < 0 ? 0 : v > last ? last : v;
+            if (v != top) { top = v; sfx(SFX_MENU_MOVE, 0); }
+        }
+        if (key_hit & (KEY_B | KEY_A | KEY_START)) { sfx_event(EV_MENU_BACK, 0, 3); return; }
+    }
 }
 
 // Settings -> CONTROLS: live options (applied as they change, saved on B),
@@ -420,7 +465,7 @@ static void lobby_header(u16 *pg, const char *mode) {
 
 int system_link(void) {
     if (!swatch_ok) find_swatches();
-    if (!link_match.resume) { solo_setup = setup; link_open(); lcfg.suicide = setup.suicide_penalty; }
+    if (!link_match.resume) { solo_setup = setup; link_open(); lcfg.suicide = setup.suicide_penalty; lcfg.ladders = setup.ladders; }
     link_match.resume = 0;
     if (link_match.end_msg) note(link_match.end_msg);
     link_match.end_msg = 0;
@@ -516,9 +561,10 @@ int system_link(void) {
             for (int k = 0; diffs[lcfg.difficulty][k]; k++) { kb[6 + k] = diffs[lcfg.difficulty][k]; kb[7 + k] = 0; }
             if (lcfg.map >= MAP_COUNT) lcfg.map = 0;
             text_draw(pg, 232 - text_width("SLAYER"), 104, "SLAYER", C_GREY);
-            const char *fld[5] = { map_table[lcfg.map]->name, sb, bb, kb, lcfg.suicide ? "SUICIDE -1" : "SUICIDE OFF" };
-            static const u8 fx[5] = { 12, 12, 120, 12, 144 }, fy[5] = { 104, 115, 115, 126, 126 };
-            for (int i = 0; i < 5; i++) {
+            const char *fld[6] = { map_table[lcfg.map]->name, sb, bb, kb, lcfg.suicide ? "SUICIDE -1" : "SUICIDE OFF",
+                                   lcfg.ladders == LADDERS_CLASSIC ? "CLASSIC" : "LIFT" };
+            static const u8 fx[6] = { 12, 12, 120, 12, 144, 180 }, fy[6] = { 104, 115, 115, 126, 126, 115 };
+            for (int i = 0; i < 6; i++) {
                 if (is_host && i == sel) fill_rect(pg, fx[i] - 2, fy[i] - 2, text_width(fld[i]) + 4, 11, C_DARK);
                 text_draw(pg, fx[i], fy[i], fld[i], !is_host ? C_GREY : i == sel ? C_WHITE : C_CYAN);
             }
@@ -550,7 +596,7 @@ int system_link(void) {
                 int nh = 0; for (int i = 0; i < 5; i++) nh += (net_start_mask >> i) & 1;
                 setup.bots = lcfg.bots + nh > 4 ? 4 - nh : lcfg.bots;
                 setup.difficulty = lcfg.difficulty; setup.score_limit = score_limits[lcfg.score_idx];
-                setup.suicide_penalty = lcfg.suicide;
+                setup.suicide_penalty = lcfg.suicide; setup.ladders = lcfg.ladders;
                 return 1;
             }
             note("MATCH STARTED WITHOUT YOU");
@@ -620,8 +666,8 @@ int system_link(void) {
                 else { ready ^= 1; sfx(SFX_MENU_OK, 0); }
             }
             if (is_host) {
-                if (key_hit & KEY_UP) { sel = (sel + 4) % 5; sfx(SFX_MENU_MOVE, 0); }
-                if (key_hit & KEY_DOWN) { sel = (sel + 1) % 5; sfx(SFX_MENU_MOVE, 0); }
+                if (key_hit & KEY_UP) { sel = (sel + 5) % 6; sfx(SFX_MENU_MOVE, 0); }
+                if (key_hit & KEY_DOWN) { sel = (sel + 1) % 6; sfx(SFX_MENU_MOVE, 0); }
                 int d = (key_hit & KEY_RIGHT) ? 1 : (key_hit & KEY_LEFT) ? -1 : 0;
                 if (d) {
                     if (sel == 0) lcfg.map = (lcfg.map + d + MAP_COUNT) % MAP_COUNT;
@@ -629,6 +675,7 @@ int system_link(void) {
                     if (sel == 2) { int v = lcfg.bots + d; if (v >= 0 && v <= 3) lcfg.bots = v; }
                     if (sel == 3) { int v = lcfg.difficulty + d; if (v >= 0 && v <= 3) lcfg.difficulty = v; }
                     if (sel == 4) lcfg.suicide ^= 1;
+                    if (sel == 5) lcfg.ladders ^= 1;
                     sfx(SFX_MENU_MOVE, 0);
                 }
                 if (key_hit & KEY_A) {
@@ -639,7 +686,7 @@ int system_link(void) {
                         net_lobby_launch(&lcfg, mask, dl, seed);
                         link_match = (LinkMatch){ 1, mask, self, dl, 0, 0, lcfg.map, net_start_seed, 0 };
                         setup.bots = bots; setup.difficulty = lcfg.difficulty; setup.score_limit = score_limits[lcfg.score_idx];
-                        setup.suicide_penalty = lcfg.suicide;
+                        setup.suicide_penalty = lcfg.suicide; setup.ladders = lcfg.ladders;
                         return 1;
                     }
                     sfx_event(EV_MENU_ERROR, 0, 3);
@@ -659,15 +706,12 @@ void menu_run(void) {
     if (!title_done) { title_screen(); title_done = 1; }
     if (link_match.resume && system_link()) { loading_screen(); return; }   // after a link match: back to its lobby
     // Xbox order; campaign, system link and the game demos are greyed until they exist.
-    static const char *const items[5] = { "CAMPAIGN", "MULTIPLAYER", "SYSTEM LINK", "SETTINGS", "GAME DEMOS" };
-    static const u8 disabled[5] = { 1, 0, 0, 0, 1 };
-    static const char *const credits[] = {
-        "HCE+PC GBA", "BY CHAOTICSPARTAN1", "AND CONTRIBUTORS", "A FREE FAN PROJECT",
-        "LINK: GBA-LINK-CONNECTION", "- MIT, (C) RODRIGO ALFONSO", "MAP DATA FROM YOUR OWN",
-        "LEGALLY OBTAINED COPIES", "NOT AFFILIATED WITH", "MICROSOFT OR NINTENDO" };
+    static const char *const items[6] = { "CAMPAIGN", "MULTIPLAYER", "SYSTEM LINK", "SETTINGS", "GAME DEMOS", "CREDITS" };
+    static const u8 disabled[6] = { 1, 0, 0, 0, 1, 0 };
     static int sel = 1;
     for (;;) {
-        int r = list_menu("MAIN MENU", items, 5, disabled, &sel);
+        int r = list_menu("MAIN MENU", items, 6, disabled, &sel);
+        if (r == 5) credits_page();
         if (r == -1) { title_screen(); continue; }
         if (r == 1) { if (quick_battle()) { loading_screen(); return; } }
         if (r == 2) { if (system_link()) { loading_screen(); return; } }
@@ -679,7 +723,7 @@ void menu_run(void) {
                 if (k < 0) break;
                 if (k == 0) profile_page();
                 if (k == 1) controls_page();
-                if (k == 2) text_page("CREDITS", credits, 10);
+                if (k == 2) credits_page();
             }
         }
     }

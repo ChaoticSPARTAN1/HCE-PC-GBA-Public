@@ -26,8 +26,23 @@ EWRAM_BSS static u8 map_streak_style[STREAK_TYPES * STREAK_REC];
 #define SHIELD_MAX  100
 #define HEALTH_MAX  100
 #define RESPAWN_TICKS 90
-#define GRAVITY     20          // Q12 per tick^2
-#define JUMP_VY     300
+#define GRAVITY     20          // grenades: Q12 per tick^2 (projectile drop, unchanged)
+// Biped movement from the owned tags and the reference physics:
+#define BIPED_G_Q16 234         // physics.c global_gravity 0.0035651792 units/tick^2 (9.78 m/s^2 / 3.048 m/u / 30^2) = 233.65 Q16
+#define JUMP_VY     287         // characters\cyborg_mp biped "jump velocity" 0.07 units/tick (bipeds.c biped_jump) = 286.7 Q12
+#define AIR_ACC     5           // globals player information "airborne acceleration" 0.035 / 30 per tick (bipeds.c) = 4.78 Q12/tick
+#define JUMP_RECOVERY 5         // bipeds.c biped_update_jumping: a jump needs jump_recovery_timer > 5 grounded ticks
+#define TUCK8       (HEIGHT8 - 128)   // crouching in the air tucks the feet up (bipeds.c crouch_velocity): 0.7 - 0.5 units
+#define TUCK_STEP   9           // biped "crouch transition time" 0.2 s = 6 ticks
+#define MP_FRAGS    4           // globals grenades[frag] "maximum count" 4: game_engine_postspawn_player_update gives the
+                                // maximum (2 with 5+ players, 1 with 9+; Quick Battle has at most 4), plasma 0
+#define LIFT_VY     273         // ladder lift: SNES ladder_climb CLIMB_SPEED 2.0 units/s (user design: Halo 2 style lift)
+#define LIFT_STEER  20          // ladder lift: mid-air steering while lifted, Q12/tick^2 (design)
+#define CLIMB_VY    300         // ladders CLASSIC: CE climbs at the ground speed, mostly upward (bipeds.c move_direction.k *= 5)
+#define EXIT_V      307         // ladder top: the step onto the landing at 2.25 units/s (SNES TRANSFER_SPEED)
+#define TP_TRIGGER  128         // game_engine.c game_engine_update_teleporter: trigger_radius 0.5 units (sphere)
+#define TP_RESET    256         // ... reset_radius 1.0 units
+#define TELEFRAG_T  90          // players.c players_update_after_game: telefrag_timeout >= 90 kills the blocker
 #define CAMO_TICKS  1350        // active camo: 45 s
 #define CAMO_FADE   45          // the last 1.5 s of camo fade it out
 #define OS_MAX      (2 * SHIELD_MAX)   // overshield: two more shield layers on top (CE shield vitality 3.0)
@@ -78,7 +93,8 @@ static const WeaponDef wdefs[NUM_W] = {
     { "PLASMA PISTOL",   0, TW_RATE_7, TW_MAG_7, TW_RELOAD_7, TW_RESMAX_7, TW_RESSTART_7, TW_DAMAGE_7, TW_SMUL_7, TW_HMUL_7, 0, TW_SPREAD_7,  900, 30 * 256, P_PPBOLT, SFX_PLASMA,  1,  5,  6, TW_HEAT_7, 60, 25,
       EV_FIRE_PLASMA_PISTOL, EV_OVERHEAT_PLASMA_PISTOL, -1, -1 },
     // Fuel rod gun (CE PC): 5-round magazine, arcing explosive rod; 5 quick shots overheat it.
-    { "FUEL ROD GUN",    0, TW_RATE_8, TW_MAG_8, TW_RELOAD_8, TW_RESMAX_8, TW_RESSTART_8, TW_DAMAGE_8, TW_SMUL_8, TW_HMUL_8, 0, TW_SPREAD_8,  700, 40 * 256, P_FUELROD, SFX_ROCKET, 0, 10,  1, TW_HEAT_8, 45,  0,
+    // Owned PC tag: no magazine and 0 rounds per shot, so unlimited rounds limited by heat (energy-style, cost 0).
+    { "FUEL ROD GUN",    0, TW_RATE_8, TW_MAG_8, TW_RELOAD_8, TW_RESMAX_8, TW_RESSTART_8, TW_DAMAGE_8, TW_SMUL_8, TW_HMUL_8, 0, TW_SPREAD_8,  700, 40 * 256, P_FUELROD, SFX_ROCKET, TW_RESMAX_8 < 0, 10, TW_RESMAX_8 < 0 ? 0 : 1, TW_HEAT_8, 45,  0,
       EV_FIRE_FUEL_ROD, EV_RELOAD_FUEL_ROD, EV_FIRE_ROCKET_LAUNCHER, EV_RELOAD_ROCKET_LAUNCHER },
     // Flamethrower: a particle every 2 ticks while held, 100 fuel per tank (one per particle).
     { "FLAMETHROWER",    1, TW_RATE_9, TW_MAG_9, TW_RELOAD_9, TW_RESMAX_9, TW_RESSTART_9, TW_DAMAGE_9, TW_SMUL_9, TW_HMUL_9, 0, TW_SPREAD_9,  700,  3 * 256, P_FLAME,  SFX_ROCKET,  0,  1,  1, TW_HEAT_9,  0,  2,
@@ -125,12 +141,16 @@ typedef struct {
     u8 bloom, spin, rof_frac, spare;            // firing error 0..255 (min..max), rate spin-up 0..255 (slow..fast), refire ticks Q4 remainder
 } Actor;
 
+// Traversal state per actor (EWRAM: IWRAM is full). Sim state: in sim_hash.
+typedef struct { s16 telefrag; u8 tp_src, blocking, lift, tuck, gfrac, ground_t, block_tp, exit_t; } ActorX;   // exit_t: bot step-hop ticks
 typedef struct { s32 x, y, z, vx, vy, vz; u8 type, owner, target, bounces; s16 life; } Proj;
 typedef struct { s32 x, y, z; u8 type, frame, timer, active; } Fx;
 typedef struct { s32 x, y, z; u8 kind, present, dynamic; s16 timer, respawn, mag, reserve; } Pickup;
 typedef struct { s16 forward, strafe, turn, pitch_d; u8 fire, fire_hit, jump, swap, grenade, pickup, melee, reload, nosmart; } Cmd;
 
 static Actor act[MAX_ACTORS];
+EWRAM_BSS static ActorX ax[MAX_ACTORS];
+#define AX(a) (&ax[(a) - act])
 EWRAM_BSS static u16 bot_path[MAX_ACTORS][24];   // planned nav nodes (EWRAM: IWRAM is full)
 #define APATH(a) bot_path[(a) - act]
 static int nact;
@@ -360,7 +380,7 @@ static void give_loadout(Actor *a) {
         a->reserve[s] = w < NUM_W && !wdefs[w].energy ? wdefs[w].start_reserve : 0;
         a->heat[s] = 0;
     }
-    a->cur = 0; a->frags = 2; a->plasmas = 0;
+    a->cur = 0; a->frags = MP_FRAGS; a->plasmas = 0;
 }
 
 static void spawn_actor(Actor *a) {
@@ -389,6 +409,7 @@ static void spawn_actor(Actor *a) {
     avis[a - act].flash = avis[a - act].fire = avis[a - act].melee = 0;
     a->needles_stuck = 0;   // embedded needles die with the old body (update_projectiles)
     a->target = -1; a->path_len = 0; a->goal_t = 0; a->react = 0;
+    *AX(a) = (ActorX){ 0, 255, 0, 0, 0, 0, 0, 255, 0 };
     give_loadout(a);
 }
 
@@ -420,6 +441,7 @@ static void feed_push(int killer, int victim, int icon, int head) {
     feed[nfeed++] = (FeedLine){ killer, victim, icon, head, tick };
 }
 
+EWRAM_BSS static s8 death_icon;                   // kill-feed icon for an attacker-less death other than a fall (telefrag)
 static void kill_actor(Actor *v, int attacker) {
     if (!v->alive) return;
     v->alive = 0; v->respawn = RESPAWN_TICKS; v->deaths++; v->spree = 0;
@@ -428,7 +450,7 @@ static void kill_actor(Actor *v, int attacker) {
     sfx(SFX_DIE, player_dist8(x8(v), y8(v), z8(v)));
     if (attacker == vi || attacker < 0) {
         if (setup.suicide_penalty) v->kills--;      // CE Slayer: a suicide or fall costs a kill (setting; agreed in link SETTINGS)
-        feed_push(255, vi, attacker < 0 ? ICON_KILL_FALL : dmg_icon == ICON_KILL_FRAG || dmg_icon == ICON_KILL_PLASMA_STICK ? dmg_icon : ICON_KILL_SUICIDE, 0);
+        feed_push(255, vi, attacker < 0 ? (death_icon ? death_icon - 1 : ICON_KILL_FALL) : dmg_icon == ICON_KILL_FRAG || dmg_icon == ICON_KILL_PLASMA_STICK ? dmg_icon : ICON_KILL_SUICIDE, 0);
     } else {
         Actor *ka = &act[attacker];
         int icon = dmg_kind == DK_MELEE ? ICON_KILL_MELEE : dmg_icon >= 0 ? dmg_icon : ka->weapon[ka->cur] < NUM_W ? ka->weapon[ka->cur] : ICON_KILL_EXPLOSION;
@@ -1210,7 +1232,7 @@ static void update_pickups(void) {
     for (int i = 0; i < npick; i++) {
         Pickup *p = &pick[i];
         if (!p->present) {
-            if (p->timer > 0 && --p->timer == 0 && !p->dynamic) p->present = 1;
+            if (p->timer > 0 && --p->timer == 0 && !p->dynamic) { p->present = 1; p->mag = p->reserve = -1; }
             continue;
         }
         if (p->dynamic && --p->timer <= 0) { p->present = 0; continue; }
@@ -1221,15 +1243,20 @@ static void update_pickups(void) {
             if (dx * dx + dz * dz > 90 * 90 || dy < -100 || dy > 120) continue;
             int took = 0;
             if (p->kind < NUM_W) {
+                // Same weapon (weapons.c weapon_handle_potential_inventory_item): take the item's reserve,
+                // never its loaded rounds, up to "rounds total maximum"; a remainder stays on the ground.
                 for (int s = 0; s < 2; s++) if (a->weapon[s] == p->kind && !wdefs[p->kind].energy) {
                     const WeaponDef *d = &wdefs[p->kind];
-                    if (a->reserve[s] < d->reserve_max) {
-                        a->reserve[s] += p->reserve >= 0 ? p->reserve + p->mag : d->start_reserve;
-                        if (a->reserve[s] > d->reserve_max) a->reserve[s] = d->reserve_max;
+                    s16 avail = p->reserve >= 0 ? p->reserve : d->start_reserve, need = d->reserve_max - a->reserve[s];
+                    if (need > 0 && avail > 0) {
+                        s16 take = avail < need ? avail : need;
+                        a->reserve[s] += take; avail -= take;
                         took = 1;
+                        if (avail > 0) { if (p->mag < 0) p->mag = d->mag; p->reserve = avail; took = 2; }
                     }
                 }
-                if (!took && a->weapon[1] == W_NONE) { take_weapon(a, p); break; }   // gone: nobody else takes it this tick
+                if (took == 2) { if (j == local_player) sfx_event(EV_PICKUP_AMMO, 0, 3); break; }   // partly emptied: it stays
+                if (!took && a->weapon[1] == W_NONE && a->weapon[0] != p->kind) { take_weapon(a, p); break; }   // never a second copy   // gone: nobody else takes it this tick
             } else if (p->kind == K_FRAG) { if (a->frags < 4) { a->frags++; took = 1; } }
             else if (p->kind == K_PLASMA_NADE) { if (a->plasmas < 4) { a->plasmas++; took = 1; } }
             else if (p->kind == K_HEALTH) { if (a->health < HEALTH_MAX) { a->health = HEALTH_MAX; took = 1; } }
@@ -1255,6 +1282,119 @@ volatile u16 dbg_falls, dbg_fall_saves;
 volatile u16 dbg_save_why[2]; volatile s16 dbg_save_at[8];   // fall deaths; floor-guard rescues (debug counters)
 static s32 kill_y = -5 * 256;             // below the lowest collision vertex (match_init)
 
+
+// ---- ladders (cooked climbable collision faces, tools/cook_traversal.py)
+// Index + 1 of the ladder whose climb box holds the body (in front of the face, within its
+// width, feet between its foot and the climb top), else 0.
+static int ladder_at(const Actor *a) {
+    const s16 *L = map_cur.ladders;
+    s32 x = x8(a), y = y8(a), z = z8(a);
+    for (int i = 0; i < map_cur.n_ladders; i++, L += 12) {
+        s32 rx = x - L[0], rz = z - L[1];
+        s32 out = (rx * L[2] + rz * L[3]) >> 14, along = (rz * L[2] - rx * L[3]) >> 14;
+        if (out < -16 || out > RADIUS8 + 64 || along < -L[4] - 13 || along > L[4] + 13) continue;
+        if (y < L[5] - 51 || y >= L[6]) continue;
+        return i + 1;
+    }
+    return 0;
+}
+
+// Airborne control: the velocity moves toward the wish velocity by at most acc per tick
+// (bipeds.c airborne step: the 2D change is clamped to airborne_acceleration_maximum).
+static void air_steer(Actor *a, s32 wx, s32 wz, s32 acc) {
+    s32 dx = wx - a->vx, dz = wz - a->vz;
+    u32 m2 = (u32)(dx * dx + dz * dz);
+    if (m2 > (u32)(acc * acc)) { s32 m = (s32)isqrt(m2); dx = dx * acc / m; dz = dz * acc / m; }
+    a->vx += dx; a->vz += dz;
+}
+
+// On a ladder. LIFT (default, the user's Halo 2 style design, as on the SNES port): the body
+// rises smoothly at the lift speed with some steering. CLASSIC (CE): forward into the face
+// climbs, back climbs down, otherwise it holds; facing away lets go (bipeds.c rejects a
+// climbable support when the facing points away from it). At the climb top it steps off
+// toward the cooked landing. Returns 0 when the body is not held (gravity applies).
+static int ladder_move(Actor *a, const Cmd *c, int i) {
+    const s16 *L = &map_cur.ladders[i * 12];
+    ActorX *x = AX(a);
+    if (setup.ladders == LADDERS_LIFT) a->vy += (LIFT_VY - a->vy) / 4;
+    else {
+        s32 face = -((fsin(a->yaw) * L[2] + fcos(a->yaw) * L[3]) >> 14);   // Q14: facing into the face
+        if (face < -8192 || !c->forward) { if (face < -8192) { x->lift = 0; return 0; } a->vy = 0; }
+        else a->vy = c->forward > 0 ? CLIMB_VY : -CLIMB_VY;
+    }
+    x->lift = i + 1;
+    a->on_ground = 0;
+    if (a->vy > 0 && y8(a) + (a->vy >> 4) >= L[6] - 4) {          // the top: step off onto the landing
+        a->vx = (EXIT_V * L[10]) >> 14; a->vz = (EXIT_V * L[11]) >> 14;
+        if (a->vy < 60) a->vy = 60;
+    }
+    return 1;
+}
+
+// ---- netgame teleporters (game_engine.c game_engine_update_teleporter; CE behaviour)
+// Entering an entrance flag's 0.5-unit sphere moves the body to the first exit flag with
+// the same team index (block order), facing turned by the flags' facing difference,
+// velocity untouched. The source flag within 1.0 of the arrival is ignored until the body
+// leaves that radius. An exit occupied by another body blocks the teleport (retried each
+// tick) and raises the blocker's telefrag count; 90 kills the blocker (players_update_after_game).
+static int nav_edge_kind(int u, int v);
+EWRAM_BSS static u16 tp_msg_delay;                    // local message pacing only (CE: one static for all players)
+EWRAM_BSS static u8 tp_flash;                         // render only: this console's teleport flash, frames left
+EWRAM_BSS static u16 tf_level;                        // render only: this console's telefrag warning, Q8 (telefrag_timeout / 90)
+static inline s32 tp_d2(const s16 *f, s32 x, s32 y, s32 z) { s32 dx = x - f[0], dy = y - f[1], dz = z - f[2]; return dx * dx + dy * dy + dz * dz; }
+static void teleport_update(Actor *a) {
+    const s16 *T = map_cur.tp;
+    int n = map_cur.n_tp;
+    ActorX *x = AX(a);
+    if (!n || !a->alive) return;
+    s32 px = x8(a), py = y8(a), pz = z8(a);
+    if (x->tp_src != 255 && tp_d2(&T[x->tp_src * 5], px, py, pz) > TP_RESET * TP_RESET) x->tp_src = 255;
+    int src = -1, dst = -1;
+    for (int i = 0; i < n; i++) if ((T[i * 5 + 4] & 0xFF) == 1 && tp_d2(&T[i * 5], px, py, pz) <= TP_TRIGGER * TP_TRIGGER) { src = i; break; }
+    if (src < 0 || src == x->tp_src) return;
+    for (int i = 0; i < n; i++) if ((T[i * 5 + 4] & 0xFF) == 2 && (T[i * 5 + 4] >> 8) == (T[src * 5 + 4] >> 8)) { dst = i; break; }
+    if (dst < 0) return;
+    const s16 *d = &T[dst * 5], *s = &T[src * 5];
+    for (int j = 0; j < nact; j++) {
+        Actor *o = &act[j];
+        if (o == a || !o->alive) continue;
+        s32 dx = x8(o) - d[0], dz = z8(o) - d[2], dy = y8(o) - d[1];
+        if (dx * dx + dz * dz < (2 * RADIUS8) * (2 * RADIUS8) && dy < HEIGHT8 && dy > -HEIGHT8) {
+            ActorX *ox = AX(o);
+            ox->blocking = 1; ox->block_tp = dst;
+            if (ox->telefrag < 30000) ox->telefrag++;
+            if (tp_msg_delay) tp_msg_delay--;
+            else { tp_msg_delay = 120; if (LOCAL(a)) message("TELEPORTER IS BLOCKED", ""); }
+            return;
+        }
+    }
+    a->x = d[0] << 4; a->y = d[1] << 4; a->z = d[2] << 4;
+    a->yaw += (u16)(d[3] - s[3]);
+    a->on_ground = 0; a->safe_y = 0;
+    x->tp_src = 255;
+    for (int i = 0; i < n; i++) if ((T[i * 5 + 4] & 0xFF) == 1 && tp_d2(&T[i * 5], d[0], d[1], d[2]) <= TP_RESET * TP_RESET) { x->tp_src = i; break; }
+    if (LOCAL(a)) tp_flash = 30;
+    if (a->is_bot && !(a->path_pos > 0 && a->path_pos < a->path_len &&
+                       nav_edge_kind(APATH(a)[a->path_pos - 1], APATH(a)[a->path_pos]) == NAVK_TELE)) a->path_len = 0;   // not a planned trip: replan
+}
+
+static void telefrag_update(void) {
+    for (int i = 0; i < nact; i++) {
+        Actor *a = &act[i];
+        ActorX *x = &ax[i];
+        if (LOCAL(a) && x->blocking) tf_level = x->telefrag >= TELEFRAG_T ? 256 : x->telefrag * 256 / TELEFRAG_T;
+        if (!x->blocking) { if (x->telefrag > 0) x->telefrag--; }
+        else if (x->telefrag >= TELEFRAG_T && a->alive) {
+            if (LOCAL(a)) { message("YOU WERE TELEFRAGGED", ""); tf_level = 0; }
+            death_icon = ICON_KILL_SUICIDE + 1; dmg_icon = -1;
+            kill_actor(a, -1);                 // unit_kill: an act of god, nobody's kill
+            death_icon = 0;
+            x->telefrag = 0;
+        }
+        x->blocking = 0;
+    }
+}
+
 static void move_actor(Actor *a, const Cmd *c) {
     a->yaw += c->turn;
     s32 pt = a->pitch + c->pitch_d;
@@ -1265,12 +1405,24 @@ static void move_actor(Actor *a, const Cmd *c) {
     if (a->crouch) { fwd /= 2; str /= 2; }
     s32 wx = (sn * fwd + cs * str) >> 14, wz = (cs * fwd - sn * str) >> 14;
     if (fwd && str) { wx = wx * 3 / 4; wz = wz * 3 / 4; }
+    ActorX *ax_ = AX(a);
+    int lad = ladder_at(a);
     if (a->on_ground) { a->vx += (wx - a->vx) / 3; a->vz += (wz - a->vz) / 3; }
-    else { a->vx += (wx - a->vx) / 24; a->vz += (wz - a->vz) / 24; }
+    else air_steer(a, wx, wz, lad && setup.ladders == LADDERS_LIFT ? LIFT_STEER : AIR_ACC);
     if (c->jump && a->crouch) a->crouch = 0;                 // jump stands you up
-    else if (c->jump && a->on_ground) { a->vy = JUMP_VY; a->on_ground = 0; }
-    a->vy -= GRAVITY;
+    else if (c->jump && a->on_ground && ax_->ground_t > JUMP_RECOVERY) { a->vy = JUMP_VY; a->on_ground = 0; ax_->ground_t = 0; }
+    if (!lad || !ladder_move(a, c, lad - 1)) {
+        ax_->lift = 0;
+        ax_->gfrac += BIPED_G_Q16; a->vy -= ax_->gfrac >> 4; ax_->gfrac &= 15;
+    }
     if (a->vy < -1200) a->vy = -1200;
+    // Crouching in the air tucks the feet up while the head stays (CE crouch-jump); on the
+    // ground the tuck is just the crouch state, so walking off a ledge crouched moves nothing.
+    if (a->on_ground) ax_->tuck = a->crouch ? TUCK8 : 0;
+    else if (a->crouch && ax_->tuck < TUCK8) {
+        int d = TUCK8 - ax_->tuck; if (d > TUCK_STEP) d = TUCK_STEP;
+        ax_->tuck += d; a->y += d << 4;
+    }
     s32 oy = a->y;
     s32 ox = a->x, oz = a->z;
     a->x += a->vx; a->z += a->vz; a->y += a->vy;
@@ -1314,7 +1466,7 @@ static void move_actor(Actor *a, const Cmd *c) {
     // body that was standing leaves its floor level, check that it really
     // walked off an edge: no floor beneath at all, or a wall between here and
     // where it last stood, puts it back there.
-    if (a->on_ground) { a->safe_x = a->x; a->safe_y = a->y; a->safe_z = a->z; }
+    if (a->on_ground) { a->safe_x = a->x; a->safe_y = a->y; a->safe_z = a->z; if (ax_->ground_t < 255) ax_->ground_t++; }
     else if (was && a->vy <= 0 && a->safe_y) {
         s32 feet = a->y >> 4, fb;
         int below = col_floor(p.x, feet + 4, p.z, &fb, 0);
@@ -1502,8 +1654,89 @@ static void plan_path(Actor *a, int goal) {
     for (int i = n - 1; i >= 0 && a->path_len < 24; i--) APATH(a)[a->path_len++] = rev[i];
 }
 
+
+static int nav_edge_kind(int u, int v) {
+    for (int k = nav_start[u]; k < nav_start[u + 1]; k++) if (nav_list[k] == v) return map_cur.nav_kind[k];
+    return NAVK_WALK;
+}
+
+// Follow the planned route, executing each edge by its kind (tools/cook_traversal.py):
+// walk and drop edges are walked; a jump edge is run straight from its run-up node and
+// jumped J/16 units before its landing node; a teleport edge walks into the entrance until
+// the teleporter moves the bot to the exit node; a ladder edge faces the ladder until the
+// lift (or the CLASSIC climb) and the step-off put it on the landing node.
+static void bot_follow(Actor *a, Cmd *c, s16 tr) {
+    const u16 *P = APATH(a);
+    int n = P[a->path_pos];
+    int pk = a->path_pos > 0 ? nav_edge_kind(P[a->path_pos - 1], n) : NAVK_WALK;            // the edge being taken
+    int nk = a->path_pos + 1 < a->path_len ? nav_edge_kind(n, P[a->path_pos + 1]) : NAVK_WALK; // the one after it
+    s32 dx = nav_nodes[n * 3] - x8(a), dz = nav_nodes[n * 3 + 2] - z8(a), dy = nav_nodes[n * 3 + 1] - y8(a);
+    s32 d2 = dx * dx + dz * dz;
+    s32 r = (nk >= NAVK_JUMP0 && nk != NAVK_DROP) ? 40 : 100;            // a jump starts from its run-up spot exactly
+    if (d2 < r * r && dy < 128 && dy > -128) {
+        a->path_pos++;
+        if (a->path_pos >= a->path_len) return;
+        n = P[a->path_pos]; pk = nk;
+        dx = nav_nodes[n * 3] - x8(a); dz = nav_nodes[n * 3 + 2] - z8(a); d2 = dx * dx + dz * dz;
+        dy = nav_nodes[n * 3 + 1] - y8(a);
+    }
+    u16 want = fatan2(dx, dz);
+    if (pk == NAVK_TELE) {                                               // into the entrance
+        int e = P[a->path_pos - 1];
+        want = fatan2(nav_nodes[e * 3] - x8(a), nav_nodes[e * 3 + 2] - z8(a));
+    } else if (pk == NAVK_LADDER) {
+        int l = ladder_at(a);
+        if (!l && dy > 64) {                                             // below it and not on it yet: to its foot, then face it
+            int e = P[a->path_pos - 1], best = 0; s32 bd = 0x7FFFFFFF;
+            s32 ex = nav_nodes[e * 3] - x8(a), ez = nav_nodes[e * 3 + 2] - z8(a);
+            for (int i = 0; i < map_cur.n_ladders; i++) {
+                const s16 *L = &map_cur.ladders[i * 12];
+                s32 qx = L[0] - nav_nodes[e * 3], qz = L[1] - nav_nodes[e * 3 + 2], q = qx * qx + qz * qz;
+                if (q < bd) { bd = q; best = i + 1; }
+            }
+            if (ex * ex + ez * ez > 60 * 60 || !best) want = fatan2(ex, ez);
+            else l = best;
+        }
+        if (l) { const s16 *L = &map_cur.ladders[(l - 1) * 12]; want = fatan2(-L[2], -L[3]); }   // face the ladder
+    }
+    s16 diffang = (s16)(want - a->yaw);
+    c->turn = diffang > tr ? tr : diffang < -tr ? -tr : diffang;
+    c->forward = (diffang > -9000 && diffang < 9000) ? 1 : 0;
+    if ((nk >= NAVK_JUMP0 && nk != NAVK_DROP && d2 < 160 * 160) || (pk >= NAVK_JUMP0 && pk != NAVK_DROP))
+        c->forward = diffang > -2500 && diffang < 2500;                  // near a run-up spot or on the run: turn in place first
+    {   // A step the walk cook let through but the body cannot climb (Battle Creek's rocks): when blocked just
+        // below a higher node, back up for 10 ticks, then run at it and jump once at speed.
+        ActorX *x = AX(a);
+        s32 mx = x8(a) - a->stuck_x, mz = z8(a) - a->stuck_z;
+        if (pk == NAVK_WALK && a->on_ground && dy > 48 && d2 < 282 * 282 && !x->exit_t && a->stuck_t >= 12 &&
+            mx * mx + mz * mz < 26 * 26 && c->forward) x->exit_t = 34;
+        if (x->exit_t) {
+            x->exit_t--;
+            if (x->exit_t > 24) c->forward = -1;
+            else if (a->on_ground && a->vx * a->vx + a->vz * a->vz > 230 * 230) { c->jump = 1; x->exit_t = 0; }
+        }
+    }
+    if (pk >= NAVK_JUMP0 && pk != NAVK_DROP) {
+        s32 j = (pk - NAVK_JUMP0) * 16;                                  // takeoff distance before the landing, Q8
+        if (a->on_ground && c->forward && d2 <= (j + 12) * (j + 12)) c->jump = 1;
+    }
+}
+
+EWRAM_BSS volatile s16 dbg_goal[2];       // harness (reachtest): [0] 1 = actor 1 heads for pickup [1] and takes it
+EWRAM_BSS volatile u16 dbg_passive;         // harness (reachtest, teleporttest): bots ignore enemies
 static void bot_pick_goal(Actor *a) {
     int goal = -1;
+    if (!det && dbg_goal[0] == 2 && a == &act[1] && dbg_goal[1] < NAV_NODES) {   // harness: a nav node (a jump-only ledge)
+        plan_path(a, dbg_goal[1]);
+        a->goal_t = 600;
+        return;
+    }
+    if (!det && dbg_goal[0] == 1 && a == &act[1] && dbg_goal[1] < npick) {
+        Pickup *g = &pick[dbg_goal[1]];
+        plan_path(a, nearest_node(g->x, g->y, g->z));
+        a->goal_t = 600;
+        return;
+    }
     // Prefer a power weapon or a weapon we lack, otherwise wander toward the action.
     int best = -1; s32 bd = 0x7FFFFFFF;
     for (int i = 0; i < npick; i++) {
@@ -1538,7 +1771,8 @@ static void bot_think(Actor *a, Cmd *c) {
     *c = (Cmd){ 0 };
     if (!a->alive) return;
     // Perception, staggered across bots.
-    if (((tick + idx) & 3) == 0) {
+    if (dbg_passive && !det) a->target = -1;
+    else if (((tick + idx) & 3) == 0) {
         int best = -1; s32 bd = 26 * 256;
         for (int i = 0; i < nact; i++) {
             Actor *t = &act[i];
@@ -1600,20 +1834,27 @@ static void bot_think(Actor *a, Cmd *c) {
             if (a->think > 0) a->think--;
             else { bot_pick_goal(a); if (a->path_len <= 1) a->think = 10; }
         }
-        if (a->path_pos < a->path_len) {
-            int n = APATH(a)[a->path_pos];
-            s32 dx = nav_nodes[n * 3] - x8(a), dz = nav_nodes[n * 3 + 2] - z8(a);
-            if (dx * dx + dz * dz < 100 * 100) a->path_pos++;
-            u16 want = fatan2(dx, dz);
-            s16 diffang = (s16)(want - a->yaw);
-            s16 tr = turn_rate[diff];
-            c->turn = diffang > tr ? tr : diffang < -tr ? -tr : diffang;
-            c->forward = (diffang > -9000 && diffang < 9000) ? 1 : 0;
-        }
+        if (a->path_pos < a->path_len) bot_follow(a, c, turn_rate[diff]);
         // Grab a better weapon we're standing on (checked every other tick).
         int pi = ((tick + idx) & 1) ? -1 : near_weapon_pickup(a);
         if (pi >= 0 && (pick[pi].kind == W_ROCKET || pick[pi].kind == W_SNIPER || pick[pi].kind == W_NEEDLER ||
-                        pick[pi].kind == W_FUELROD || pick[pi].kind == W_SHOTGUN)) c->pickup = 1;
+                        pick[pi].kind == W_FUELROD || pick[pi].kind == W_SHOTGUN || (!det && dbg_goal[0] == 1 && idx == 1 && pi == dbg_goal[1]))) c->pickup = 1;
+    }
+    {   // Teleporter exits: a bot warned by a blocked teleport (its telefrag count rising) moves off
+        // the pad at once; one standing on any exit keeps moving.
+        ActorX *x = AX(a);
+        const s16 *T = map_cur.tp;
+        int on = -1;
+        if (x->telefrag > 0 && x->block_tp != 255) on = x->block_tp;
+        else for (int i = 0; i < map_cur.n_tp; i++)
+            if ((T[i * 5 + 4] & 0xFF) == 2 && tp_d2(&T[i * 5], x8(a), y8(a), z8(a)) < (2 * RADIUS8 + 26) * (2 * RADIUS8 + 26)) { on = i; break; }
+        if (on >= 0) {
+            s32 dx = x8(a) - T[on * 5], dz = z8(a) - T[on * 5 + 2];
+            u16 away = (dx | dz) ? fatan2(dx, dz) : (u16)(T[on * 5 + 3]);
+            s16 da = (s16)(away - a->yaw);
+            c->turn = da > 2600 ? 2600 : da < -2600 ? -2600 : da;
+            c->forward = 1; c->strafe = 0;
+        }
     }
     // Unsticking: no progress for 1 s while walking -> back off for 0.4 s,
     // strafing away from the wall in front, avoid the route edge for 10 s and
@@ -1623,6 +1864,7 @@ static void bot_think(Actor *a, Cmd *c) {
         c->forward = -1; c->strafe = a->back_strafe; c->fire = c->fire_hit = 0;
         return;
     }
+    if (AX(a)->lift) { a->stuck_t = 0; a->stuck_x = x8(a); a->stuck_z = z8(a); }   // riding a ladder lift is progress
     if (++a->stuck_t >= 30) {
         s32 mx = x8(a) - a->stuck_x, mz = z8(a) - a->stuck_z;
         if (c->forward > 0 && mx * mx + mz * mz < 20 * 20) {
@@ -1995,7 +2237,7 @@ volatile u16 dbg_desync;          // harness self-test: replay pass 2 nudges one
 void net_loop_reset(void);
 EWRAM_BSS u32 rep_words[REP_TICKS][REP_HUMANS];
 EWRAM_BSS u32 rep_hash[3][REP_TICKS / 30 + 2];       // [0] recording, [1] [2] replay passes
-typedef struct { u32 seed, nhumans, bots, difficulty, score_limit, ticks, nhash[3], pass, sync_checks, resends, loadout, aim, map, suicide; } RepInfo;   // aim: 4 bits per human
+typedef struct { u32 seed, nhumans, bots, difficulty, score_limit, ticks, nhash[3], pass, sync_checks, resends, loadout, aim, map, suicide, ladders; } RepInfo;   // aim: 4 bits per human
 EWRAM_BSS RepInfo rep_info;
 static int rep_mode, rep_pass;    // latched at match start
 static u32 rep_frame_rng = 1;
@@ -2013,6 +2255,9 @@ static u32 sim_hash(void) {
         MIX(a->heat[0] | (a->heat[1] << 16)); MIX(a->charge | (a->burn << 16) | (a->overheat << 31));
         MIX((u16)a->pitch | (a->assist << 16) | (a->auto_pitch << 20));
         MIX(a->camo | (a->camo_reveal << 16)); MIX(a->os_charge);
+        const ActorX *x = &ax[i];
+        MIX((u16)x->telefrag | (x->tp_src << 16) | (x->lift << 24)); MIX(x->gfrac | (x->tuck << 8) | (x->ground_t << 16) | (x->exit_t << 24));
+        MIX(a->vx); MIX(a->vy); MIX(a->vz); MIX(a->crouch);
     }
     int np = 0;
     for (int i = 0; i < MAX_PROJ; i++) if (proj[i].type != P_NONE) { np++; MIX(proj[i].x); MIX(proj[i].y); MIX(proj[i].z); }
@@ -2045,7 +2290,7 @@ static void match_init(void) {
         seed = rep_info.seed; nhumans = rep_info.nhumans; local_player = 0;
         setup.bots = rep_info.bots; setup.difficulty = rep_info.difficulty; setup.score_limit = rep_info.score_limit;
         setup.loadout[0] = rep_info.loadout & 0xFF; setup.loadout[1] = rep_info.loadout >> 8;
-        setup.suicide_penalty = rep_info.suicide;
+        setup.suicide_penalty = rep_info.suicide; setup.ladders = rep_info.ladders;
         rep_pass = rep_info.pass < 2 ? ++rep_info.pass : 2;
         rep_info.nhash[rep_pass] = 0;
     }
@@ -2072,7 +2317,7 @@ static void match_init(void) {
         rep_info.ticks = 0; rep_info.nhash[0] = 0; rep_info.pass = 0;
         rep_info.loadout = setup.loadout[0] | (setup.loadout[1] << 8);
         rep_info.map = setup.map;
-        rep_info.suicide = setup.suicide_penalty;
+        rep_info.suicide = setup.suicide_penalty; rep_info.ladders = setup.ladders;
     }
     // Starting weapons: the Quick Battle choice; link matches use the default
     // (the setting is not part of the link SETTINGS message).
@@ -2080,6 +2325,8 @@ static void match_init(void) {
     loadout[1] = setup.loadout[1] < NUM_W && setup.loadout[1] != loadout[0] ? setup.loadout[1] : W_NONE;
     if (lockstep) { loadout[0] = W_AR; loadout[1] = W_PISTOL; }
     for (int i = 0; i < MAX_ACTORS; i++) act[i] = (Actor){ 0 };
+    for (int i = 0; i < MAX_ACTORS; i++) ax[i] = (ActorX){ 0, 255, 0, 0, 0, 0, 0, 255, 0 };
+    tp_msg_delay = 0; tp_flash = 0;
     for (int i = 0; i < MAX_ACTORS; i++) for (int j = 0; j < MAX_ACTORS; j++) { los_tick[i][j] = 0; los_ok[i][j] = 0; }
     for (int i = 0; i < MAX_PROJ; i++) proj[i].type = P_NONE;
     for (int i = 0; i < MAX_FX; i++) fx[i].active = 0;
@@ -2159,6 +2406,23 @@ static void dbg_hooks(void) {
     }
 }
 
+// Harness (jumptest, laddertest, teleporttest): drive this console's player for a fixed
+// number of ticks, never in lockstep or a replay. [0] ticks left, [1] forward, [2] strafe,
+// [3] jump when [0] equals it, [4] toggle crouch when [0] equals it.
+EWRAM_BSS volatile s16 dbg_drive[5];
+EWRAM_BSS volatile u16 dbg_drive_who;     // actor driven (0 = this console's player; 1 = the first bot)
+static void dbg_drive_apply(Cmd *cmds) {
+    if (det || dbg_drive[0] <= 0) return;
+    int who = dbg_drive_who < (u16)nact ? dbg_drive_who : local_player;
+    if (dbg_drive[3] && dbg_drive[0] < dbg_drive[3] - 3 && act[who].on_ground) { dbg_drive[0] = 0; return; }   // landed: let go
+    Cmd *c = &cmds[who];
+    *c = (Cmd){ 0 };
+    c->forward = dbg_drive[1]; c->strafe = dbg_drive[2];
+    if (dbg_drive[3] && dbg_drive[0] == dbg_drive[3]) c->jump = 1;
+    if (dbg_drive[4] && dbg_drive[0] == dbg_drive[4]) act[who].crouch ^= 1;
+    dbg_drive[0]--;
+}
+
 static void sim_tick(void) {
     u32 t0 = timer_cycles();
     tick++;
@@ -2176,8 +2440,11 @@ static void sim_tick(void) {
         c->fire_hit = (tick & 1) == 0; c->fire = bw < NUM_W && wdefs[bw].automatic ? 1 : c->fire_hit;
         act[1].target = -1;
     }
+    dbg_drive_apply(cmds);
     u32 t1 = timer_cycles();
+    for (int i = 0; i < nact; i++) teleport_update(&act[i]);     // game_engine_update: teleporters before the player updates
     for (int i = 0; i < nact; i++) actor_tick(&act[i], &cmds[i]);
+    telefrag_update();
     u32 t2 = timer_cycles();
     update_projectiles();
     u32 t3 = timer_cycles();
@@ -2209,6 +2476,8 @@ static void sim_tick(void) {
         if (t->age >= t->life && t->drawn) t->life = 0;
     }
     if (stuck_flash) stuck_flash--;
+    if (tp_flash) tp_flash--;                                     // screen effects run 1 s of game time (render-only state)
+    if (tf_level) tf_level = tf_level > 9 ? tf_level - 9 : 0;     // refreshed each tick while blocked; fades over ~1 s after
     for (int i = 0; i < 2; i++) if (msg_t[i] > 0) msg_t[i]--;
     if (game_over && --game_over_t <= 0) quit_to_menu = 2;
 }
@@ -2373,6 +2642,13 @@ static void draw_world(void) {
     camera.x = x8(p); camera.z = z8(p);
     camera.y = y8(p) + (p->alive ? (p->crouch ? 100 : EYE8) : 40);
     camera.yaw = p->yaw;
+    if (tf_level && p->alive) {                // telefrag warning: camera shake, random translation of 0.01 units x the warning
+        EWRAM_BSS static u32 shk;          // (player_effects.c player_telefrag_effect_start); render-only random state
+        s32 m = (tf_level * 3 + 255) >> 8;     // 0.01 units = 2.56 Q8
+        shk = shk * 1664525u + 1013904223u; camera.x += (s32)((shk >> 16) % (2 * m + 1)) - m;
+        shk = shk * 1664525u + 1013904223u; camera.y += (s32)((shk >> 16) % (2 * m + 1)) - m;
+        shk = shk * 1664525u + 1013904223u; camera.z += (s32)((shk >> 16) % (2 * m + 1)) - m;
+    }
     camera.focal = p->alive ? 86 * zoom_mult(p) : 0;
     if (dbg_view_zoom) camera.focal = 86 * dbg_view_zoom;
     // Look pitch as the renderer's y-shear: the horizon moves focal * tan(pitch) rows.
@@ -2672,7 +2948,7 @@ static void draw_hud(void) {
     // fps (debug readout)
     fmt_int(b, prof.fps_x10 / 10); obj_text(240 - 24, 150, b, PAL_GREY);
     if (!p->alive) {
-        hud_world_blend(0, 0, 0);
+        hud_world_blend(0, 0, 0, 0);
         if (!game_over) {
             char r[24] = "RESPAWN IN "; fmt_int(r + 11, (p->respawn + 29) / 30);
             obj_text_center(60, r, PAL_YELLOW);
@@ -2714,7 +2990,22 @@ static void draw_hud(void) {
         pl[n] = 0;
         hud_text_center(104, pl);
     }
-    hud_world_blend(radial_open, p->flashlight, p->alive && p->camo ? 4 + camo_vis(p) * 12 / 256 : 0);
+    // Telefrag warning: a white lighten flash at the warning's strength (CE screen flash, 1 s, max intensity
+    // telefrag/90), fading over a second once the teleport is no longer blocked; rumble as in CE.
+    int flash = (tf_level * 16) >> 8;
+    if (tf_level && p->alive && (tick & 3) == 0) rumble_pulse(1 + (tf_level >> 6));
+    hud_world_blend(radial_open, p->flashlight, p->alive && p->camo ? 4 + camo_vis(p) * 12 / 256 : 0, flash);
+    // After a teleport: CE's tint flash (0.35, 1, 0.35) at full strength fading over a second, as a
+    // palette multiply of the world colours (red and blue scaled down), restored when it ends.
+    EWRAM_BSS static u8 tinted;
+    if (tp_flash || tinted) {
+        tinted = tp_flash != 0;
+        s32 k = tp_flash * 256 / 30, mm = 256 - ((k * 166) >> 8);
+        for (int i = 32; i < 256; i++) {
+            u16 c = world_palette[i];
+            PAL_BG[i] = (((((c >> 10) & 31) * mm) >> 8) << 10) | (c & 0x03E0) | ((((c & 31) * mm) >> 8));
+        }
+    }
     if (stuck_flash && (stuck_flash & 2)) {           // stuck by a plasma grenade: blue screen-edge flash
         for (int x = 0; x < 240; x += 16) { obj_add(x, 0, 0, 0, HUD_T_BAR_FULL, PAL_CYAN, 0); obj_add(x + 8, 152, 0, 0, HUD_T_BAR_FULL, PAL_CYAN, 0); }
         for (int y = 16; y < 152; y += 16) { obj_add(0, y, 0, 0, HUD_T_BAR_FULL, PAL_CYAN, 0); obj_add(232, y + 8, 0, 0, HUD_T_BAR_FULL, PAL_CYAN, 0); }
@@ -2727,6 +3018,7 @@ static void draw_hud(void) {
         h.mag = p->mag[p->cur];
         h.reserve = wdefs[w].energy ? -1 : p->reserve[p->cur];
         if (wdefs[w].energy) h.mag = (p->mag[p->cur] + 9) / 10;     // battery percent
+        if (wdefs[w].energy && !wdefs[w].cost) h.mag = -1;           // unlimited (fuel rod): heat bar only
         hud_set_weapon(w);
     } else { h.mag = 0; h.reserve = 0; }
     h.shield = p->shield; h.overshield = p->overshield;

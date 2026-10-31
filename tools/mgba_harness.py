@@ -22,6 +22,12 @@ rebuild screenshots (Mode 4 BG2 + 4bpp OBJ) and sample the profiler.
     python tools/mgba_harness.py sensors      # tilt/gyro/rumble detection: plain SRAM cart, then the mGBA sensor override
     python tools/mgba_harness.py motion       # synthetic tilt/gyro -> turn/pitch, pitch views, pause CONTROLS, aim slowdown
     python tools/mgba_harness.py bench 30 --level   # bench with the player's view kept level (A/B against older ROMs)
+    python tools/mgba_harness.py ammotest     # sourced loaded/reserve rounds and MP grenades on spawn and respawn, CE pickup top-up
+    python tools/mgba_harness.py jumptest     # CE jump: the Wizard ring -> centre second floor, Battle Creek and Prisoner jump links
+    python tools/mgba_harness.py teleporttest [maps]  # entrance -> paired exit; blocked exit: telefrag after 90 ticks
+    python tools/mgba_harness.py laddertest [maps]    # ladder LIFT and CLASSIC to the landing
+    python tools/mgba_harness.py reachtest [maps]     # per-map placement reachability; a bot fetches the hard ones
+    python tools/mgba_harness.py creditstest  # main menu CREDITS: first page, scroll to the end, back
 """
 import json
 import socket
@@ -245,7 +251,7 @@ class Session:
             mask |= KEYS[n]
         self.g.write(self.sym['dbg_keys'], struct.pack('<H', mask))
 
-    def tap(self, name, hold=0.15, after=0.4):
+    def tap(self, name, hold=0.25, after=0.4):
         self.keys([name]); self.run(hold); self.keys([]); self.run(after)
 
     def hold(self, names, seconds):
@@ -338,7 +344,7 @@ def smoke():
         s.tap('A', after=0.6); pick_map(s); s.run(0.2)
         s.shot('03-quick-battle'); s.real_shot('03-quick-battle')
         s.tap('RIGHT'); s.tap('RIGHT'); s.shot('04-quick-battle-heroic')
-        s.tap('START', after=2.5); s.shot('05-spawn')
+        press_start(s); s.shot('05-spawn')
         s.hold(['UP'], 1.5); s.shot('06-walk')
         s.hold(['RIGHT'], 0.6); s.shot('07-turn')
         s.hold([fire_key(s)], 1.0); s.shot('08-fire')
@@ -684,8 +690,8 @@ def layouttest():
             # strafe right: HCE A held + RIGHT (after the jump lands), CLASSIC R
             s.run(0.5)
             a0 = actor(s, 0)
-            if L == 'HCE':
-                s.keys(['A']); s.run(0.6); s.keys(['A', 'RIGHT']); s.run(0.7); s.keys([])
+            if L == 'HCE':                  # A jumps on its press: with the CE jump (39 ticks of air, weak air control) wait for the landing
+                s.keys(['A']); s.run(1.6); s.keys(['A', 'RIGHT']); s.run(0.7); s.keys([])
             else:
                 s.hold(['R'], 0.7)
             s.run(0.1)
@@ -1247,8 +1253,18 @@ def quit_match(s):
 
 def boot_to_menu(s, layout='CLASSIC'):
     """Title -> main menu. Debug flags live in .bss: write them after this (crt0 clears it at boot)."""
-    s.run(2.5); s.tap('START', after=0.6)
+    title_past(s)
     set_layout(s, layout)
+
+
+def title_past(s):
+    """Press START on the title until menu.c's title_done is set (a single tap was sometimes lost at boot)."""
+    s.run(2.5)
+    td = next((v for k, v in s.sym.items() if k.startswith('title_done')), None)
+    for _ in range(6):
+        s.tap('START', after=0.8)
+        if td is None or s.g.read(td, 1)[0]:
+            return
 
 
 def map_index(name):
@@ -1260,10 +1276,27 @@ def map_index(name):
 
 
 def start_quick_battle(s):
-    """Main menu (MULTIPLAYER focused) -> Quick Battle -> START (map: HCE_MAP, default map 0)."""
+    """Main menu (MULTIPLAYER focused) -> Quick Battle -> START (map: HCE_MAP, default map 0).
+    START is pressed again until the match runs: the first press on the setup screen is
+    sometimes not seen (seen on 9388a9fc too), which left whole tests running in the menu."""
     s.tap('A', after=0.6)
     pick_map(s)
-    s.tap('START', after=2.0)
+    for _ in range(6):
+        s.tap('START', after=2.0)
+        for _ in range(6):
+            if in_match(s):
+                return
+            s.run(0.5)
+
+
+def press_start(s):
+    """START on the Quick Battle setup until the match runs (see start_quick_battle)."""
+    for _ in range(6):
+        s.tap('START', after=2.0)
+        for _ in range(6):
+            if in_match(s):
+                return
+            s.run(0.5)
 
 
 def pick_map(s):
@@ -1650,11 +1683,11 @@ def suicidetest():
             s.tap('A', after=0.6)                          # Quick Battle setup
             cur = s.g.read(s.sym['setup'] + 7, 1)[0]
             if cur != want:
-                s.tap('UP'); s.tap('RIGHT')                # START GAME -> SUICIDE row, toggle
+                tick_tap(s, 'UP', 2, 0.3); tick_tap(s, 'UP', 2, 0.3); tick_tap(s, 'RIGHT', 2, 0.3)   # START GAME -> LADDERS -> SUICIDE row, toggle
             got = s.g.read(s.sym['setup'] + 7, 1)[0]
             s.shot('suicide-setup-%s' % ('on' if want else 'off'))
             set_loadout(s, 1, 0, bots=1)
-            s.tap('START', after=2.0)
+            press_start(s)
             s.run(1.0)
             a0 = struct.unpack('<2h', s.g.read(s.sym['act'] + K_KILLS, 4))
             for _ in range(10):                            # drop the player far below the map (fall death)
@@ -1701,7 +1734,7 @@ def loadouttest(maps=None):
                 s.tap('A', after=0.6)                  # into the setup screen first: the menu restores setup on the way back
                 set_loadout(s, w, 255)
                 s.g.write(s.sym['setup'] + 6, bytes([mi])); s.run(0.1)
-                s.tap('START', after=2.0)
+                press_start(s)
                 s.run(0.8)
                 # a spawn on top of a pickup may add (or swap in) a second gun: use the slot holding w
                 slots = list(s.g.read(s.sym['act'] + ACT_OFF['weapon'], 2))
@@ -1710,9 +1743,11 @@ def loadouttest(maps=None):
                 held, cur = slots[slot], s.g.read(s.sym['act'] + ACT_OFF['cur'], 1)[0]
                 rd = lambda: (struct.unpack('<2h', s.g.read(s.sym['act'] + ACT_OFF['mag'], 4))[slot], struct.unpack('<2h', s.g.read(s.sym['act'] + 66, 4))[slot])
                 before = rd()
-                s.keys([fire_key(s)]); s.run(1.2); s.keys([]); s.run(0.4)
-                s.shot('lo-%s-%s' % (key, names[w]))
+                s.keys([fire_key(s)]); s.run(0.3); mid = rd(); s.run(0.9); s.keys([]); s.run(0.4)   # mid: the fuel rod's heat
+                s.shot('lo-%s-%s' % (key, names[w]))                                               # (unlimited rounds) recovers fast
                 after = rd()
+                if after == before and mid != before:
+                    after = mid
                 alive = s.g.read(s.sym['act'] + 34, 1)[0]
                 ok = in_match(s) and held == w and cur == slot and (after != before or not alive)
                 rows[key].append(dict(w=names[w], slots=slots, held=held, before=before, after=after, alive=alive, ok=ok))
@@ -1910,13 +1945,13 @@ def lobby():
     stack region under STACK_MIN_REGION, or less than STACK_MIN_FREE never used."""
     s = Session()
     try:
-        s.run(2.5); s.tap('START', after=0.6); s.shot('l1-main-menu')
-        s.tap('DOWN', after=0.4); s.shot('l2-main-system-link')
-        s.tap('A', after=1.5); s.shot('l3-lobby')
-        s.tap('START', after=0.5); s.shot('l4-lobby-start-refused')
+        title_past(s); s.shot('l1-main-menu')                                             # exact-tick taps below: GDB-timed taps were dropped
+        tick_tap(s, 'DOWN', 2, after=0.4); s.shot('l2-main-system-link')
+        tick_tap(s, 'A', 2, after=1.5); s.shot('l3-lobby')
+        tick_tap(s, 'START', 2, after=0.5); s.shot('l4-lobby-start-refused')
         s.run(3.5); s.shot('l5-lobby-after-probe')
-        s.tap('B', after=0.8); s.shot('l6-back-to-menu')
-        s.tap('UP', after=0.4); s.tap('A', after=0.6); s.tap('START', after=2.5); s.shot('l7-solo-after-lobby')
+        tick_tap(s, 'B', 2, after=0.8); s.shot('l6-back-to-menu')
+        tick_tap(s, 'UP', 2, after=0.4); tick_tap(s, 'A', 2, after=0.6); press_start(s); s.shot('l7-solo-after-lobby')
         s.autoplay(True); s.run(4.0); s.shot('l8-solo-autoplay')
         p = s.profile()
         running = s.u16('match_running') == 1
@@ -2004,6 +2039,465 @@ def determinism(ticks=900, selftest=False):
         s.close()
 
 
+# ---- gameplay fixes: ammo, jumps, teleporters, ladders, reachability, credits
+A_WEAPON, A_MAG, A_RESERVE, A_CUR, A_FRAGS, A_PLASMAS = 40, 42, 46, 50, 51, 52
+A_HEALTH, A_ALIVE, A_GROUND, A_DEATHS = 30, 34, 36, 80
+AX_SIZE = 10      # game.c ActorX: s16 telefrag; u8 tp_src, blocking, lift, tuck, gfrac, ground_t, block_tp, exit_t
+PICK_SIZE = 24    # game.c Pickup: s32 x, y, z; u8 kind, present, dynamic; s16 timer, respawn, mag, reserve
+
+
+def tuning():
+    """build/gen/tuning_data.h TW_* defines (the cooked tag numbers)."""
+    import re
+    txt = (ROOT / 'build' / 'gen' / 'tuning_data.h').read_text()
+    return {k: int(v) for k, v in re.findall(r'#define (TW_\w+) (-?\d+)', txt)}
+
+
+def act_raw(s, k, off, fmt):
+    return struct.unpack(fmt, s.g.read(s.sym['act'] + k * ACTOR_SIZE + off, struct.calcsize(fmt)))
+
+
+def actx(s, k):
+    raw = s.g.read(s.sym['ax'] + k * AX_SIZE, AX_SIZE)
+    tf, src, blk, lift, tuck, gf, gt, btp, ext = struct.unpack('<h8B', raw)
+    return dict(telefrag=tf, tp_src=src, blocking=blk, lift=lift, tuck=tuck, ground_t=gt, block_tp=btp)
+
+
+def pickups(s):
+    n = s.g.read(s.sym['npick'], 1)[0]
+    raw = s.g.read(s.sym['pick'], n * PICK_SIZE)
+    out = []
+    for i in range(n):
+        x, y, z = struct.unpack_from('<3i', raw, i * PICK_SIZE)
+        kind, present, dyn = raw[i * PICK_SIZE + 12:i * PICK_SIZE + 15]
+        timer, resp, mag, res = struct.unpack_from('<4h', raw, i * PICK_SIZE + 16)
+        out.append(dict(i=i, x=x / 256, y=y / 256, z=z / 256, kind=kind, present=present, dynamic=dyn, mag=mag, reserve=res))
+    return out
+
+
+def start_match(s, map_name=None, loadout=None, bots=None, ladders=None, retries=8):
+    """Main menu -> Quick Battle (map, loadout, bots, ladders written into setup) -> START until the match runs."""
+    s.tap('A', after=0.6)
+    if map_name is not None:
+        s.g.write(s.sym['setup'] + 6, bytes([map_index(map_name)]))
+    if loadout is not None:
+        s.g.write(s.sym['setup'] + 4, bytes(loadout))
+    if bots is not None:
+        s.g.write(s.sym['setup'], bytes([bots]))
+    if ladders is not None:
+        s.g.write(s.sym['setup'] + 8, bytes([ladders]))
+    for _ in range(retries):
+        s.tap('START', after=1.5)
+        for _ in range(10):
+            if in_match(s):
+                s.run(0.8)
+                return True
+            s.run(0.5)
+    return False
+
+
+def leave_match(s):
+    for _ in range(4):
+        if not in_match(s):
+            return
+        quit_match(s); s.run(0.6)
+
+
+def drive(s, ticks, fwd=1, strafe=0, jump_at=0, crouch_at=0, wait=True):
+    """Drive the player for exactly `ticks` sim ticks (game.c dbg_drive); jump_at/crouch_at count ticks from the start."""
+    s.g.write(s.sym['dbg_drive'], struct.pack('<5h', ticks, fwd, strafe, ticks - jump_at if jump_at else 0, ticks - crouch_at if crouch_at else 0))
+    if wait:
+        for _ in range(200):
+            s.run(0.1)
+            if struct.unpack('<h', s.g.read(s.sym['dbg_drive'], 2))[0] <= 0:
+                break
+
+
+def runup_ticks(dist):
+    """Ticks a body needs to cover `dist` units from a standstill (game.c ground acceleration, 307 Q12 run)."""
+    v, x, n = 0, 0, 0
+    while x < dist * 4096:
+        v += (307 - v) // 3
+        x += v; n += 1
+    return n
+
+
+def ammotest():
+    """Reserve ammo on spawn and respawn: every Quick Battle starting weapon (GUN 1, GUN 2 NONE)
+    spawns, and respawns after a fall death, with its sourced loaded and reserve rounds (weapon
+    tag magazine: rounds loaded maximum, rounds total initial - loaded; tuning_data.h) and the
+    globals' MP grenades (4 frag, 0 plasma). Then the CE pickup rule: a same-weapon pickup tops
+    the reserve up to rounds total maximum and the remainder stays on the ground."""
+    tw = tuning()
+    names = ['pistol', 'ar', 'sniper', 'rocket', 'needler', 'plasma', 'shotgun', 'ppistol', 'fuelrod', 'flamer']
+    s = Session()
+    out, ok = {}, True
+    try:
+        boot_to_menu(s, 'HCE')
+        for w in range(10):
+            energy = tw['TW_RESMAX_%d' % w] < 0
+            want = (tw['TW_MAG_%d' % w], 0 if energy else tw['TW_RESSTART_%d' % w])
+            if not start_match(s, loadout=[w, 255], bots=1):
+                ok = False; out[names[w]] = dict(ok=False, error='match did not start'); continue
+            got = []
+            for phase in ('spawn', 'respawn'):
+                if phase == 'respawn':
+                    d0 = act_raw(s, 0, A_DEATHS, '<h')[0]
+                    for _ in range(12):
+                        s.g.write(s.sym['act'] + 4, struct.pack('<i', -120 * 4096)); s.g.write(s.sym['act'] + 16, struct.pack('<i', 0))
+                        s.g.write(s.sym['act'] + A_GROUND, bytes([0])); s.run(0.1)
+                        if act_raw(s, 0, A_DEATHS, '<h')[0] > d0:
+                            break
+                    for _ in range(30):
+                        s.run(0.25)
+                        if act_raw(s, 0, A_ALIVE, '<B')[0]:
+                            break
+                    s.run(0.3)
+                wpn = list(s.g.read(s.sym['act'] + A_WEAPON, 2))
+                slot = wpn.index(w) if w in wpn else 0
+                mag, res = act_raw(s, 0, A_MAG + 2 * slot, '<h')[0], act_raw(s, 0, A_RESERVE + 2 * slot, '<h')[0]
+                fr, pl = s.g.read(s.sym['act'] + A_FRAGS, 2)
+                good = wpn[slot] == w and (mag, res) == want and (fr, pl) == (4, 0)
+                got.append(dict(phase=phase, weapon=wpn, mag=mag, reserve=res, frags=fr, plasmas=pl, ok=good))
+                ok = ok and good
+                print('%-8s %-8s %s loaded/reserve %d/%d (want %d/%d) grenades %d/%d' % (names[w], phase, 'OK ' if good else 'FAIL', mag, res, want[0], want[1], fr, pl))
+            if w == 1:
+                s.shot('ammo-ar-respawn')
+                # CE top-up: the AR item's 180 reserve tops 590 up to 600; 170 stay on the ground
+                s.g.write(s.sym['act'] + A_RESERVE, struct.pack('<h', tw['TW_RESMAX_1'] - 10))
+                s.u16('dbg_showcase', 1); s.run(0.4)
+                items = [p for p in pickups(s) if p['kind'] == 1 and p['dynamic'] and p['present']]
+                if items:
+                    it = items[-1]
+                    place(s, 0, it['x'], it['y'] + 0.3, it['z'], 0); s.run(0.6); unplace(s, 0); s.run(0.2)
+                    res = act_raw(s, 0, A_RESERVE, '<h')[0]
+                    after = [p for p in pickups(s) if p['i'] == it['i']][0]
+                    good = res == tw['TW_RESMAX_1'] and after['present'] == 1 and after['reserve'] == tw['TW_RESSTART_1'] - 10
+                    got.append(dict(phase='topup', reserve=res, item_left=after['reserve'], item_present=after['present'], ok=good))
+                    ok = ok and good
+                    print('ar       topup    %s reserve %d (cap %d), item keeps %d' % ('OK ' if good else 'FAIL', res, tw['TW_RESMAX_1'], after['reserve']))
+            out[names[w]] = got
+            leave_match(s)
+    finally:
+        s.close()
+    (SHOTS / 'ammotest.json').write_text(json.dumps(out, indent=1))
+    print('ammotest', 'OK' if ok else 'FAILED')
+    return 0 if ok else 1
+
+
+def reach_report(m):
+    return json.loads((ROOT / 'build' / 'gen' / 'maps' / m / 'reach.json').read_text())
+
+
+def jumptest():
+    """CE jump (cyborg_mp jump velocity 0.07, gravity 0.0035651792, airborne acceleration 0.035):
+    the Wizard jump from the raised ring onto the centre structure's second floor, with fixed
+    inputs (run-up from the cooked takeoff, jump at the edge), must land on that floor; then the
+    cooked jump links on Battle Creek and Prisoner. Screenshots: jump-*.png."""
+    s = Session()
+    out, ok = {}, True
+    try:
+        boot_to_menu(s, 'HCE')
+        for m in ('wizard', 'beavercreek', 'prisoner'):
+            rep = reach_report(m)
+            links = [l for l in rep['links'] if l['kind'] == 'jump' and not l.get('escape')]
+            if m == 'wizard':                                                 # the centre's second floor, then two corner pedestals
+                centre = [l for l in links if abs(l['landing'][0]) < 3 and abs(l['landing'][2]) < 3 and l['landing'][1] > -2.4]
+                links = centre[:1] + [l for l in links if l not in centre][:2]
+            else:
+                links = links[:3]
+            if not start_match(s, map_name=m, bots=1):
+                ok = False; continue
+            park_bot(s, m)
+            for j, l in enumerate(links):
+                ux, uy, uz = l['runup']; tx, ty, tz = l['takeoff']; lx, ly, lz = l['landing']
+                yaw = yaw_to(ux, uz, lx, lz)
+                place(s, 0, ux, uy + 0.3, uz, yaw); s.run(0.6); unplace(s, 0); s.run(0.15)
+                import math
+                n = runup_ticks(math.hypot(tx - ux, tz - uz))
+                drive(s, n + 60, jump_at=max(1, n))
+                a = actor(s, 0)
+                good = -0.2 < a['y'] - ly < 0.35 and math.hypot(a['x'] - lx, a['z'] - lz) < 1.2   # on the target floor (or the rock just above it)
+                tag = '%s-%d' % (m, j)
+                out[tag] = dict(ok=good, takeoff=l['takeoff'], landing=l['landing'], ended=[round(a['x'], 2), round(a['y'], 2), round(a['z'], 2)])
+                ok = ok and good
+                print('%-14s %s landed at %s (target %s)' % (tag, 'OK ' if good else 'FAIL', out[tag]['ended'], l['landing']))
+                s.shot('jump-' + tag)
+            leave_match(s)
+    finally:
+        s.close()
+    (SHOTS / 'jumptest.json').write_text(json.dumps(out, indent=1))
+    print('jumptest', 'OK' if ok else 'FAILED')
+    return 0 if ok else 1
+
+
+def teleporttest(maps=None):
+    """Netgame teleporters (game_engine.c game_engine_update_teleporter): walking into an entrance
+    puts you on its paired exit (first exit flag with the same team index); then the blocked exit:
+    a bot held on the exit blocks the teleport, its telefrag count rises (white flash on its
+    console), it dies at 90 ticks (players.c), and the teleport goes through. Screenshots:
+    tp-<map>-*.png (the shield fields, before/after the trip)."""
+    import math
+    maps = maps or ['wizard', 'bloodgulch', 'chillout']
+    blocked_map = 'bloodgulch' if 'bloodgulch' in maps else maps[0]
+    s = Session()
+    out, ok = {}, True
+    try:
+        boot_to_menu(s, 'HCE')
+        for m in maps:
+            rep = reach_report(m)
+            tps = [t for t in rep['teleporters'] if t.get('exit')]
+            if not tps:
+                print(m, 'no teleporters'); continue
+            if not start_match(s, map_name=m, bots=1):
+                ok = False; continue
+            s.u16('dbg_passive', 1)
+            park_bot(s, m)
+            t = tps[0]
+            ex, ey, ez = t['entrance']; xx, xy, xz = t['exit']
+            # approach from 1.6 units behind the entrance flag's facing (the pads face away from their alcove)
+            fl = [f for f in json.loads((ROOT / 'assets-local' / 'maps' / m / 'netgame.json').read_text())['flags']
+                  if f['type'] == 6 and f['usage_id'] == t['id']][0]
+            yawf = math.pi / 2 - fl['facing']
+            best = (ex - 1.6 * math.sin(yawf), ez - 1.6 * math.cos(yawf))
+            sx, sz = best
+            yaw = yaw_to(sx, sz, ex, ez)
+            place(s, 0, sx, ey + 0.5, sz, yaw); s.run(0.5); s.shot('tp-%s-approach' % m)
+            s.u16('dbg_glow_off', 1); s.run(0.2); s.shot('tp-%s-approach-noglow' % m); s.u16('dbg_glow_off', 0)
+            unplace(s, 0); s.run(0.1)
+            drive(s, 40)                                          # walks in, arrives, keeps the momentum a little
+            a = actor(s, 0)
+            d = math.hypot(a['x'] - xx, a['z'] - xz)
+            good = d < 2.6 and math.hypot(a['x'] - ex, a['z'] - ez) > 4.0 and abs(a['y'] - xy) < 0.8
+            out['%s-trip' % m] = dict(ok=good, entrance=t['entrance'], exit=t['exit'], ended=[round(a['x'], 2), round(a['y'], 2), round(a['z'], 2)], dist=round(d, 2))
+            ok = ok and good
+            print('%-12s trip    %s ended %.2f from the exit (%s)' % (m, 'OK ' if good else 'FAIL', d, out['%s-trip' % m]['ended']))
+            s.shot('tp-%s-arrived' % m)
+            if m == blocked_map:
+                # blocked exit (a one-way pair: on Wizard's two-way pads an exit is also an entrance,
+                # so standing on it sends you across): this console's player stands on the exit, the bot walks into the entrance.
+                # The player sees the white flash and shake grow, is telefragged at 90, then the bot arrives.
+                place(s, 0, xx, xy + 0.3, xz, 0, 1)
+                place(s, 1, sx, ey + 0.5, sz, yaw); s.run(0.6); unplace(s, 1); s.run(0.1)
+                d0 = act_raw(s, 0, A_DEATHS, '<h')[0]
+                s.u16('dbg_drive_who', 1)
+                drive(s, 120, wait=False)
+                tf_seen, shot_mid, still = 0, False, False
+                for _ in range(80):
+                    s.run(0.1)
+                    x0 = actx(s, 0)
+                    tf_seen = max(tf_seen, x0['telefrag'])
+                    if x0['telefrag'] > 45 and not shot_mid:
+                        s.shot('tp-%s-blocked-flash' % m); shot_mid = True
+                        b_ = actor(s, 1)
+                        still = math.hypot(b_['x'] - xx, b_['z'] - xz) > 2.0
+                    if act_raw(s, 0, A_DEATHS, '<h')[0] > d0:
+                        break
+                    if struct.unpack('<h', s.g.read(s.sym['dbg_drive'], 2))[0] <= 1:
+                        drive(s, 120, wait=False)
+                unplace(s, 0)
+                s.run(1.0)
+                s.u16('dbg_drive_who', 0)
+                died = act_raw(s, 0, A_DEATHS, '<h')[0] > d0
+                b_ = actor(s, 1)
+                arrived = math.hypot(b_['x'] - xx, b_['z'] - xz) < 2.6
+                nf = s.g.read(s.sym['nfeed'], 1)[0]
+                feed = s.g.read(s.sym['feed'], 32)
+                lines = [tuple(feed[k * 8:k * 8 + 3]) for k in range(min(nf, 4))]
+                good = tf_seen >= 80 and died and arrived and shot_mid and still
+                out['%s-blocked' % m] = dict(ok=good, telefrag_max=tf_seen, blocker_died=died, held_back=shot_mid and still, then_arrived=arrived, feed=lines)
+                ok = ok and good
+                print('%-12s blocked %s telefrag max %d, blocker (player) died %s, bot arrived after %s, feed %s' % (m, 'OK ' if good else 'FAIL', tf_seen, died, arrived, lines))
+                s.shot('tp-%s-after-telefrag' % m)
+            s.u16('dbg_passive', 0)
+            leave_match(s)
+    finally:
+        s.close()
+    (SHOTS / 'teleporttest.json').write_text(json.dumps(out, indent=1))
+    print('teleporttest', 'OK' if ok else 'FAILED')
+    return 0 if ok else 1
+
+
+def laddertest(maps=None):
+    """Ladders (cooked climbable collision faces). LIFT (default): standing at the foot lifts you
+    to the top within the expected time and leaves you standing on the landing; CLASSIC: holding
+    forward into the face climbs to the same landing. Screenshots: ladder-*.png."""
+    import math
+    maps = maps or ['prisoner', 'wizard']
+    s = Session()
+    out, ok = {}, True
+    try:
+        boot_to_menu(s, 'HCE')
+        for m in maps:
+            rep = reach_report(m)
+            lads = [l for l in rep['ladders'] if not l.get('skipped')]
+            for mode in (0, 1):
+                if not start_match(s, map_name=m, bots=1, ladders=mode):
+                    ok = False; continue
+                park_bot(s, m)
+                for j, l in enumerate(lads[:2]):
+                    bx, by, bz = l['bottom']; lx, ly, lz = l['landing']
+                    nx, nz = l['normal']
+                    yaw = yaw_to(bx, bz, bx - nx, bz - nz)               # facing the face
+                    place(s, 0, bx, by + 0.3, bz, yaw); s.run(0.5); unplace(s, 0)
+                    height = ly - by
+                    limit = int(30 * (height / 2.0 + 1.5))               # lift 2 units/s + the step off
+                    drive(s, limit, wait=False)                          # walk into the ladder (both modes)
+                    for _ in range(int(limit / 3) + 10):                 # let go once standing on the landing
+                        s.run(0.1)
+                        if mode == 0 and actx(s, 0)['lift']:             # LIFT: once it has you, hands off
+                            s.g.write(s.sym['dbg_drive'], struct.pack('<h', 0))
+                        a = actor(s, 0)
+                        if a['y'] > ly - 0.1 and s.g.read(s.sym['act'] + A_GROUND, 1)[0]:
+                            s.g.write(s.sym['dbg_drive'], struct.pack('<h', 0)); break
+                        if mode and struct.unpack('<h', s.g.read(s.sym['dbg_drive'], 2))[0] <= 0:
+                            break
+                    s.run(0.6)
+                    a = actor(s, 0)
+                    on = s.g.read(s.sym['act'] + A_GROUND, 1)[0]
+                    good = abs(a['y'] - ly) < 0.15 and on and math.hypot(a['x'] - lx, a['z'] - lz) < 2.6     # on the landing's floor, past the lip
+                    tag = '%s-%s-%d' % (m, 'classic' if mode else 'lift', j)
+                    out[tag] = dict(ok=bool(good), bottom=l['bottom'], landing=l['landing'], ended=[round(a['x'], 2), round(a['y'], 2), round(a['z'], 2)],
+                                    on_ground=on, ticks_allowed=limit)
+                    ok = ok and bool(good)
+                    print('%-20s %s ended %s (landing %s) in %d ticks' % (tag, 'OK ' if good else 'FAIL', out[tag]['ended'], l['landing'], limit))
+                    s.shot('ladder-' + tag)
+                leave_match(s)
+        if start_match(s, map_name=maps[0], bots=1, ladders=0):    # leave the saved profile on the default (LIFT)
+            leave_match(s)
+    finally:
+        s.close()
+    (SHOTS / 'laddertest.json').write_text(json.dumps(out, indent=1))
+    print('laddertest', 'OK' if ok else 'FAILED')
+    return 0 if ok else 1
+
+
+def park_bot(s, m):
+    """Hold the first bot alive at the map's last spawn point (out of the way, never below the kill plane)."""
+    p = map_spawns(m)[-1]
+    place(s, 1, p[0], p[1] + 0.3, p[2], 0, 1)
+    s.run(0.3)
+
+
+def map_spawns(m):
+    import re
+    src = (ROOT / 'build' / 'gen' / ('map_%s.c' % m)).read_text()
+    body = re.search(r'%s_world_spawns\[\d+\] = \{(.*?)\};' % m, src, re.S).group(1)
+    v = [int(x) for x in re.sub(r'/\*.*?\*/', '', body).split(',') if x.strip()]
+    return [(v[i] / 256, v[i + 1] / 256, v[i + 2] / 256) for i in range(0, len(v), 4)]
+
+
+def reachtest(maps=None, per_map=3, timeout=60):
+    """Reachability: per map, every placement with its player/bot reachability from the cooked
+    route data (build/gen/maps/<map>/reach.json), then a bot is sent to the hard ones (routes
+    through a jump, drop, ladder or teleporter, and elevated power-ups) and must pick each up.
+    Writes reachtest.json and a per-map table."""
+    import math
+    pack = [m['map'] for m in json.loads((ROOT / 'build' / 'gen' / 'map_pack.json').read_text())['maps']]
+    maps = maps or pack
+    table, ok = {}, True
+    s = Session()
+    try:
+        boot_to_menu(s, 'HCE')
+        for m in maps:
+            rep = reach_report(m)
+            items = rep['items']
+            hard = [it for it in items if it['reachable'] and (it['via'] or (it['elevated'] and it['kind'] in ('over shield', 'active camouflage')))]
+            must = [it for it in hard if (m, it['kind']) in (('wizard', 'over shield'), ('wizard', 'active camouflage'), ('beavercreek', 'rocket launcher'))]
+            pick_list = must + [it for it in hard if it not in must]
+            pick_list = pick_list[:max(per_map, len(must))]
+            row = dict(total=len(items), reachable=sum(1 for it in items if it['reachable']),
+                       unreachable=[dict(index=it['index'], kind=it['kind'], pos=it['pos'], reason=it.get('reason')) for it in items if not it['reachable']],
+                       bot_runs=[])
+            if pick_list and start_match(s, map_name=m, bots=1):
+                s.u16('dbg_passive', 1)
+                pp = map_spawns(m)[-1]; place(s, 0, pp[0], pp[1] + 0.3, pp[2], 0, 1)   # the player out of the way (held at a spawn)
+                sp = map_spawns(m)
+                for it in pick_list:
+                    k = it['index']
+                    import math
+                    near = min(sp, key=lambda p: math.dist(p, it['pos']))      # start from the spawn nearest the item
+                    place(s, 1, near[0], near[1] + 0.4, near[2], 0); s.run(0.5); unplace(s, 1)
+                    # a fresh bot: pistol only, no grenades, hurt, so every kind of item is wanted
+                    base = s.sym['act'] + ACTOR_SIZE
+                    s.g.write(base + A_WEAPON, bytes([0, 255])); s.g.write(base + A_MAG, struct.pack('<2h', 12, 0))
+                    s.g.write(base + A_RESERVE, struct.pack('<2h', 0, 0)); s.g.write(base + A_CUR, bytes([0]))
+                    s.g.write(base + A_FRAGS, bytes([0, 0])); s.g.write(base + A_HEALTH, struct.pack('<h', 40))
+                    for _ in range(40):                                       # wait for the item to be there
+                        if pickups(s)[k]['present']:
+                            break
+                        s.run(0.5)
+                    s.g.write(s.sym['dbg_goal'], struct.pack('<2h', 1, k))
+                    t0, got = 0.0, False
+                    while t0 < timeout:
+                        s.run(1.0); t0 += 1.0
+                        if not pickups(s)[k]['present']:
+                            got = True; break
+                        b = actor(s, 1)
+                        if b['health'] <= 0 and not act_raw(s, 1, A_ALIVE, '<B')[0]:
+                            s.run(3.5)
+                    s.g.write(s.sym['dbg_goal'], struct.pack('<2h', 0, 0))
+                    b = actor(s, 1)
+                    row['bot_runs'].append(dict(index=k, kind=it['kind'], via=it['via'], picked=got, seconds=t0,
+                                                bot_end=[round(b['x'], 2), round(b['y'], 2), round(b['z'], 2)]))
+                    print('%-14s bot -> #%-2d %-18s via %-22s %s in %.0f s' % (m, k, it['kind'], ','.join(it['via'] or ['walk']), 'PICKED' if got else 'MISSED', t0))
+                    if got:
+                        s.shot('reach-%s-%d' % (m, k))
+                    ok = ok and got
+                if m == 'wizard':                                             # the centre structure's second floor (a jump-only ledge)
+                    cl = [l for l in rep['links'] if abs(l['landing'][0]) < 3 and abs(l['landing'][2]) < 3 and l['landing'][1] > -2.4]
+                    if cl:
+                        l = cl[0]
+                        near = min(sp, key=lambda p: math.dist(p, l['landing']))
+                        place(s, 1, near[0], near[1] + 0.4, near[2], 0); s.run(0.5); unplace(s, 1)
+                        s.g.write(s.sym['dbg_goal'], struct.pack('<2h', 2, l['b']))
+                        t0, got = 0.0, False
+                        while t0 < timeout:
+                            s.run(1.0); t0 += 1.0
+                            b = actor(s, 1)
+                            if abs(b['y'] - l['landing'][1]) < 0.15 and abs(b['x']) < 3 and abs(b['z']) < 3:
+                                got = True; break
+                        s.g.write(s.sym['dbg_goal'], struct.pack('<2h', 0, 0))
+                        row['bot_runs'].append(dict(feature='centre second floor', node=l['b'], reached=got, seconds=t0,
+                                                    bot_end=[round(b['x'], 2), round(b['y'], 2), round(b['z'], 2)]))
+                        print('%-14s bot -> centre second floor (jump) %s in %.0f s' % (m, 'REACHED' if got else 'MISSED', t0))
+                        if got:
+                            s.shot('reach-wizard-centre')
+                        ok = ok and got
+                s.u16('dbg_passive', 0)
+                leave_match(s)
+            table[m] = row
+            print('%-14s placements reachable %d/%d' % (m, row['reachable'], row['total']))
+            ok = ok and row['reachable'] == row['total']
+    finally:
+        s.close()
+    (SHOTS / 'reachtest.json').write_text(json.dumps(table, indent=1))
+    print('reachtest', 'OK' if ok else 'FAILED')
+    return 0 if ok else 1
+
+
+def creditstest():
+    """Main menu -> CREDITS (below GAME DEMOS): first page, scroll to the end, back. Shots credits-*.png."""
+    s = Session()
+    ok = True
+    try:
+        boot_to_menu(s, 'HCE')
+        for _ in range(4):
+            tick_tap(s, 'DOWN', 2, after=0.3)                                 # MULTIPLAYER -> ... -> CREDITS
+        s.shot('credits-menu')
+        tick_tap(s, 'A', 2, after=0.8); s.shot('credits-first')
+        top0 = s.u16('dbg_credits_top')
+        for _ in range(12):
+            tick_tap(s, 'DOWN', 2, after=0.2)
+        s.shot('credits-last')
+        top1 = s.u16('dbg_credits_top')
+        tick_tap(s, 'B', 2, after=0.8); s.shot('credits-back')
+        ok = top0 == 0 and top1 > 0
+        print('credits first line %d, last page top %d -> %s' % (top0, top1, 'OK' if ok else 'FAIL'))
+    finally:
+        s.close()
+    return 0 if ok else 1
+
 if __name__ == '__main__':
     mode = sys.argv[1] if len(sys.argv) > 1 else 'smoke'
     if mode == 'bench':
@@ -2052,6 +2546,18 @@ if __name__ == '__main__':
         motion_mapping()
     elif mode == 'loopback':
         loopback(int(sys.argv[2]) if len(sys.argv) > 2 else 40)
+    elif mode == 'ammotest':
+        sys.exit(ammotest())
+    elif mode == 'jumptest':
+        sys.exit(jumptest())
+    elif mode == 'teleporttest':
+        sys.exit(teleporttest(sys.argv[2:] or None))
+    elif mode == 'laddertest':
+        sys.exit(laddertest(sys.argv[2:] or None))
+    elif mode == 'reachtest':
+        sys.exit(reachtest(sys.argv[2:] or None))
+    elif mode == 'creditstest':
+        sys.exit(creditstest())
     elif mode == 'determinism':
         args = [a for a in sys.argv[2:] if not a.startswith('--')]
         determinism(int(args[0]) if args else 900, '--selftest' in sys.argv)

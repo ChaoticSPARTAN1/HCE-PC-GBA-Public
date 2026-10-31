@@ -3,9 +3,10 @@
 #pragma once
 #include "gba.h"
 
-#define NET_PROTO   4              // bump on any wire-format or sim change that breaks lockstep
+#define NET_PROTO   5              // bump on any wire-format or sim change that breaks lockstep
                                    // 2: two command words per tick (analog turn + pitch), profiles, aim settings
                                    // 3: M_MAP; 4: SETTINGS bit 7 = suicide penalty off
+                                   // 5: SETTINGS bit 8 = ladders CLASSIC; teleporters, ladders, CE jump/gravity/air control in the sim
 #define NET_INPUT   0x8000         // bit 15 set: command word (two per tick; game.c defines the bits)
 #define NET_NEUTRAL 0x8000         // no keys
 #define NET_SEQ     7              // bits 0-2 of every command word: word index (2 * tick + half) mod 8
@@ -20,7 +21,7 @@ enum { M_HELLO = 1, M_BUILD, M_SETTINGS, M_SEED_HI, M_SEED_LO, M_START, M_LEAVE,
 #define NETP_NAME_BITS 0x07FF
 typedef struct { u8 present, ready, proto, in_lobby, has_build; u16 build; u32 seen;
                  char name[12]; u8 armor, aimcfg; u16 prof_bits; } NetPeer;
-typedef struct { u8 bots, difficulty, score_idx, map, suicide; } NetSettings;   // suicide: 1 = suicide costs a kill
+typedef struct { u8 bots, difficulty, score_idx, map, suicide, ladders; } NetSettings;   // suicide: 1 = suicide costs a kill; ladders: LADDERS_*
 extern NetPeer net_peer[5];
 extern u8 net_start_mask, net_start_delay;
 extern u8 net_aim[5];                      // per link id for the match (assist | auto vertical << 3), agreed in START

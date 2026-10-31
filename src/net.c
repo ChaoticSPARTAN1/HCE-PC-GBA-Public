@@ -84,7 +84,7 @@ const char *net_peer_name(int id) {
 }
 
 static u16 settings_word(const NetSettings *c) {
-    return NET_MSG(M_SETTINGS, (c->bots & 3) | ((c->difficulty & 3) << 2) | ((c->score_idx & 7) << 4) | (c->suicide ? 0 : 128));   // bit 7: no suicide penalty
+    return NET_MSG(M_SETTINGS, (c->bots & 3) | ((c->difficulty & 3) << 2) | ((c->score_idx & 7) << 4) | (c->suicide ? 0 : 128) | (c->ladders == LADDERS_CLASSIC ? 256 : 0));   // bit 7: no suicide penalty; bit 8: ladders CLASSIC
 }
 
 int net_lobby_frame(int ready, NetSettings *cfg, int is_host) {
@@ -111,7 +111,7 @@ int net_lobby_frame(int ready, NetSettings *cfg, int is_host) {
                 p->name[11] = 0;
             }
             else if (id == 0 && !is_host) {          // the host is link id 0 on cable and wireless
-                if (t == M_SETTINGS && cfg) { cfg->bots = v & 3; cfg->difficulty = (v >> 2) & 3; cfg->score_idx = (v >> 4) & 7; cfg->suicide = !((v >> 7) & 1); }
+                if (t == M_SETTINGS && cfg) { cfg->bots = v & 3; cfg->difficulty = (v >> 2) & 3; cfg->score_idx = (v >> 4) & 7; cfg->suicide = !((v >> 7) & 1); cfg->ladders = (v >> 8) & 1 ? LADDERS_CLASSIC : LADDERS_LIFT; }
                 else if (t == M_MAP && cfg) cfg->map = v < MAP_COUNT ? v : 0;
                 else if (t == M_SEED_HI) { seed_hi = v; aim_seen = 0; seed_seen = 1; }
                 else if (t == M_SEED_LO) { seed_lo = v; seed_seen |= seed_seen & 1 ? 2 : 0; }

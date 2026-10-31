@@ -66,7 +66,9 @@ $(GEN)/maps/%/world_data.c $(GEN)/maps/%/world_data.h $(GEN)/maps/%/world_palett
 $(GEN)/world_palette.json: $(GEN)/maps/$(REF_MAP)/world_palette.json
 	cp $(GEN)/maps/$(REF_MAP)/world_palette.json $(GEN)/maps/$(REF_MAP)/world_palette_meta.json $(GEN)/
 
-$(GEN)/map_table.c $(GEN)/map_table.h $(MAP_SRC) &: tools/pack_maps.py $(foreach m,$(MAPS),$(GEN)/maps/$(m)/world_data.c) $(GEN)/art_data.h
+# pack_maps also cooks each map's traversal data (tools/cook_traversal.py: teleporters, ladders,
+# jump/drop/teleport/ladder nav links, teleporter shield fields, reach report).
+$(GEN)/map_table.c $(GEN)/map_table.h $(MAP_SRC) &: tools/pack_maps.py tools/cook_traversal.py $(wildcard assets-local/traversal/*) $(foreach m,$(MAPS),$(GEN)/maps/$(m)/world_data.c) $(GEN)/art_data.h
 	$(PY) -B tools/pack_maps.py $(MAPS)
 
 $(GEN)/art_data.c $(GEN)/art_data.h: tools/cook_art.py $(GEN)/world_palette.json $(wildcard art/*/*.png art/hud/*.json assets-local/baked/*/*.png assets-local/baked/*/*.json)

@@ -121,8 +121,41 @@ def display_name(key):
     return {'beavercreek': 'Battle Creek', 'carousel': 'Derelict', 'putput': 'Chiron TL-34'}.get(key, name).upper()
 
 
+GLOW_GAIN = (0.55, 1.0, 1.6)      # shield colour added per glow level (additive blend; the brightest texels saturate)
+
+
+def glow_lut(pal, colour, tex0):
+    """3 x 256: each palette index -> the nearest index of this palette to (colour + shield colour x gain)."""
+    out = []
+    for g in GLOW_GAIN:
+        for i in range(256):
+            r, gg, b = pal[i]
+            want = (min(255, r + colour[0] * g), min(255, gg + colour[1] * g), min(255, b + colour[2] * g))
+            best, bi = 1 << 30, i
+            for j in range(tex0, 256):
+                pr, pg, pb = pal[j]
+                d = 2 * (pr - want[0]) ** 2 + 4 * (pg - want[1]) ** 2 + 3 * (pb - want[2]) ** 2
+                if d < best:
+                    best, bi = d, j
+            out.append(bi)
+    return out
+
+
+def traversal(c, log):
+    import cook_traversal
+    n = lambda name: numbers(c, name)
+    ns = c['stats'].get('nav_step', 2.5)
+    return cook_traversal.cook(c['key'], n('nav_nodes'), n('nav_start'), n('nav_list'), n('world_spawns'), n('world_pickups'), c['stats'],
+                               log=log, nav_edge=4.2 if ns == 2.5 else ns * 1.68)
+
+
 def pack(keys, allow_clip=False, log=print):
     cooks = [read_cook(k) for k in keys]
+    for c in cooks:
+        c['trav'] = traversal(c, log)
+        c['defs']['NAV_NODES'] = len(c['trav']['nodes']) // 3
+    sfile = ROOT / 'assets-local' / 'traversal' / 'shield.json'
+    shield = json.loads(sfile.read_text()) if sfile.is_file() else None
     ref = cooks[0]
     data_hash = hashlib.sha1()
     art_h = (GEN / 'art_data.h').read_text() if (GEN / 'art_data.h').is_file() else ''
@@ -149,8 +182,8 @@ def pack(keys, allow_clip=False, log=print):
         src = c['src']
         pieces, last = [], 0
         for name, (t, n, a, b) in sorted(c['arrays'].items(), key=lambda kv: kv[1][2]):
-            if name in ('world_pvs', 'col_cell_start'):
-                continue                       # re-emitted below (deduplicated / 32-bit)
+            if name in ('world_pvs', 'col_cell_start', 'nav_nodes', 'nav_start', 'nav_list'):
+                continue                       # re-emitted below (deduplicated / 32-bit / with traversal links)
             pieces.append('static ' + src[a:b].replace(' %s[' % name, ' %s_%s[' % (key, name), 1))
         out += pieces
         verts, tris, clusters = numbers(c, 'world_verts'), numbers(c, 'world_tris'), numbers(c, 'world_clusters')
@@ -168,14 +201,30 @@ def pack(keys, allow_clip=False, log=print):
         out.append(c_array('unsigned short', key + '_pvs_index', index))
         out.append(c_array('unsigned int', key + '_cell_start', numbers(c, 'col_cell_start')))   # may exceed 16 bits
         # nav edge costs, as game.c computed them at match start
-        nn, ns, nl = numbers(c, 'nav_nodes'), numbers(c, 'nav_start'), numbers(c, 'nav_list')
+        tr = c['trav']
+        nn, ns, nl, nk = tr['nodes'], tr['start'], tr['list'], tr['kinds']
         ecost = [0] * len(nl)
-        for u in range(d['NAV_NODES']):
+        for u in range(len(nn) // 3):
             for k in range(ns[u], ns[u + 1]):
                 v = nl[k]
-                dx, dz = nn[v * 3] - nn[u * 3], nn[v * 3 + 2] - nn[u * 3 + 2]
-                ecost[k] = min(255, (math.isqrt(dx * dx + dz * dz) >> 4) + 1)
+                dx, dy, dz = nn[v * 3] - nn[u * 3], nn[v * 3 + 1] - nn[u * 3 + 1], nn[v * 3 + 2] - nn[u * 3 + 2]
+                if nk[k] == 1:                 # teleport: the trip itself is free
+                    ecost[k] = 2
+                elif nk[k] == 2:               # ladder lift: the climb (2 units/s) plus the step off
+                    ecost[k] = min(255, ((abs(dy) * 3 // 2 + math.isqrt(dx * dx + dz * dz)) >> 4) + 2)
+                else:
+                    ecost[k] = min(255, (math.isqrt(dx * dx + dz * dz) >> 4) + 1 + (4 if nk[k] >= 3 else 0))
+        out.append(c_array('short', key + '_nav_nodes', nn))
+        out.append(c_array('unsigned short', key + '_nav_start', ns))
+        out.append(c_array('unsigned short', key + '_nav_list', nl or [0]))
+        out.append(c_array('unsigned char', key + '_nav_kind', nk or [0]))
         out.append(c_array('unsigned char', key + '_nav_ecost', ecost or [0]))
+        out.append(c_array('short', key + '_tp', tr['tp'] or [0]))
+        out.append(c_array('short', key + '_ladders', tr['ladders'] or [0]))
+        out.append(c_array('short', key + '_glow', tr['glow'] or [0]))
+        out.append(c_array('unsigned char', key + '_glow_lut', glow_lut(c['pal'], shield['colour'], c['meta'].get('tex0', 32))
+                           if shield and tr['glow'] else [0]))
+        (GEN / 'maps' / key / 'reach.json').write_text(json.dumps(tr['report'], indent=1))
         remap = sprite_remap(ref['pal'], ref['meta'], c['pal'], c['meta'])
         out.append(c_array('unsigned char', key + '_spr_remap', remap))
         out.append('static const char %s_name[] = "%s";' % (key, display_name(key)))
@@ -211,11 +260,14 @@ def pack(keys, allow_clip=False, log=print):
             ('n_col_cell_list', c['arrays']['col_cell_list'][1]),
             ('spawns', p('world_spawns')), ('n_spawns', d['WORLD_SPAWNS']),
             ('pickups', p('world_pickups')), ('n_pickups', d['WORLD_PICKUPS']),
-            ('nav_xyz', p('nav_nodes')), ('nav_first', p('nav_start')), ('nav_edges', p('nav_list')),
-            ('n_nav_nodes', d['NAV_NODES']), ('n_nav_edges', c['arrays']['nav_list'][1]),
+            ('nav_xyz', key + '_nav_nodes'), ('nav_first', key + '_nav_start'), ('nav_edges', key + '_nav_list'),
+            ('n_nav_nodes', len(nn) // 3), ('n_nav_edges', len(nl)),
             ('nav_ecost', key + '_nav_ecost'),
             ('spr_remap', key + '_spr_remap'),
             ('preview', preview if re.search(r'\b%s\[' % preview, art_h) else '0'),
+            ('nav_kind', key + '_nav_kind'),
+            ('tp', key + '_tp'), ('n_tp', len(tr['tp']) // 5), ('ladders', key + '_ladders'), ('n_ladders', len(tr['ladders']) // 12),
+            ('glow', key + '_glow'), ('n_glow', len(tr['glow']) // 15), ('glow_lut', key + '_glow_lut'),
         ]
         out.append('const MapDesc map_%s = {\n%s\n};' % (key, ',\n'.join('    .%s = %s' % (f, v) for f, v in fields)))
         text = '\n'.join(out) + '\n'
@@ -223,6 +275,8 @@ def pack(keys, allow_clip=False, log=print):
         (GEN / ('map_%s.c' % key)).write_text(text)
         rom = sum({'unsigned char': 1, 'short': 2, 'unsigned short': 2, 'unsigned int': 4}[t] * n for t, n, _, _ in c['arrays'].values())
         rom += 12 * len(pl) + 16 * d['WORLD_CLUSTERS'] + 256 + len(ecost) - 4 * len(raw) + 4 * pw * len(rows) + 2 * len(index)
+        rom += 2 * len(nn) + 2 * len(ns) + 3 * len(nl) - 2 * (len(numbers(c, 'nav_nodes')) + len(numbers(c, 'nav_start')) + len(numbers(c, 'nav_list')))
+        rom += 2 * (len(tr['tp']) + len(tr['ladders']) + len(tr['glow'])) + (768 if tr['glow'] else 1)
         report.append(dict(map=key, name=display_name(key), rom_bytes=rom, verts=d['WORLD_VERTS'], tris=d['WORLD_TRIS'],
                            clusters=d['WORLD_CLUSTERS'], col_tris=d['COL_TRIS'], nav=d['NAV_NODES'], textures_ewram=d['WORLD_TEX_EWRAM'],
                            sky=bool(d.get('WORLD_SKY')), pvs_rows=len(rows), pvs_cells=len(index), remap_changed=sum(1 for i, v in enumerate(remap) if v != i),
@@ -235,6 +289,16 @@ def pack(keys, allow_clip=False, log=print):
     t = ['// Generated by tools/pack_maps.py.', '#include "map.h"']
     t += ['extern const MapDesc map_%s;' % c['key'] for c in cooks]
     t.append('const MapDesc *const map_table[MAP_COUNT] = { %s };' % ', '.join('&map_' + c['key'] for c in cooks))
+    # Teleporter shield maps (tools/bake/bake_teleporter.py), shared by every map: 64x64 intensity.
+    tdir = ROOT / 'assets-local' / 'traversal'
+    for nm in ('static', 'plasma'):
+        f = tdir / ('shield_%s.png' % nm)
+        if f.is_file():
+            from PIL import Image
+            vals = list(Image.open(f).convert('L').resize((64, 64)).tobytes())
+        else:
+            vals = [0] * 4096
+        t.append('const unsigned char glow_%s[4096] = {%s};' % (nm, ','.join(str(v) for v in vals)))
     # Hash of every packed map's tables, for net.c's build hash: hashing ~8 MB of
     # sim data on the console froze the menu for seconds when the lobby opened.
     t.append('const unsigned int map_data_hash = 0x%08xu;' % int.from_bytes(data_hash.digest()[:4], 'little'))

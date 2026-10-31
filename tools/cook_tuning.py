@@ -45,7 +45,8 @@ DEF_SPEED = {'rocket_launcher': 2000, 'needler': 500, 'plasma_rifle': 2200, 'pla
 HP_SCALE = 100.0 / 75.0    # CE multiplayer: 75 shield + 75 body points; the sim uses 100 + 100
 ENERGY = ('plasma_rifle', 'plasma_pistol')           # battery weapons: magazine fields stay the sim's (tenths of a percent)
 KEEP_RATE = ('plasma_pistol', 'flamethrower')         # rate 0 in the tag (trigger-limited) / particle stream: keep the sim's
-KEEP_AMMO = ('fuel_rod', 'flamethrower')              # no usable magazine block in the owned tags
+KEEP_AMMO = ()                                        # (the flamethrower's magazine is in the owned PC tag: 100 loaded, 300 initial, 600 max)
+NO_AMMO = ('fuel_rod',)                               # owned PC plasma_cannon: empty magazine, trigger rounds per shot 0 = unlimited, heat-limited
 SPLASH = ('rocket_launcher', 'fuel_rod', 'flamethrower')   # area damage: handled by the splash constants / burn model
 
 
@@ -106,6 +107,8 @@ def weapon_table(data, lines, notes):
                     es = steps(t.get('error_acceleration_ticks') or 0, t.get('error_deceleration_ticks') or 0)
                 row[8] = er[1]
             mg = (w.get('magazines') or [{}])[0]
+            if name in NO_AMMO and not t.get('rounds_per_shot') and not mg.get('rounds_loaded_maximum'):
+                row[4], row[6], row[7] = 1000, -1, 0         # shown and simulated like a battery that never drains
             if name not in ENERGY and name not in KEEP_AMMO and mg.get('rounds_loaded_maximum'):
                 row[4] = mg['rounds_loaded_maximum']
                 rl = mg.get('reload_ticks') or 0

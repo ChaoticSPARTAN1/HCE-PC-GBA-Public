@@ -15,7 +15,7 @@ const u8 armor_rgb[ARMOR_COLOURS][3] = {
     {40, 150, 40}, {240, 120, 190}, {120, 40, 170}, {60, 200, 220}, {50, 90, 160}, {240, 120, 30},
     {20, 130, 120}, {120, 150, 100}, {110, 70, 40}, {200, 170, 120}, {120, 20, 40}, {240, 140, 120} };
 
-PlayerProfile profile = { 2, "PLAYER", MOTION_OFF, 5, 0, ASSIST_HIGH, 1, 1, 1, 0, LAYOUT_HCE, 1 };   // until a save says otherwise
+PlayerProfile profile = { 2, "PLAYER", MOTION_OFF, 5, 0, ASSIST_HIGH, 1, 1, 1, 0, LAYOUT_HCE, 1, LADDERS_LIFT };   // until a save says otherwise
 
 // SRAM layout v2 lives at 0x1000: the tilt sensor's registers alias SRAM
 // offsets 0x0000..0x0500 on plain SRAM carts, so nothing is stored there.
@@ -48,6 +48,7 @@ void profile_load(void) {
         profile.motion_sim = SRAM[P2 + 24] & 1;
         profile.layout = SRAM[P2 + 25] == LAYOUT_CLASSIC ? LAYOUT_CLASSIC : LAYOUT_HCE;   // older saves: HCE (the default)
         profile.suicide_penalty = SRAM[P2 + 26] != 2;    // stored 1 on / 2 off; older saves (0, 0xFF): on, the CE default
+        profile.ladders = SRAM[P2 + 27] == 2 ? LADDERS_CLASSIC : LADDERS_LIFT;   // stored 1 lift / 2 classic; older saves: lift
         return;
     }
     // v1 (offset 0): migrate once, then clear its magic so the tilt alias range stays unused.
@@ -71,6 +72,7 @@ void profile_save(void) {
     SRAM[P2 + 24] = profile.motion_sim;
     SRAM[P2 + 25] = profile.layout;
     SRAM[P2 + 26] = profile.suicide_penalty ? 1 : 2;
+    SRAM[P2 + 27] = profile.ladders == LADDERS_CLASSIC ? 2 : 1;
 }
 
 static u16 bgr(s32 r, s32 g, s32 b) {

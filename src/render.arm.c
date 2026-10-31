@@ -32,7 +32,7 @@ enum { C_NEAR = 1, C_GL = 2, C_GR = 4, C_GT = 8, C_GB = 16,
 #define C_GUARD (C_NEAR | C_GL | C_GR | C_GT | C_GB)
 
 typedef struct { const u8 *tex; u8 mode, flat, full, pad; } Mat;
-enum { M_TEX, M_ALPHA, M_FLAT, M_WATER };
+enum { M_TEX, M_ALPHA, M_FLAT, M_WATER, M_GLOW };
 
 EWRAM_BSS static TVert tv[MAP_MAX_VERTS];
 EWRAM_BSS static Mat mats[MAP_MAX_MATERIALS];
@@ -245,7 +245,13 @@ static inline void cov_claim(s32 y, s32 x, s32 n) {
 // holes; body texels cover 3 pixels in 4 (staggered) so the bed shows
 // through, crests (>= WORLD_WATER_SOLID) draw solid. Only drawn pixels are claimed.
 // g: u, v at pixel (0, ystart), du/dx, dv/dx, du/dy, dv/dy (Q16 texels).
+static void glow_fill(const u32 *sp, const u32 *se, s32 ystart, const s32 *g);
 __attribute__((noinline)) static void water_fill(const u32 *sp, const u32 *se, s32 ystart, const s32 *g, const u8 *tex, const u16 *cm) {
+    if (tex == glow_static) {                    // a teleporter field (M_GLOW): plain gradients, no water scroll
+        s32 gg[6] = { g[0] - water_su, g[1] - water_sv, g[2], g[3], g[4], g[5] };
+        glow_fill(sp, se, ystart, gg);
+        return;
+    }
     u16 *row0 = fb + ystart * VIEW_W;
     for (const u32 *p = sp; p < se; p++) {
         u32 r = *p, ri = RUN_RI(r), y = ystart + ri;
@@ -259,6 +265,27 @@ __attribute__((noinline)) static void water_fill(const u32 *sp, const u32 *se, s
             d[x] = cm[tx]; cw[x >> 5] |= 1u << (x & 31);
         }
     }
+}
+
+// Teleporter shield fields: real translucency through palette LUTs (no dither). A field
+// triangle claims nothing; its still-empty runs (nothing nearer drawn there yet, the
+// buckets go front to back) are kept with its texture gradients, the scene behind fills
+// them, and glow_pass adds the shield colour on top: dest = lut[level][dest], the level
+// from the shield's static map x its scrolling plasma map (tools/bake/bake_teleporter.py).
+#define MAXGLOW_TRIS 24
+#define MAXGLOW_RUNS 256
+EWRAM_BSS static s32 glow_g[MAXGLOW_TRIS][6];
+EWRAM_BSS static s16 glow_y0[MAXGLOW_TRIS];
+EWRAM_BSS static u32 glow_runs[MAXGLOW_RUNS];
+EWRAM_BSS static u8 glow_rt[MAXGLOW_RUNS];
+EWRAM_BSS static int nglow_t, nglow_r;
+EWRAM_BSS volatile u16 dbg_glow_off;          // harness A/B (teleporttest shots): skip the glow pass
+__attribute__((noinline)) static void glow_fill(const u32 *sp, const u32 *se, s32 ystart, const s32 *g) {
+    if (nglow_t >= MAXGLOW_TRIS) return;
+    int t = nglow_t++;
+    for (int k = 0; k < 6; k++) glow_g[t][k] = g[k];
+    glow_y0[t] = ystart;
+    for (const u32 *p = sp; p < se && nglow_r < MAXGLOW_RUNS; p++) { glow_runs[nglow_r] = *p; glow_rt[nglow_r++] = t; }
 }
 
 IWRAM_CODE static void draw_tri(SV *a, SV *b, SV *c, const u16 *cm, const Mat *m) {
@@ -383,7 +410,7 @@ IWRAM_CODE static void draw_tri(SV *a, SV *b, SV *c, const u16 *cm, const Mat *m
         }
         return;
     }
-    if (m->mode == M_FLAT || (npix <= TINY_PX && m->mode != M_WATER)) {
+    if (m->mode == M_FLAT || (npix <= TINY_PX && m->mode < M_WATER)) {
         u32 col;
         if (m->mode == M_FLAT) col = cm[m->flat];
         else {
@@ -419,9 +446,9 @@ IWRAM_CODE static void draw_tri(SV *a, SV *b, SV *c, const u16 *cm, const Mat *m
     // Texture plane at pixel (0, ystart).
     s32 ubase = (a->u << 12) + (s32)(((long long)dudy * (yc0 - a->y)) >> 4) + (s32)(((long long)dudx * (8 - a->x)) >> 4);
     s32 vbase = (a->v << 12) + (s32)(((long long)dvdy * (yc0 - a->y)) >> 4) + (s32)(((long long)dvdx * (8 - a->x)) >> 4);
-    if (m->mode == M_WATER) {
+    if (m->mode >= M_WATER) {
         s32 g[6] = { ubase + water_su, vbase + water_sv, dudx, dvdx, dudy, dvdy };
-        water_fill(sp, s, ystart, g, tex, cm);
+        water_fill(sp, s, ystart, g, tex, cm);           // (glow fields branch off in there: IWRAM is short)
     } else if (m->mode == M_TEX) {
         // u and v packed in one register: u 6.10 in the top half, v 6.10 in the
         // bottom. A v wrap carries 1/1024 texel into u, which is invisible, and
@@ -1002,6 +1029,64 @@ IWRAM_CODE static int rect_covered(s32 x0, s32 x1, s32 y0, s32 y1) {
     return 1;
 }
 
+static const Mat glow_mat = { glow_static, M_GLOW, 0, 1, 0 };
+// One field triangle: camera transform, clip to the near plane and guard band, project.
+__attribute__((noinline)) static void draw_glow(int i) {
+    const s16 *g = &map_cur.glow[i * 15];
+    CV p0[9], p1[9];
+    for (int k = 0; k < 3; k++) {
+        s32 rx = g[k * 3] - cam.x, ry = g[k * 3 + 1] - cam.y, rz = g[k * 3 + 2] - cam.z;
+        p0[k] = (CV){ (rx * cs - rz * sn) >> 14, ry, (rx * sn + rz * cs) >> 14, g[9 + k * 2], g[10 + k * 2] };
+    }
+    CV *src = p0, *dst = p1, *sw;
+    int n = 3;
+    for (int pl = 0; pl < 5; pl++) { n = clip_plane(src, n, dst, pl); sw = src; src = dst; dst = sw; if (n < 3) return; }
+    SV s[9];
+    for (int k = 0; k < n; k++) project(&src[k], &s[k]);
+    for (int k = 1; k + 1 < n; k++) { SV a = s[0], b = s[k], c = s[k + 1]; draw_tri(&a, &b, &c, cmap, &glow_mat); }
+}
+
+// Bin the map's field triangles near enough to matter (24 units) by their mid depth.
+static void bin_glow(void) {
+    nglow_t = nglow_r = 0;
+    for (int i = 0; i < map_cur.n_glow && nitems < MAXITEMS; i++) {
+        const s16 *g = &map_cur.glow[i * 15];
+        s32 rx = (g[0] + g[3] + g[6]) / 3 - cam.x, rz = (g[2] + g[5] + g[8]) / 3 - cam.z;
+        s32 cz = (rx * sn + rz * cs) >> 14;
+        if (cz < -512 || cz > 24 * 256) continue;
+        s32 bk = cz >> 5;
+        if (bk < 0) bk = 0;
+        if (bk >= NBUCKETS) bk = NBUCKETS - 1;
+        item_ref[nitems] = 0x6000 | i;
+        item_next[nitems] = bucket_head[bk];
+        bucket_head[bk] = nitems++;
+    }
+}
+
+// The plasma map slides one texture width per 10 s in u (scale -1) and 6 s in v
+// (shader map 0's u/v animation: slide, periods 10 and 6 s); render-side clock.
+static void glow_pass(void) {
+    if (!nglow_r || !map_cur.glow_lut || dbg_glow_off) return;
+    s32 su = -(s32)(vblank_count * 6990u), sv = (s32)(vblank_count * 11651u);   // 64 texels in 600 / 360 VBlanks (Q16)
+    for (int r = 0; r < nglow_r; r++) {
+        u32 run = glow_runs[r], ri = RUN_RI(run);
+        const s32 *g = glow_g[glow_rt[r]];
+        s32 x = RUN_X(run), e = x + RUN_N(run);
+        u16 *d = fb + (glow_y0[glow_rt[r]] + ri) * VIEW_W;
+        u32 u = g[0] + g[4] * ri + g[2] * x, v = g[1] + g[5] * ri + g[3] * x;
+        for (; x < e; x++, u += g[2], v += g[3]) {
+            u32 st = glow_static[((v >> 10) & 0xFC0) | ((u >> 16) & 63)];
+            if (!st) continue;
+            u32 pl = glow_plasma[(((v + sv) >> 10) & 0xFC0) | (((u + su) >> 16) & 63)];
+            u32 lv = (st * pl) >> 12;
+            if (!lv) continue;
+            const u8 *lut = &map_cur.glow_lut[(lv > 3 ? 2 : lv - 1) * 256];
+            u32 px = d[x];
+            d[x] = lut[px & 0xFF] | (lut[px >> 8] << 8);
+        }
+    }
+}
+
 IWRAM_CODE __attribute__((noclone, noinline)) static void draw_buckets(int b0, int b1) {
     for (int bk = b0; bk < b1; bk++) {                 // front to back (see cov)
         for (s16 it = bucket_head[bk]; it >= 0; it = item_next[it]) {
@@ -1010,7 +1095,7 @@ IWRAM_CODE __attribute__((noclone, noinline)) static void draw_buckets(int b0, i
                 u32 q = timer_cycles();
                 draw_billboard(&bbs[ref & 0x7FFF], bb_cz[ref & 0x7FFF]);
                 prof_acc.avg_bb += timer_cycles() - q;
-            } else if (ref & 0x4000) draw_streak(&spc[ref & 0x3FFF]);
+            } else if (ref & 0x4000) { if (ref & 0x2000) draw_glow(ref & 0x1FFF); else draw_streak(&spc[ref & 0x3FFF]); }
             else draw_world_tri(ref);
         }
     }
@@ -1034,6 +1119,7 @@ void render_end(void) {
         item_next[nitems] = bucket_head[bk];
         bucket_head[bk] = nitems++;
     }
+    bin_glow();
     for (int i = 0; i < nsp && nitems < MAXITEMS; i++) {   // streak pieces at their mid depth
         s32 bk = (spc[i].az + spc[i].bz) >> 6;
         if (bk < 0) bk = 0;
@@ -1050,6 +1136,7 @@ void render_end(void) {
     u32 t4 = timer_cycles();
     draw_buckets(OCC_NEAR >> 5, NBUCKETS);
     if (refr_y1 > refr_y0) refract_pass();
+    glow_pass();
     u32 t5 = timer_cycles();
     prof.clear = t1 - t0; prof.transform = (t2 - t1) + (t4 - t3); prof.raster = (t3 - t2) + (t5 - t4);
     prof.tris_drawn = n_tris; prof.pixels = n_pixels;

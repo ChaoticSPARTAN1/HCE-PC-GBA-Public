@@ -22,7 +22,7 @@ extern volatile int oam_ready;
 #define REG_DMA0DAD REG32(0x040000B4)
 #define REG_DMA0CNT REG32(0x040000B8)
 
-MatchSetup setup = { 3, 1, 15, 10, { 1, 0 }, 0, 1 };   // starting weapons: assault rifle + pistol
+MatchSetup setup = { 3, 1, 15, 10, { 1, 0 }, 0, 1, LADDERS_LIFT };   // starting weapons: assault rifle + pistol
 
 // Test harness hooks (tools/mgba_harness.py writes these through the GDB
 // stub). Bit 15 of dbg_keys marks an override; zero on real hardware.
@@ -258,6 +258,7 @@ int main(void) {
     sound_init();
     profile_load();
     setup.suicide_penalty = profile.suicide_penalty;   // the saved Quick Battle choice
+    setup.ladders = profile.ladders;
     void controls_sensors(void);
     controls_sensors();              // opt-in sensor probe for the saved settings (motion aim / rumble)
     render_init();

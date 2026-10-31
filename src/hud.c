@@ -298,7 +298,7 @@ void hud_draw(const HudState *h) {
     // Ammo top-left: icon, loaded / reserve (energy weapons: battery %), heat bar, grenades.
     if (h->weapon >= 0) {
         obj_add(4, 4, 1, 0, T_WPN, 0, 0);
-        digits(22, 4, h->mag, 3);
+        if (h->mag >= 0) digits(22, 4, h->mag, 3);          // -1: no counter (the fuel rod: unlimited, heat only)
         if (h->reserve >= 0) {
             obj_add(46, 4, 0, 0, T_HUD + HUD_T_SLASH, 0, 0);
             digits(54, 4, h->reserve, 0);
@@ -369,10 +369,10 @@ void hud_draw_radial(int pointed, u8 disabled, const char *label, const char *hi
 // World dimming under the ring (darken) or flashlight (brighten), BG2 only.
 // Semi-transparent OBJs (the camouflaged viewmodel) blend over BG2 and the
 // backdrop, the second targets, whatever the BLDCNT mode.
-void hud_world_blend(int dim, int flashlight, int vm_alpha) {
+void hud_world_blend(int dim, int flashlight, int vm_alpha, int flash) {
     u16 t2 = vm_alpha ? 0x2400 : 0;
     if (vm_alpha) REG_BLDALPHA = vm_alpha | ((16 - vm_alpha) << 8);
     if (dim) { REG_BLDCNT = 0x0004 | (3 << 6) | t2; REG_BLDY = 7; }
-    else if (flashlight) { REG_BLDCNT = 0x0004 | (2 << 6) | t2; REG_BLDY = 5; }
+    else if (flashlight || flash) { REG_BLDCNT = 0x0004 | (2 << 6) | t2; REG_BLDY = flash > 5 || !flashlight ? flash : 5; }
     else REG_BLDCNT = t2;
 }

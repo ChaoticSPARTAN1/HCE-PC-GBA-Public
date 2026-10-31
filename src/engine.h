@@ -107,7 +107,7 @@ void fmt_int(char *out, int v);
 // ---- states
 void menu_run(void);                 // returns when a match should start
 void match_run(void);                // returns when match ends
-typedef struct { u8 bots; u8 difficulty; u8 score_limit; u8 time_limit_min; u8 loadout[2]; u8 map; u8 suicide_penalty; } MatchSetup;   // loadout: starting weapons (game.c W_*, 255 none); suicide_penalty 1: a suicide or fall costs a kill (CE Slayer)
+typedef struct { u8 bots; u8 difficulty; u8 score_limit; u8 time_limit_min; u8 loadout[2]; u8 map; u8 suicide_penalty; u8 ladders; } MatchSetup;   // loadout: starting weapons (game.c W_*, 255 none); suicide_penalty 1: a suicide or fall costs a kill (CE Slayer)
 
 // ---- player profile (profile.c): armour colour, saved in SRAM
 #define ARMOR_COLOURS 18
@@ -122,7 +122,9 @@ typedef struct {
     u8 motion_sim;                      // 1: a key modifier + D-pad stands in for the tilt/gyro sensor (testing without one)
     u8 layout;                          // LAYOUT_*: button layout (local mapping only; the command word is the same)
     u8 suicide_penalty;                 // Quick Battle default: 1 = suicide -1 kill (CE), 0 = off
+    u8 ladders;                         // Quick Battle LADDERS: LADDERS_LIFT (default, user design) / LADDERS_CLASSIC (CE)
 } PlayerProfile;
+enum { LADDERS_LIFT, LADDERS_CLASSIC };
 enum { LAYOUT_HCE, LAYOUT_CLASSIC, LAYOUTS };
 extern PlayerProfile profile;
 extern const char *const armor_names[ARMOR_COLOURS];

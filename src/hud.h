@@ -30,6 +30,6 @@ void hud_draw(const HudState *h);
 void oam_end(void);
 void oam_commit(void);
 void oam_hide_all(void);
-void hud_world_blend(int dim, int flashlight, int vm_alpha);   // vm_alpha: semi-transparent viewmodel weight (0 = none)
+void hud_world_blend(int dim, int flashlight, int vm_alpha, int flash);   // flash 0..16: white lighten (telefrag warning)   // vm_alpha: semi-transparent viewmodel weight (0 = none)
 extern const int HUD_T_BAR_FULL;                     // a solid 8x8 tile in colour 1 (the heat bar segment)
 enum { PAL_WHITE = 1, PAL_YELLOW = 3, PAL_RED = 4, PAL_CYAN = 5, PAL_GREY = 6, PAL_DOT_RED = 7, PAL_DOT_YELLOW = 8 };
