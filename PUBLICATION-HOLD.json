@@ -3,12 +3,12 @@
   "project": "HCE+PC GBA",
   "repository": "HCE-PC-GBA-Public",
   "recorded_utc": "2026-11-02T22:14:53+00:00",
-  "push_allowed": false,
+  "push_allowed": true,
   "source_pushed": false,
   "remote_created": false,
   "intended_visibility": "private",
   "preparation_label": "026-content-installer-ramfix",
-  "reason": "Owner explicitly approved publication of the reviewed source only to both existing private repositories with unresolved content-authorization findings recorded. Technical validation is still pending; no game assets or ROMs are authorized.",
+  "reason": "Owner approved reviewed source-only publication to both existing private repositories with unresolved content-authorization findings acknowledged. Required technical gates passed; normal source/privacy/no-IP/notice/history checks remain mandatory. No game assets or ROMs are authorized.",
   "lift_requires": [
     "explicit owner source-only approval and acknowledgement of unresolved findings",
     "reviewed technical validation complete",
@@ -21,5 +21,10 @@
   "owner_source_only_approval": true,
   "owner_acknowledged_unresolved_findings": true,
   "legal_authorization_cleared": false,
-  "technical_validation_complete": false
+  "technical_validation_complete": true,
+  "technical_validation_recorded_utc": "2026-11-02T22:20:34.972233+00:00",
+  "reviewed_game_source_sha256": "ab35a996dd90394725dcffa8e06ff45ed34f772c98585dfce318ad0602f921c5",
+  "reviewed_render_source_sha256": "1f3f6bd97ce88b2fd35ee8481ac2add5b9d7c5f1741c022fc7a82d15598d17b5",
+  "reviewed_reference_rom_sha256": "0100f292a943e5c795245063ac5af720237d713634ab8f59259b3ac601874204",
+  "technical_validation_scope": "Host and native RAM ownership/canary/frame parity, rocket route and deterministic replay gates; older cold-GUI recovery guards. No physical QA, completed FPS/AI pass or untouched latest-source cold-install claim."
 }
