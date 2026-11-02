@@ -32,6 +32,23 @@ python -B -m installer --maps all --build
 Validation and planning do not establish that a complete fresh installation
 works. The installer guide records completed evidence and remaining tests.
 
+## Compare with a tested build
+
+On Options, choose **Tested build (optional)**, or pass
+`--reference-build <folder>`. The separate folder must contain exactly one
+`.gba` and one `.elf`. Keep the Build ROM stage enabled. The installer hashes
+these reference files, runs independent comparison after compilation, and
+checks the resulting report against the current ROM hash before reporting
+success or copying to a card. A missing/stale report, changed reference or any
+unexplained ROM difference stops completion and copying. Only the cartridge
+title and its header checksum may differ.
+
+Leave the field empty for an ordinary build. A mismatch records a difference;
+it does not decide which version is more faithful. Investigate the source
+recipes and version deliberately. Do not replace freshly extracted graphics or
+audio with old bakes just to force equality. The optional GUI field and a full
+fresh installation must be tested separately from command-planning unit tests.
+
 ## Rebuild
 
 After source extraction and baking:

@@ -23,7 +23,7 @@ from installer import core  # noqa: E402
 def apply_args(s, a):
     for key, value in (('xbox_maps', a.xbox_maps), ('pc_v5_maps', a.pc_v5_maps), ('pc_maps', a.pc_maps),
                        ('pc_hek_tags', a.pc_hek_tags), ('pc_campaign_maps',a.pc_campaign_maps),
-                       ('invader_definitions', a.definitions), ('invader_tools',a.invader_tools), ('ffmpeg',a.ffmpeg), ('make', a.make), ('blender',a.blender)):
+                       ('invader_definitions', a.definitions), ('invader_tools',a.invader_tools), ('ffmpeg',a.ffmpeg), ('make', a.make), ('blender',a.blender), ('reference_build',a.reference_build)):
         if value is not None:
             s[key] = str(Path(value)) if value else ''
     if a.maps:
@@ -87,6 +87,7 @@ def main(argv=None):
     ap.add_argument('--ffmpeg',help='FFmpeg executable for retail PC converter audio')
     ap.add_argument('--make', help='MSYS make.exe')
     ap.add_argument('--blender',help='Blender executable for vehicle bakes')
+    ap.add_argument('--reference-build',help='Tested-build folder with one .gba and .elf; comparison stops completion and SD copying on any difference except cartridge title/checksum')
     ap.add_argument('--maps', help='comma list or "all"')
     ap.add_argument('--rom-map')
     ap.add_argument('--skip', help='stages to skip: extract,bake,audio,cook,make')

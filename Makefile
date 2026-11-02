@@ -61,7 +61,7 @@ all: $(TARGET).gba
 # Sprite sheets that are not world palette inputs (cook_art.py world_sprite_images): a new one
 # must not re-cook every world.
 NOT_PALETTE := assets-local/baked/sprites/soldier_seated.png assets-local/baked/sprites/mortar_core.png
-COOK_DEPS := tools/cook_map.py tools/cook_battle_creek.py tools/collision_geometry.py tools/cook_art.py tools/pvs_battle_creek.py tools/fx_palette.py tools/palette_basis.py
+COOK_DEPS := tools/cook_map.py tools/cook_battle_creek.py tools/collision_geometry.py tools/cook_art.py tools/pvs_battle_creek.py tools/fx_palette.py tools/palette_basis.py tools/bake_palette_basis.py $(wildcard assets-local/baked/palette_basis/*)
 world_dir = $(if $(filter beavercreek,$(1)),assets-local/baked/world,assets-local/baked/maps/$(1)/world)
 
 .SECONDEXPANSION:

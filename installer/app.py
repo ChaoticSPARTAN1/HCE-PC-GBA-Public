@@ -67,7 +67,7 @@ class App:
         self.cancel_btn.pack(side='right', padx=(0, 18))
 
         self.vars = {k: tk.StringVar(value=self.s.get(k, '')) for k in
-                     ('xbox_maps', 'pc_v5_maps', 'pc_maps', 'pc_campaign_maps', 'pc_hek_tags', 'invader_definitions', 'invader_tools', 'ffmpeg', 'make', 'blender', 'sd_folder', 'rom_map')}
+                     ('xbox_maps', 'pc_v5_maps', 'pc_maps', 'pc_campaign_maps', 'pc_hek_tags', 'invader_definitions', 'invader_tools', 'ffmpeg', 'make', 'blender', 'sd_folder', 'rom_map', 'reference_build')}
         self.sd_copy = tk.BooleanVar(value=bool(self.s.get('sd_copy')))
         self.stage_vars = {k: tk.BooleanVar(value=self.s.get('stages', {}).get(k, True)) for k, _ in STAGE_LABELS}
         self.map_vars = {}
@@ -177,6 +177,9 @@ class App:
         for k, label in STAGE_LABELS:
             ttk.Checkbutton(self.body, text=label, variable=self.stage_vars[k]).pack(anchor='w')
         ttk.Separator(self.body).pack(fill='x', pady=PAD)
+        self.folder_row(self.body,'reference_build','Tested build (optional)',
+                        'Folder with your tested .gba and .elf files. Audio, graphics and game data must match exactly; only the cartridge label/checksum may differ. A mismatch stops completion and SD copying.')
+        ttk.Separator(self.body).pack(fill='x', pady=PAD)
         ttk.Checkbutton(self.body, text='Copy the finished ROM to an SD card folder (off by default)', variable=self.sd_copy).pack(anchor='w')
         f = ttk.Frame(self.body)
         f.pack(fill='x', padx=(20, 0))
@@ -220,6 +223,8 @@ class App:
             for line in ('ROM: %s' % r['rom'], 'Size: %d bytes' % r['bytes'], 'SHA-256: %s' % r['sha256'],
                          'Time: %d s' % r['seconds']):
                 ttk.Label(self.body, text=line,wraplength=700).pack(anchor='w')
+            if r.get('reference_verification'):
+                ttk.Label(self.body,text='Matches the tested build (cartridge label may differ).',style='Ok.TLabel').pack(anchor='w',pady=(6,0))
             if r.get('sd'):
                 ttk.Label(self.body, text='Copied to %s (read back OK)' % r['sd']['path'], style='Ok.TLabel',wraplength=700).pack(anchor='w', pady=(6, 0))
                 for m in r['sd']['moved']:
@@ -277,7 +282,7 @@ class App:
     def next(self):
         if self.page == 0:
             self.collect()
-            self.report = core.validate(dict(self.s, sd_copy=False),selection=False)
+            self.report = core.validate(dict(self.s, sd_copy=False, reference_build=''),selection=False)
             later = ('Choose at least one available map.', 'The default map must be one of the chosen maps.')
             blocking = [e for e in self.report['errors'] if e not in later]
             if blocking:

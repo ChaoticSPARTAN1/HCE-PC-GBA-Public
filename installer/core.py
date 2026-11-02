@@ -38,7 +38,7 @@ ROM_ORDER = ['beavercreek', 'hangemhigh', 'chillout', 'prisoner', 'wizard', 'dam
              'gephyrophobia', 'deathisland', 'infinity']
 DEFAULTS = dict(xbox_maps='', pc_v5_maps='', pc_maps='', pc_campaign_maps='', pc_hek_tags='', invader_definitions='', invader_tools='', ffmpeg='', make='', blender='',
                 maps=list(ROM_ORDER), rom_map='beavercreek', stages=dict(extract=True, bake=True, audio=True, cook=True, make=True),
-                sd_copy=False, sd_folder='')
+                sd_copy=False, sd_folder='', reference_build='')
 
 
 class Cancelled(Exception):
@@ -233,12 +233,22 @@ def validate(s, selection=True):
         sd = s.get('sd_folder')
         if not sd or not Path(sd).is_dir():
             errors.append('The SD copy folder does not exist.')
+    reference=None
+    if s.get('reference_build'):
+        folder=Path(s['reference_build']).resolve()
+        roms=list(folder.glob('*.gba'));elfs=list(folder.glob('*.elf'))
+        if folder==ROOT/'build' or len(roms)!=1 or len(elfs)!=1:
+            errors.append('Choose a separate tested-build folder containing exactly one .gba and one .elf file.')
+        elif not stages.get('make',True):
+            errors.append('Tested-build comparison requires the Build ROM stage.')
+        else:
+            reference=dict(folder=str(folder),files=[str(roms[0]),str(elfs[0])])
     extra = [str(Path(pc) / n) for n in ('ui.map', 'bitmaps.map') if pc and (Path(pc) / n).is_file()]
     for folder,filenames in ((pc,('dangercanyon.map','sounds.map','bitmaps.map')),(campaign,('a50.map','sounds.map','bitmaps.map'))):
         for filename in filenames:
             if folder and (Path(folder)/filename).is_file():extra.append(str(Path(folder)/filename))
     extra += [row['source'] for row in maps.values() if row.get('needs_prepare')]
-    return dict(ok=not errors, errors=errors, warnings=warnings, maps=maps, available=available, extra_sources=extra,normalization=normalization,source_folders=resolved)
+    return dict(ok=not errors, errors=errors, warnings=warnings, maps=maps, available=available, extra_sources=extra,normalization=normalization,source_folders=resolved,reference_build=reference)
 
 
 def _definitions(s):
@@ -417,7 +427,7 @@ def steps(s, report):
     if st.get('extract', True):
         out.append(('extract', 'Extract maps', [[py, '-B', 'tools/extract/extract_map.py', m, '--cache', cache_for(m, report)] for m in maps]))
     if st.get('bake', True):
-        cmds = [[py, '-B', 'tools/bake/bake_all.py'],[py,'-B','tools/bake_reload.py'],[py,'-B','tools/finalize_player_palette.py'],[py,'-B','tools/bake_player_directions.py'],[py,'-B','tools/bake_pickup_bounds.py']]
+        cmds = [[py, '-B', 'tools/bake/bake_all.py'],[py,'-B','tools/bake_palette_basis.py'],[py,'-B','tools/bake_reload.py'],[py,'-B','tools/finalize_player_palette.py'],[py,'-B','tools/bake_player_directions.py'],[py,'-B','tools/bake_pickup_bounds.py']]
         cmds += [[py, '-B', 'tools/extract/bake_map_world.py', m, '--cache', cache_for(m, report)] for m in maps if m != 'beavercreek']
         # Missing sky models receive the source fog colour and owned ring plate.
         cmds += [[py, '-B', 'tools/bake/bake_sky.py', m] for m in maps if m != 'beavercreek']
@@ -448,6 +458,10 @@ def steps(s, report):
             [py,'-B','tools/verify_install_outputs.py','--phase','prepared','--maps',*order],
             [s['make'],'MAPS='+' '.join(order)],
             [py,'-B','tools/verify_install_outputs.py','--phase','built','--maps',*order]]))
+        if report.get('reference_build'):
+            out[-1][2].append([py,'-B','tools/verify_install_parity.py',
+                '--reference',report['reference_build']['folder'],'--candidate',str(ROOT/'build'),
+                '--allow-header-title','--report',str(ROOT/'build/gen/install-parity.json')])
     return out
 
 
@@ -459,6 +473,7 @@ def build(s, ctx):
         raise StepFailed('; '.join(report['errors']))
     save_settings(s)
     before = snapshot(report)
+    reference_hashes={p:sha256(p) for p in report.get('reference_build',{}).get('files',[])} if report.get('reference_build') else {}
     env = tool_env(s,report)
     paths = [str(Path(sys.executable).parent)]
     if s.get('make'):
@@ -479,9 +494,19 @@ def build(s, ctx):
         after = snapshot(report)
         if after != before:
             raise StepFailed('A source cache changed during the build; delivery stopped. Run again with stable source files.')
+        if any(not Path(p).is_file() or sha256(p)!=digest for p,digest in reference_hashes.items()):
+            raise StepFailed('The tested reference build changed during installation; completion and delivery stopped.')
     result = dict(seconds=round(time.time() - t0))
     if s.get('stages', {}).get('make', True) and ROM.is_file():
         result.update(rom=str(ROM), sha256=sha256(ROM), bytes=ROM.stat().st_size)
+        if reference_hashes:
+            parity_path=ROOT/'build/gen/install-parity.json'
+            parity=json.loads(parity_path.read_text())
+            trusted_rom=next(digest for path,digest in reference_hashes.items() if Path(path).suffix.lower()=='.gba')
+            if (not parity.get('ok') or parity.get('candidate',{}).get('rom_sha256')!=result['sha256'] or
+                parity.get('reference',{}).get('rom_sha256')!=trusted_rom):
+                raise StepFailed('The installed ROM does not match the tested build; completion and delivery stopped.')
+            result['reference_verification']=dict(report=str(parity_path),reference_sha256=parity['reference']['rom_sha256'],header_title_exception=True)
         if s.get('sd_copy') and s.get('sd_folder'):
             ctx.emit('step', key='sd', label='Copy to SD', state='running')
             result['sd'] = copy_to_sd(ROM, Path(s['sd_folder']), ctx)

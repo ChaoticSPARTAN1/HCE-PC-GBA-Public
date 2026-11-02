@@ -159,7 +159,9 @@ of discarding their valid portions. Existing-cook refresh tools preserve every
 unrelated render array and are developer integration tools, not replacements for
 the normal clean installer pipeline.
 
-The prepared-input plan now has 93 commands (94 with automatic PC conversion).
+The prepared-input plan now has 94 commands (95 with automatic PC conversion),
+including the separate source-derived world-palette basis bake. A tested-build
+comparison adds one command when enabled.
 Source validation, plan coverage and local delivery
 tests cover filename collision, preservation of an older build, SHA readback and
 cancellation. Output checks reject old procedural hands, changed armor masks,
@@ -234,6 +236,14 @@ periodic hashes while reducing the measured vehicle phase by 50.7 percent.
 This does not establish an overall frame-rate gain or resolved audible stutter.
 The audio driver is unchanged; timing observers expose missed deadlines without
 hiding long mixer calls. Actual emitted-audio verification remains open.
-The 19-map installer source/plan, preservation, cancellation and copy tests pass
-with 93 commands (94 with PC conversion). Final same-candidate regressions,
+Earlier 19-map source/plan, preservation, cancellation and copy tests passed
+with the preceding 93-command plan. The current plan adds the palette-basis bake
+for 94 commands (95 with PC conversion), plus one optional reference comparison.
+Final same-candidate regressions,
 all-map sky coverage and a complete clean all-map installation remain open.
+
+## Compare an installation with a tested build
+
+The Options page accepts an optional tested-build folder containing exactly one `.gba` and one `.elf` file. The CLI equivalent is `--reference-build <folder>`. The folder must be separate from the candidate build folder. The comparison independently reads both ROMs and compiled resource objects, including full sound and music PCM. Every ROM byte must match; the explicitly documented exception is the cartridge title and its header checksum, which do not replace in-game title artwork. A mismatch, stale comparison report or changed reference stops completion and SD copying. The Done page only reports a tested-build match after the gate succeeds. The local reference and generated reports stay outside source packages.
+
+The reference gate has six flow/failure checks and the underlying comparator has twelve mutation checks. Actual GUI verification of the new field and complete fresh-install parity remain in progress. The first clean GUI diagnostic uses all nineteen maps and all stages with SD copying disabled. It has exposed real historical presentation and palette differences, so compilation or a successful plan is not described as build025 parity.

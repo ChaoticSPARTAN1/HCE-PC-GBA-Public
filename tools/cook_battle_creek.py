@@ -609,7 +609,8 @@ def main():
     # x 4), then any further sky colours from 32; textures and sprites start at
     # TEX0. Sky entries are unlit. Without the baked panorama, 1..15 hold the
     # old gradient and TEX0 = 32.
-    sky_img = Image.open(SKY_PNG).convert('RGB') if SKY_PNG.exists() else None
+    sky_img, sky_basis_proof = palette_basis.sky(SKY_PNG)
+    palette_basis_proof['sky'] = sky_basis_proof
     if sky_img is not None:
         if len(set(sky_img.getdata())) > 47:
             sky_img = sky_img.quantize(colors=47, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE).convert('RGB')
