@@ -7,6 +7,7 @@ u8 map_id = 0xFF;
 
 void map_select(int id) {
     if (id < 0 || id >= MAP_COUNT) id = 0;
+    menu_background_invalidate();
     map_cur = *map_table[id];
     map_id = (u8)id;
     render_map_load();

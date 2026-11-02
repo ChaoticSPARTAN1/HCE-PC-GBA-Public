@@ -76,7 +76,7 @@ $(GEN)/world_palette.json: $(GEN)/maps/$(REF_MAP)/world_palette.json
 $(GEN)/map_table.c $(GEN)/map_table.h $(MAP_SRC) &: tools/pack_maps.py tools/fx_palette.py tools/mortar_glow.py tools/pvs_words.py tools/sky_rows.py tools/cook_traversal.py $(wildcard assets-local/traversal/*) $(foreach m,$(MAPS),$(GEN)/maps/$(m)/world_data.c) $(GEN)/art_data.h $(wildcard assets-local/baked/sprites/mortar_core.*)
 	$(PY) -B tools/pack_maps.py $(MAPS)
 
-$(GEN)/art_data.c $(GEN)/art_data.h &: tools/cook_art.py tools/fx_palette.py tools/mortar_glow.py tools/cook_vehicle_combat.py tools/gba_lz.py tools/sprite_rows.py $(GEN)/world_palette.json $(wildcard art/*/*.png art/hud/*.json assets-local/baked/*/*.png assets-local/baked/*/*.json assets-local/baked/vehicles/hud/*)
+$(GEN)/art_data.c $(GEN)/art_data.h &: tools/cook_art.py tools/flame_source.py tools/viewmodel_color_contract.py tools/plasma_rifle_flash_contract.py tools/world_pistol_flash_contract.py tools/bake/world_pistol_flash.py tools/bake/player_palette.py tools/finalize_player_palette.py tools/bake/bake_soldier_weapons.py tools/bake/plasma_rifle_flash.py tools/bake/ar_flash.py tools/bake/viewmodel_palette.py tools/fx_palette.py tools/mortar_glow.py tools/cook_vehicle_combat.py tools/gba_lz.py tools/sprite_rows.py $(GEN)/world_palette.json $(wildcard art/*/*.png art/hud/*.json assets-local/baked/*/*.png assets-local/baked/*/*.json assets-local/baked/sprites/flame_source.4bpp assets-local/baked/vehicles/hud/*)
 	$(PY) -B -W ignore tools/cook_art.py
 
 $(GEN)/overhead_data.c $(GEN)/overhead_data.h &: tools/cook_overheads.py tools/bake/bake_overheads_gba.py tools/gba_lz.py $(foreach m,$(MAPS),$(GEN)/maps/$(m)/world_data.c) $(wildcard assets-local/baked/overheads/*.png assets-local/baked/overheads/*.json)
@@ -117,7 +117,7 @@ $(OBJ)/audio.o: $(GEN)/music.h $(GEN)/sfx_data.h
 $(OBJ)/text_sound.o $(OBJ)/menu.o $(OBJ)/game.o: $(GEN)/sfx_data.h
 
 # Game sound effects baked from the owned disc (tools/bake/audio), mixed at runtime.
-$(GEN)/sfx.bin $(GEN)/sfx.s $(GEN)/sfx_data.h &: tools/cook_sfx.py tools/bake/audio/engine_contract.py tools/bake/audio/xbox_sound.py $(wildcard assets-local/baked/audio/*.wav assets-local/baked/audio/*.json)
+$(GEN)/sfx.bin $(GEN)/sfx.s $(GEN)/sfx_data.h &: tools/cook_sfx.py tools/bake/audio/weapon_actions.py tools/bake/audio/engine_contract.py tools/bake/audio/xbox_sound.py $(wildcard assets-local/baked/audio/*.wav assets-local/baked/audio/*.json)
 	$(PY) -B tools/cook_sfx.py
 
 $(OBJ)/sfx.o: $(GEN)/sfx.s $(GEN)/sfx.bin | $(OBJ)

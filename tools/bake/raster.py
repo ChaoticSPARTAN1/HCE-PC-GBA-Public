@@ -150,13 +150,15 @@ def shade(rig, n, albedo, mat, view):
     return out
 
 
-def render(parts, camera, rig, frame=None, cull='back', lit=True, key_lookup=None):
+def render(parts, camera, rig, frame=None, cull='back', lit=True, key_lookup=None, source_surface=False):
     """Rasterize parts (dicts with vertices/triangles/material) into a Frame.
 
     vertices: (x,y,z, nx,ny,nz, u,v, ...) in world space. Material see materials.py.
     key_lookup: optional function(material) -> int team-key id written into frame.key.
     """
     frame = frame or Frame(camera.w, camera.h)
+    if source_surface:
+        frame.source_surface = bytearray(frame.w * frame.h)
     W, H = frame.w, frame.h
     R, G, B, A, Z = frame.r, frame.g, frame.b, frame.a, frame.z
     NX, NY, NZ, K = frame.nx, frame.ny, frame.nz, frame.key
@@ -205,17 +207,36 @@ def render(parts, camera, rig, frame=None, cull='back', lit=True, key_lookup=Non
                     b, c = c, b
                     pb, pc = pc, pb
                 count += _triangle(a, b, c, pa, pb, pc, W, H, R, G, B, A, Z, NX, NY, NZ, K, E, M, tex, blend, atest, tint,
-                                   rig, mat, view, do_light, key_id)
+                                   rig, mat, view, do_light, key_id, camera,
+                                   getattr(frame, 'source_surface', None))
     return frame, count
 
 
 REFLECT_GAIN = 0.8
 
 
-def _triangle(a, b, c, pa, pb, pc, W, H, R, G, B, A, Z, NX, NY, NZ, K, E, M, tex, blend, atest, tint, rig, mat, view, do_light, key_id):
+def _reflection_view(camera, x, y):
+    """Camera-to-surface direction for the actual perspective fragment."""
+    if camera is None:
+        raise ValueError('Perspective reflection needs its render camera')
+    return normalize(tuple(camera.forward[i] +
+                           camera.left[i] * (camera.cx - x - .5) / camera.focal +
+                           camera.up[i] * (camera.cy - y - .5) / camera.focal
+                           for i in range(3)))
+
+
+def _reflection_sample(cube, incident, normal):
+    projection = 2.0 * dot(incident, normal)
+    return cube.sample(tuple(incident[i] - projection * normal[i] for i in range(3)))
+
+
+def _triangle(a, b, c, pa, pb, pc, W, H, R, G, B, A, Z, NX, NY, NZ, K, E, M, tex, blend, atest, tint, rig, mat, view, do_light, key_id, camera=None, source_surface=None):
     ax, ay = pa; bx, by = pb; cx, cy = pc
     multi = mat.get('multi')
     reflect = mat.get('reflect')
+    reflect_cube = mat.get('reflect_cube')
+    perspective_reflection = mat.get('perspective_reflection', False)
+    reflect_gain = mat.get('reflection_gain', REFLECT_GAIN)
     illum = mat.get('illum')
     if reflect is not None:
         perp, par, env = reflect
@@ -285,6 +306,8 @@ def _triangle(a, b, c, pa, pb, pc, W, H, R, G, B, A, Z, NX, NY, NZ, K, E, M, tex
                             A[idx] = 1.0
                             Z[idx] = z
                             M[idx] = band
+                            if source_surface is not None:
+                                source_surface[idx] = 0
                             E[idx] = 0.0
                             K[idx] = 0
                             drawn += 1
@@ -315,22 +338,26 @@ def _triangle(a, b, c, pa, pb, pc, W, H, R, G, B, A, Z, NX, NY, NZ, K, E, M, tex
                             if multi is not None:
                                 mp = multi.px[(int(v * multi.h) % multi.h) * multi.w + (int(u * multi.w) % multi.w)]
                                 if reflect is not None and mp[0]:
-                                    facing = abs(nx * view[0] + ny * view[1] + nz * view[2])
-                                    k = mp[0] / 255.0 * 255.0 * REFLECT_GAIN
-                                    r += (par[0] + (perp[0] - par[0]) * facing) * env[0] * k
-                                    g += (par[1] + (perp[1] - par[1]) * facing) * env[1] * k
-                                    bb += (par[2] + (perp[2] - par[2]) * facing) * env[2] * k
+                                    rv = _reflection_view(camera, x, y) if perspective_reflection else view
+                                    facing = abs(nx * rv[0] + ny * rv[1] + nz * rv[2])
+                                    environment = _reflection_sample(reflect_cube, rv, (nx, ny, nz)) if reflect_cube is not None else env
+                                    k = mp[0] / 255.0 * 255.0 * reflect_gain
+                                    r += (par[0] + (perp[0] - par[0]) * facing) * environment[0] * k
+                                    g += (par[1] + (perp[1] - par[1]) * facing) * environment[1] * k
+                                    bb += (par[2] + (perp[2] - par[2]) * facing) * environment[2] * k
                                 if illum is not None and mp[1]:
                                     # multipurpose green = self-illumination mask (Xbox and PC orders agree)
                                     k = mp[1] / 255.0 * 255.0
                                     r += illum[0] * k; g += illum[1] * k; bb += illum[2] * k
                                     e = max(e, min(1.0, mp[1] / 255.0 * max(illum)))
                             elif reflect is not None:
-                                facing = abs(nx * view[0] + ny * view[1] + nz * view[2])
-                                k = 255.0 * REFLECT_GAIN * 0.5
-                                r += (par[0] + (perp[0] - par[0]) * facing) * env[0] * k
-                                g += (par[1] + (perp[1] - par[1]) * facing) * env[1] * k
-                                bb += (par[2] + (perp[2] - par[2]) * facing) * env[2] * k
+                                rv = _reflection_view(camera, x, y) if perspective_reflection else view
+                                facing = abs(nx * rv[0] + ny * rv[1] + nz * rv[2])
+                                environment = _reflection_sample(reflect_cube, rv, (nx, ny, nz)) if reflect_cube is not None else env
+                                k = 255.0 * reflect_gain * 0.5
+                                r += (par[0] + (perp[0] - par[0]) * facing) * environment[0] * k
+                                g += (par[1] + (perp[1] - par[1]) * facing) * environment[1] * k
+                                bb += (par[2] + (perp[2] - par[2]) * facing) * environment[2] * k
                             if r > 255: r = 255.0
                             if g > 255: g = 255.0
                             if bb > 255: bb = 255.0
@@ -370,6 +397,8 @@ def _triangle(a, b, c, pa, pb, pc, W, H, R, G, B, A, Z, NX, NY, NZ, K, E, M, tex
                                 G[idx] = g * alpha + G[idx] * (1 - alpha)
                                 B[idx] = bb * alpha + B[idx] * (1 - alpha)
                                 A[idx] = alpha + A[idx] * (1 - alpha)
+                            if source_surface is not None:
+                                source_surface[idx] = int(blend is None and mat.get('palette_anchor_surface', False))
                             drawn += 1
             w0 += dw0dx
             w1 += dw1dx

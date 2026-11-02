@@ -59,6 +59,7 @@ def require_baked_inputs(maps=()):
         'sprites/pickups.png': (384, 24), 'sprites/vehicle_fx.png': (128, 64),
         'sprites/effects2.png': (128, 48), 'sprites/powerups.png': (64, 16),
         'sprites/effects.png': (128, 64), 'sprites/powerups_glow.png': (192, 24),
+        'sprites/flame.png': (180, 108),
         'sprites/powerfx.png': (256, 144), 'sprites/impacts.png': (256, 288),
         'sprites/supercombine.png': (256, 48), 'sprites/decals.png': (256, 112),
         'sprites/soldier_seated.png': (768, 768),
@@ -77,7 +78,7 @@ def require_baked_inputs(maps=()):
     metadata = {}
     required_json = ('menu/layout.json', 'hud/hud.json', 'hud/font_small.json',
                      'hud/shield_colors.json', 'sprites/streaks.json',
-                     'sprites/powerfx.json', 'sprites/decals.json',
+                     'sprites/powerfx.json', 'sprites/decals.json', 'sprites/flame_source.json',
                      'sprites/impacts.json', 'sprites/soldier_seated.json',
                      'weapons/assault_rifle_screen.json')
     files = {}
@@ -137,6 +138,18 @@ def require_baked_inputs(maps=()):
                     for character, g in small['glyphs'].items() if character != ' ')):
                 raise ValueError('Small-font glyphs leave the baked image')
         files[relative] = {'sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'dimensions': list(size)}
+    import flame_source
+    flame_data, flame_meta = flame_source.load(BAKED)
+    files['sprites/flame_source.4bpp'] = {'sha256': hashlib.sha256(flame_data).hexdigest(),
+                                        'bytes': len(flame_data), 'schema': flame_meta['schema']}
+    if require_baked():
+        import viewmodel_color_contract
+        for weapon in ('plasma_pistol','needler'):
+            files.update(viewmodel_color_contract.validate(BAKED,weapon)['files'])
+        import plasma_rifle_flash_contract
+        files.update(plasma_rifle_flash_contract.validate(BAKED)['files'])
+        import world_pistol_flash_contract
+        files.update(world_pistol_flash_contract.validate(BAKED)['files'])
     return {'schema': 'hce-gba-required-art-inputs-v1', 'files': files}
 
 
@@ -435,6 +448,45 @@ def make_bank(images, limit=15):
     return colours
 
 
+def viewmodel_bank(images, name, has_meter):
+    """Protect verified actual-rendered source hues through the second quantizer."""
+    limit = 8 if has_meter else 12
+    path = BAKED / 'weapons' / (name + '_source.json')
+    meta = json.loads(path.read_text()) if path.is_file() else {}
+    if require_baked() and name in ('plasma_pistol','needler'):
+        import viewmodel_color_contract
+        viewmodel_color_contract.validate(BAKED,name)
+    if require_baked() and name == 'plasma_rifle':
+        import plasma_rifle_flash_contract
+        plasma_rifle_flash_contract.validate(BAKED)
+    rows = meta.get('source_color_anchors', [])
+    if not rows:
+        return list(TEAM_KEYS) + make_bank(images, limit=limit)
+    if name not in ('plasma_pistol', 'needler') or meta.get('color_palette_revision') != 'visible-source-material-colors-v1':
+        raise ValueError('Unknown first-person source color contract: ' + name)
+    source = find('weapons/' + name + '.png')
+    if source is None:
+        raise ValueError('Missing source color reference viewmodel: ' + name)
+    pixels = set(p[:3] for p in source.getdata() if p[3] and p[:3] not in TEAM_KEYS)
+    colors = []
+    for row in rows:
+        color = tuple(row.get('rgb', []))
+        if (len(color) != 3 or any(type(v) is not int or not 0 <= v <= 255 for v in color) or
+                color not in pixels or not row.get('eligible_source_pixels') or not row.get('shader')):
+            raise ValueError('First-person source hue is missing or substituted: ' + name)
+        if color not in colors:
+            colors.append(color)
+    if len(colors) > 2:
+        raise ValueError('Too many source viewmodel color representatives')
+    remainder = []
+    for image in images:
+        clean = image.copy()
+        clean.putdata([(0, 0, 0, 0) if p[:3] in colors else p for p in image.getdata()])
+        remainder.append(clean)
+    rest = make_bank(remainder, limit=limit - len(colors))
+    return list(TEAM_KEYS) + colors + [color for color in rest if color not in colors]
+
+
 def index_of(bank, rgb):
     best, bi = 1 << 30, 0
     for i, c in enumerate(bank):
@@ -680,6 +732,37 @@ def main():
                 best, bi = d, i
         cache[rgb] = bi
         return bi
+
+    # The real PC flipbook is consumed by gameplay, not just an offline preview.
+    # This strict loader rejects the old authored gradient-only flame cache.
+    import flame_source
+    flame_data, flame_meta = flame_source.load(BAKED)
+    flame_params, flame_palettes = flame_source.runtime_contract(flame_meta, nearest)
+    w.array('unsigned char', 'flame_frames', flame_data, 32)
+    w.array('unsigned short', 'flame_params', flame_params, 16)
+    w.array('unsigned char', 'flame_palettes', flame_palettes, 32)
+    flame_speeds, flame_rates, flame_drag = flame_source.motion_contract(flame_meta)
+    w.array('short', 'flame_visual_speed', flame_speeds, 2)
+    w.array('unsigned short', 'flame_emit_rate', flame_rates, 2)
+    w.array('unsigned short', 'flame_visual_drag', flame_drag, 24)
+    w.define('FLAME_STATE_FIELDS', 5)
+    flame_lod=flame_meta['runtime_visual_lod']
+    w.define('FLAME_FP_EMIT_DIV', flame_lod['first_person_emission_divisor'])
+    w.define('FLAME_WORLD_EMIT_DIV', flame_lod['world_emission_divisor'])
+    w.define('FLAME_FP_CAP', flame_lod['first_person_particle_cap'])
+    w.define('FLAME_WORLD_CAP', flame_lod['world_particle_cap_per_actor'])
+    nozzle = flame_meta['fp_nozzle']['position']
+    # Camera right/up/forward, minus the shared projectile launch offset.
+    w.array('short', 'flame_nozzle_offset',
+            [round(-nozzle[1] * 256), round(nozzle[2] * 256) + 20,
+             round(nozzle[0] * 256) - 40], 3)
+    w.define('FLAME_FRAME_SIZE', flame_source.SIZE)
+    w.define('FLAME_FRAME_COUNT', flame_source.FRAMES)
+    w.define('FLAME_FRAME_BYTES', flame_source.SIZE * flame_source.SIZE // 2)
+    report['flame_source'] = {'schema': flame_meta['schema'],
+                             'packed_sha256': flame_meta['packed_sha256'],
+                             'frames': flame_source.FRAMES, 'packed_bytes': len(flame_data),
+                             'limitations': flame_meta['limitations']}
 
     player_rows = RowDictionary()
     for name, im in world_sprite_images():
@@ -1167,11 +1250,18 @@ def main():
             clean = image.copy()
             clean.putdata([(0, 0, 0, 0) if px[:3] in TEAM_KEYS else px for px in image.getdata()])
             bank_images.append(clean)
-        bank = list(TEAM_KEYS) + make_bank(bank_images, limit=8 if has_meter else 12)
+        bank = viewmodel_bank(bank_images, name, has_meter)
         words, cells_xy = [], []
         fr_first, fr_count = [], []
         all_frames = frames + state_imgs
         for fi, f in enumerate(all_frames):
+            if (fi == 1 and name == 'flamethrower' and meters[0] is None and meters[1] is None
+                    and f.tobytes() == frames[0].tobytes()):
+                # The original jet is independent of the idle weapon pose.
+                # Reuse byte-identical cells; source flame frames stay separate.
+                fr_first.append(fr_first[0]); fr_count.append(fr_count[0])
+                report['flamethrower_idle_fire_cells_shared'] = True
+                continue
             if 7 <= fi < 11 and name != 'assault_rifle':
                 fr_first.append(fr_first[1]); fr_count.append(fr_count[1]); continue
             if 11 <= fi < len(frames) and name != 'shotgun':
@@ -1338,7 +1428,14 @@ def main():
     w.array('unsigned short', 'title_pal', [bgr555(c) for c in tpal])
     w.array('unsigned char', 'title_bitmap', tdata, 48)
     w.array('unsigned short', 'menu_pal', [bgr555(c) for c in mpal])
-    w.array('unsigned char', 'menu_bitmap', mdata, 48)
+    menu_raw = bytes(mdata)
+    menu_lz = gba_lz.compress(menu_raw)
+    if gba_lz.decompress(menu_lz) != menu_raw:
+        raise ValueError('Static menu LZ77 round trip failed')
+    w.array('unsigned char', 'menu_bitmap_lz', menu_lz, 48)
+    report['menu_background_storage'] = dict(codec='BIOS VRAM-safe LZ77',
+        raw_bytes=len(menu_raw), packed_bytes=len(menu_lz),
+        decoded_sha256=hashlib.sha256(menu_raw).hexdigest(), exact_round_trip=True)
     for (key, _), pdata in zip(cards, pcards):
         w.array('unsigned char', 'map_preview_' + key, pdata, 48)
 

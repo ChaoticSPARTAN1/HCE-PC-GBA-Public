@@ -141,6 +141,17 @@ def hold_allows(tip):
         return False, 'PUBLICATION-HOLD.json at the pushed tip is not valid JSON'
     if h.get('push_allowed') is not True:
         return False, 'the publication hold is active at the pushed tip'
+    if h.get('schema') == 'HCE-PUBLICATION-HOLD-2':
+        if (h.get('publication_policy') != 'owner-acknowledged-private-source-only' or
+                h.get('intended_visibility') != 'private' or
+                h.get('source_only') is not True or
+                h.get('game_assets_included') is not False or
+                h.get('owner_source_only_approval') is not True or
+                h.get('owner_acknowledged_unresolved_findings') is not True or
+                h.get('legal_authorization_cleared') is not False):
+            return False, 'private source-only owner acknowledgement is missing or inconsistent'
+        if h.get('technical_validation_complete') is not True:
+            return False, 'the reviewed technical validation is not complete'
     return True, ''
 
 

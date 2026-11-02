@@ -7,6 +7,7 @@ class RowDictionary:
         self.indices = {}
         self.data = bytearray()
         self.references = []
+        self.frames = {}
         self.header_bytes = 0
         self.raw_bytes = 0
         self.reference_bytes = 0
@@ -21,7 +22,7 @@ class RowDictionary:
                                    (pose * 96 + y) * width + (facing + 1) * 96]) for y in range(96)]
                 first = next((y for y, row in enumerate(rows) if any(row)), 96)
                 last = next((y + 1 for y in range(95, -1, -1) if any(rows[y])), first)
-                headers.extend([len(self.references), first | (last << 8)])
+                frame_refs = []
                 for row in rows[first:last]:
                     if row not in self.indices:
                         start = next((i for i, value in enumerate(row) if value), 96)
@@ -35,7 +36,12 @@ class RowDictionary:
                     decoded = bytes(start) + self.data[offset + 2:offset + 2 + end - start] + bytes(96 - end)
                     if decoded != row:
                         raise ValueError('Player row round-trip mismatch')
-                    self.references.append(offset)
+                    frame_refs.append(offset)
+                key = tuple(frame_refs)
+                if key not in self.frames:
+                    self.frames[key] = len(self.references)
+                    self.references.extend(frame_refs)
+                headers.extend([self.frames[key], first | (last << 8)])
                 if any(any(row) for row in rows[:first] + rows[last:]):
                     raise ValueError('Player frame margin round-trip mismatch')
         self.raw_bytes += len(data)

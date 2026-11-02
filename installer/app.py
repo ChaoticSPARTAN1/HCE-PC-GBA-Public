@@ -194,9 +194,10 @@ class App:
         sf = ttk.Frame(self.body)
         sf.pack(fill='x', pady=6)
         extra=[('prepare','Prepare retail PC converter inputs')] if self.report and self.report.get('normalization') else []
+        if self.s['stages'].get('bake',True):extra.append(('preflight','Check source vehicle metadata and combat bindings'))
         verification=[('verify','Compare against the tested build')] if self.s.get('reference_build') else []
         for k, label in extra + STAGE_LABELS + verification + [('sd', 'Copy to SD')]:
-            if k in ('prepare','verify'):
+            if k in ('prepare','preflight','verify'):
                 lbl=ttk.Label(sf,text='   '+label,style='Sub.TLabel');lbl.pack(anchor='w');self.step_labels[k]=(lbl,label)
                 continue
             if (k == 'sd' and not self.s.get('sd_copy')) or (k != 'sd' and not self.s['stages'].get(k)):
@@ -258,6 +259,9 @@ class App:
                 elif kind == 'progress':
                     self.bar.config(maximum=d['total'], value=d['done'])
                     self.status.config(text='%d of %d tool runs' % (d['done'], d['total']))
+                elif kind == 'activity':
+                    self.status.config(text='%s | %.0fs elapsed | last output %.0fs ago' %
+                                       (d['tool'], d['elapsed'], d['quiet']))
                 elif kind == 'step' and d['key'] in self.step_labels:
                     lbl, label = self.step_labels[d['key']]
                     lbl.config(text=('>  ' if d['state'] == 'running' else 'OK ') + label,

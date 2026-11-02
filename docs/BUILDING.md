@@ -93,3 +93,52 @@ python -B tools/mgba_harness.py smoke
 
 The emulator harness needs a separate mGBA installation. Emulator results do
 not establish hardware audio, frame rate or physical link-cable acceptance.
+
+## Installer reuse and preview limits
+
+The content preview has native correctness evidence, with disclosed cinematic
+performance of 2.5 FPS versus 3.6 FPS previously. Physical QA and the complete
+performance/AI pass are unfinished. It reuses earlier cooked map packages; a
+full current cold installer/world rebuild has not been accepted.
+
+Before expensive art work, the installer checks source vehicle metadata,
+regenerates that metadata locally, and derives the vehicle combat contracts.
+The vehicle pipeline reuses work only when source/tool dependencies, stage
+contracts and required output inventories match. Missing, changed or malformed
+checkpoints are cache misses; legacy stamps without inventories are not silently
+accepted. This preserves failures rather than substituting old output.
+
+Installer activity reports and cancellation handle the build's own children.
+Cache/activity unit tests and independent dependency/failure probes have passed;
+actual new cold/warm GUI behavior and full output/runtime acceptance remain
+separate. No cache optimisation result is an overall frame-rate claim.
+
+## Source player-bank and row-dictionary contracts
+
+World pistol fire is captured from its original world-camera emitter layers.
+The raw/display receipts bind source layers, registration, source alpha, armor
+masks and shared-bank conversion to a fresh source firing capture. The output
+verifier and strict art/bake checks reject the older mixed-camera approximation,
+even when cached hashes are made self-consistent.
+
+A fresh installer declares `fresh-source-histogram` palette selection. A scoped
+incremental operation can explicitly select `--only pistol
+--preserve-declared-bank`; it must retain audited colors and unchanged-sheet
+receipts. These distinct modes do not establish byte-identical cold and
+incremental artifacts. Do not silently inject a frozen palette or replace source
+renders to force a comparison pass.
+
+The shared row dictionary interns identical complete row-reference sequences
+losslessly. Row decoding, source pixel/alpha/profile-color identity and generated
+bounds remain acceptance checks. Its measured storage saving is an artifact
+comparison, not proof of runtime FPS or physical behavior.
+
+## Installer RAM workspace fix
+
+Navigation and far-cluster workspaces now share storage only across their
+separate simulation/render ownership phases. The storage-only change is tested
+with actual C ownership/poison cases covering all nineteen fresh navigation and
+cluster bounds. The older complete cold-GUI diagnostic was recovered using this
+fix and its unchanged prepared/build/output guards; this is not a claim of an
+untouched latest-source cold installation. Native and physical acceptance of
+the current content build remain separate.

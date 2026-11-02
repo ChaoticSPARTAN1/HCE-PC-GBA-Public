@@ -259,7 +259,7 @@ def apply_palette(image, pal, key_map=None):
     src = image.load()
     dst = out.load()
     cache = {}
-    # Reserved armor colors are identifiers, not available weapon/faceplate colors.
+    # Reserved armor colors are identifiers, not available weapon/visor colors.
     # An explicit mask must preserve exactly its source coverage after reduction.
     plain_pal = [c for c in pal if c not in TEAM_KEYS.values()] if key_map is not None else pal
     for y in range(h):

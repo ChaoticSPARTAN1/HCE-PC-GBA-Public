@@ -21,9 +21,13 @@ Microsoft owns the original game content. Microsoft's
 restrict reverse engineering used to access game assets. This project does not
 claim permission under those rules. Ownership of a game copy does not establish
 permission to extract, adapt or redistribute its content. Authorization for this
-installer and its derived local builds remains unresolved; publication is on
-hold pending owner review of these legal findings. Qualified legal review is
-recommended. The project is not endorsed by or affiliated with Microsoft.
+installer and its derived local builds remains unresolved. The owner has
+acknowledged these unresolved findings and authorized source-only distribution
+to these private repositories. This approval does not clear content permissions
+or authorize distributing game assets or generated ROMs. Technical validation
+and normal publication checks remain mandatory under PUBLICATION-HOLD.json.
+Qualified legal review is recommended. The project is not endorsed by or
+affiliated with Microsoft.
 <!-- legal-notice:end -->
 
 The source-code licence covers original project code only. It supplies no

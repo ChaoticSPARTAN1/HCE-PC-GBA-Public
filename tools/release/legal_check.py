@@ -52,7 +52,7 @@ STATEMENTS = {
     'Game Content Usage Rules statement': r'\brestrict reverse engineering used to access game assets\b',
     'no claimed permission under the rules': r'\bdoes not claim permission under those rules\b',
     'authorization unresolved': r'\bauthorization for this installer and its derived local builds remains unresolved\b',
-    'publication held for owner review': r'\bpublication is on hold pending owner review of these legal findings\b',
+    'publication decision recorded': r'\b(?:publication is on hold pending owner review of these legal findings|the owner has acknowledged these unresolved findings and authorized source-only distribution to these private repositories)\b',
     'not endorsed by or affiliated with Microsoft': r'\bnot endorsed by or affiliated with microsoft\b',
     'Game Content Usage Rules link': re.escape(GCUR_URL.lower()),
     'not affiliated with, endorsed or sponsored by the rights holders or Nintendo':
@@ -65,7 +65,7 @@ STATEMENTS = {
     'tools only read the user\'s files locally': r'\bthe tools only read your own files, locally\b',
 }
 README_NEEDS = list(STATEMENTS)
-NOTICE_NEEDS = ['Game Content Usage Rules statement', 'no claimed permission under the rules', 'authorization unresolved', 'publication held for owner review', 'not endorsed by or affiliated with Microsoft',
+NOTICE_NEEDS = ['Game Content Usage Rules statement', 'no claimed permission under the rules', 'authorization unresolved', 'publication decision recorded', 'not endorsed by or affiliated with Microsoft',
                 'Game Content Usage Rules link', 'not affiliated with, endorsed or sponsored by the rights holders or Nintendo',
                 'trademarks belong to their owners', 'no game files distributed', 'repository contains no game assets',
                 "assets come from the user's own copies, backed up by the user", "tools only read the user's files locally",
@@ -245,6 +245,16 @@ def check(root, git=False):
             elif h['push_allowed']:
                 warn('hold', 'publication hold is lifted (push_allowed true)')
             info['hold'] = 'active' if h.get('push_allowed') is False else 'lifted'
+            if h.get('schema') == 'HCE-PUBLICATION-HOLD-2':
+                if (h.get('publication_policy') != 'owner-acknowledged-private-source-only' or
+                        h.get('intended_visibility') != 'private' or h.get('source_only') is not True or
+                        h.get('game_assets_included') is not False or h.get('owner_source_only_approval') is not True or
+                        h.get('owner_acknowledged_unresolved_findings') is not True or
+                        h.get('legal_authorization_cleared') is not False):
+                    fail('hold', 'source-only owner acknowledgement must preserve the unresolved authorization finding')
+                info['legal_authorization'] = 'unresolved; owner acknowledged private source-only distribution'
+                if h.get('push_allowed') and h.get('technical_validation_complete') is not True:
+                    fail('hold', 'publication enabled before reviewed technical validation completed')
         except ValueError:
             fail('hold', 'PUBLICATION-HOLD.json is not valid JSON')
     hook = root / '.githooks' / 'pre-push'

@@ -57,7 +57,7 @@ enum { P_NONE, P_ROCKET, P_NEEDLE, P_PLASMA, P_FRAG, P_PNADE, P_PPBOLT, P_OVERCH
        P_VBOLT, P_TBOLT, P_SHELL, P_VFUELROD, P_MORTAR };   // vehicle weapons
 enum { FX_EXPLODE, FX_SPARK, FX_SHIELD, FX_SMOKE, FX_FREXPLODE, FX_PELLET, FX_FRAGEXP, FX_PNADEEXP, FX_COLUMN, FX_CLODS, FX_SUPER,
        FX_MORTAR_CHARGE,FX_MORTAR_SMOKE,FX_MORTAR_TRAIL,FX_MORTAR_BLAST,FX_MORTAR_RING,
-       FX_IMP = 16, FX_VEHICLE_FLASH = 128 };            // FX_IMP + IM_*: impacts.png; vehicle flash is a source attachment
+       FX_IMP = 16, FX_VEHICLE_FLASH = 128, FX_FLAME_FP, FX_FLAME_WORLD }; // source attachment visuals
 EWRAM_BSS static u8 stuck_flash;             // render-only: blue screen-edge flash after this console's player is stuck
 // Pickup kinds: weapons are their W_ id (tools/cook_art.py PICKUP_KINDS), then these.
 enum { K_FRAG = NUM_W, K_PLASMA_NADE, K_HEALTH, K_OVERSHIELD, K_CAMO };
@@ -248,6 +248,28 @@ static void actor_sound(const Actor *a, int ev, int prio) { if (ev >= 0) sfx_eve
 // A baked event, or its stand-in while that sample is not baked yet (length 0).
 static int ev_or(int ev, int alt) { (void)alt; return ev >= 0 && ev < SFX_EVENTS && sfx_len[ev] ? ev : -1; }
 static int weapon_reload_ev(int w) { return ev_or(wdefs[w].reload_ev, wdefs[w].reload_alt); }
+static int weapon_action_ev(const Actor *a, int action) {
+    int w = a->weapon[a->cur];
+    return w < NUM_W ? weapon_action_sfx[w][action] : -1;
+}
+static void weapon_action_cancel(const Actor *a) {
+    u8 owner = (u8)(a - act + 1);
+    audio_stop_owner_event(owner, weapon_action_ev(a, 0));
+    audio_stop_owner_event(owner, weapon_action_ev(a, 1));
+}
+static void weapon_ready_sound(const Actor *a) {
+    if (!LOCAL(a)) return;
+    int event = weapon_action_ev(a, 0);
+    if (event < 0) return;   // an empty source animation slot stays silent
+    u8 owner = (u8)(a - act + 1);
+    audio_stop_owner_event(owner, event);
+    sfx_event_owner(event, 0, 2, owner);
+}
+static void weapon_melee_sound(const Actor *a) {
+    weapon_action_cancel(a);
+    int event = weapon_action_ev(a, 1);
+    if (event >= 0) sfx_event_owner(event, player_dist8(x8(a), y8(a), z8(a)), 2, (u8)(a - act + 1));
+}
 // Only reload one-shots carry an actor owner. Cancelling one must not cut off
 // another player's reload, a weapon report or an engine loop.
 static void actor_reload_sound(const Actor *a, int ev, int prio) {
@@ -491,6 +513,7 @@ static void give_loadout(Actor *a) {
 }
 
 static void spawn_actor(Actor *a) {
+    weapon_action_cancel(a);
     cancel_reload(a);
     int best = 0; s32 bestd = -1;
     for (int k = 0; k < 12; k++) {
@@ -552,6 +575,7 @@ static void feed_push(int killer, int victim, int icon, int head) {
 
 EWRAM_BSS static s8 death_icon;                   // kill-feed icon for an attacker-less death other than a fall (telefrag)
 static void kill_actor(Actor *v, int attacker) {
+    weapon_action_cancel(v);
     cancel_reload(v);
     if (!v->alive) return;
     veh_unseat(v);
@@ -1027,6 +1051,7 @@ static int begin_reload(Actor *a) {
     const WeaponDef *d = &wdefs[w];
     if (d->energy || d->reload == 0 || a->reserve[a->cur] <= 0 || a->mag[a->cur] >= d->mag) return 0;
     a->reload = w == W_SHOTGUN ? SHOTGUN_RELOAD_ENTER_TICKS : d->reload;
+    weapon_action_cancel(a);
     if (w == W_SHOTGUN) reload_visual_enter(a);
     a->zoom = 0; a->charge = 0; a->fire_anim = 0;
     actor_reload_sound(a, weapon_reload_ev(w), 2);
@@ -1072,14 +1097,16 @@ static int do_melee(Actor *a, int force) {
                 dmg_src(x8(a), y8(a) + 130, z8(a), DK_MELEE);
                 if (LOCAL(a)) rumble_pulse(3);
                 int mw = a->weapon[a->cur] < NUM_W ? a->weapon[a->cur] : W_AR;
+                int hit_material = v->shield > 0 || v->overshield > 0;
+                weapon_melee_sound(a);
                 damage(v, a - act, (back > -6000 && back < 6000) ? 400 : tune_melee[mw], 4, 4, 0);
                 a->cooldown = 18; a->fire_anim = 6; melee_visual(a); camo_break(a, 256);
-                actor_sound(a, EV_MELEE_HIT, 2);
+                actor_sound(a, weapon_melee_hit_sfx[hit_material], 2);
                 return 1;
             }
         }
     }
-    if (force) { a->cooldown = 18; a->fire_anim = 6; melee_visual(a); camo_break(a, 256); sfx(SFX_MELEE, player_dist8(x8(a), y8(a), z8(a))); }
+    if (force) { a->cooldown = 18; a->fire_anim = 6; melee_visual(a); camo_break(a, 256); weapon_melee_sound(a); }
     return 0;
 }
 
@@ -1103,6 +1130,7 @@ static void try_fire(Actor *a, int hit, int held, int smart) {
         return;
     }
     a->mag[a->cur] -= a->mag[a->cur] < d->cost ? a->mag[a->cur] : d->cost;
+    weapon_action_cancel(a);
     {   // tag rate of fire: ticks per round in Q4 (pistol 8.57: the cap), spun up from slow to fast (needler, plasma rifle)
         const u16 *rq = tune_rate_q4[w];
         u32 q = rq[0] - (((rq[0] - rq[1]) * a->spin) >> 8) + a->rof_frac;
@@ -1121,7 +1149,7 @@ static void try_fire(Actor *a, int hit, int held, int smart) {
     if (LOCAL(a)) rumble_pulse(fire_rumble[w]);
     if (w == W_FLAME) {                       // start burst once per stream; the loop itself is local-only (flame_loops)
         a->flaming = 3;
-        if (a->charge == 0) sfx_event(EV_FLAME_START, pd, 2);
+        // fire_ft has no start track; light_ft is the separate pilot flame.
         a->charge = 1;                        // flamethrower: "stream running" marker, cleared on release
     } else if (d->fire_ev >= 0) sfx_event(ev_or(d->fire_ev, d->fire_alt), pd, pd < 256 ? 3 : 1);
     else sfx(d->sfx, pd);
@@ -1406,6 +1434,7 @@ static int near_weapon_pickup(Actor *a) {
 }
 
 static void take_weapon(Actor *a, Pickup *p) {
+    weapon_action_cancel(a);
     cancel_reload(a);
     int slot = a->weapon[1] == W_NONE ? 1 : a->cur;
     if (a->weapon[slot] != W_NONE && slot == a->cur) drop_weapon(a);
@@ -1419,12 +1448,14 @@ static void take_weapon(Actor *a, Pickup *p) {
         message("PICKED UP ", d->name);
         int ev = p->kind == W_SHOTGUN ? EV_PICKUP_SHOTGUN : p->kind == W_FUELROD ? EV_PICKUP_FUEL_ROD : -1;
         if (ev >= 0 && sfx_len[ev]) sfx_event(ev, 0, 3); else sfx(SFX_PICKUP, 0);
+        weapon_ready_sound(a);
     }
 }
 
 // Explicit local sandbox action: replace only the equipped slot, using the
 // source spawn load. It does not drop a new pickup or replenish the other gun.
 static void sandbox_cycle_weapon(Actor *a, int direction) {
+    weapon_action_cancel(a);
     cancel_reload(a);
     int slot = a->cur, w = a->weapon[slot];
     if (w >= NUM_W) w = direction < 0 ? 0 : NUM_W - 1;
@@ -1435,7 +1466,8 @@ static void sandbox_cycle_weapon(Actor *a, int direction) {
     a->cooldown = 12; a->fire_anim = 0;
     a->heat[slot] = 0; a->overheat = 0; a->charge = 0; a->zoom = 0;
     a->bloom = a->spin = a->rof_frac = 0;
-    if (LOCAL(a)) { message("SANDBOX: ", d->name); sfx_event(EV_WEAPON_READY, 0, 2); }
+    if (LOCAL(a)) message("SANDBOX: ", d->name);
+    weapon_ready_sound(a);
 }
 
 static void update_pickups(void) {
@@ -1770,6 +1802,60 @@ static int tick_vehicle_fx(Fx *f) {
     if (x<-32768 || x>32767 || y<-32768 || y>32767 || z<-32768 || z>32767) {f->active=0;return 1;}
     f->x=x;f->y=y;f->z=z;
     if (++f->timer>=params[2]) f->active=0;
+    return 1;
+}
+
+static int flame_state(int system,int age) {
+    const u16 *p=&flame_params[system*6*FLAME_STATE_FIELDS];int state=0;
+    while (state<5 && age>=p[state*FLAME_STATE_FIELDS]) state++;
+    return state;
+}
+
+// Visual-only source particles. Their full state lifetime is independent of
+// damaging projectiles, ammo and lockstep RNG. Count LOD fits the existing pool:
+// local primary 1/8 source emissions (max8), world primary 1/64 (max2/actor).
+static void emit_flame_fx(void) {
+    for (int owner=0;owner<nact;owner++) {
+        const Actor *a=&act[owner];
+        if (!a->alive || !a->flaming || !a->charge || a->weapon[a->cur]!=W_FLAME) continue;
+        int system=owner==local_player ? 0 : 1,divisor=system ? FLAME_WORLD_EMIT_DIV : FLAME_FP_EMIT_DIV;
+        u32 rate=flame_emit_rate[system],denominator=30*divisor;
+        if (tick*rate/denominator==(tick-1)*rate/denominator) continue;
+        int count=0;
+        for (int i=0;i<MAX_FX;i++) if (fx[i].active &&
+            (fx[i].type==FX_FLAME_FP || fx[i].type==FX_FLAME_WORLD) && fx[i].frame==owner) count++;
+        if (count>=(system ? FLAME_WORLD_CAP : FLAME_FP_CAP)) continue;
+        s32 sn=fsin(a->yaw),cs=fcos(a->yaw),sp=fsin(a->pitch),cp=fcos(a->pitch);
+        s32 right=system ? 0 : flame_nozzle_offset[0];
+        s32 up=system ? -20 : flame_nozzle_offset[1]-20;
+        s32 forward=system ? 40 : flame_nozzle_offset[2]+40;
+        s32 front=(forward*cp-up*sp)>>14,vertical=(forward*sp+up*cp)>>14;
+        V3 eye={x8(a),y8(a)+EYE8,z8(a)};
+        V3 nozzle={eye.x+((sn*front+cs*right)>>14),eye.y+vertical,
+                   eye.z+((cs*front-sn*right)>>14)},hit,normal;
+        if (col_ray(&eye,&nozzle,&hit,&normal)) continue;
+        Fx *f=spawn_fx(nozzle.x,nozzle.y,nozzle.z,system ? FX_FLAME_WORLD : FX_FLAME_FP);
+        if (!f) continue;
+        s32 speed=flame_visual_speed[system],horizontal=(speed*cp)>>14;
+        f->vx=(horizontal*sn)>>14;f->vy=(speed*sp)>>14;f->vz=(horizontal*cs)>>14;
+        f->frame=owner;
+    }
+}
+
+static int tick_flame_fx(Fx *f) {
+    if (f->type!=FX_FLAME_FP && f->type!=FX_FLAME_WORLD) return 0;
+    int system=f->type==FX_FLAME_WORLD,state=flame_state(system,f->timer);
+    int medium=in_water(f->x,f->y,f->z);
+    // All selected source point-physics states explicitly disable gravity.
+    s32 keep=65536-flame_visual_drag[(system*6+state)*2+(medium ? 1 : 0)];
+    f->vx=(f->vx*keep)>>16;f->vy=(f->vy*keep)>>16;f->vz=(f->vz*keep)>>16;
+    V3 from={f->x,f->y,f->z},to={f->x+f->vx/16,f->y+f->vy/16,f->z+f->vz/16},hit,normal;
+    // Both primary source systems die on structure contact. This is visual
+    // point collision; the independent damage projectile remains unchanged.
+    if (col_ray(&from,&to,&hit,&normal) || to.x<-32768 || to.x>32767 ||
+        to.y<-32768 || to.y>32767 || to.z<-32768 || to.z>32767) {f->active=0;return 1;}
+    f->x=to.x;f->y=to.y;f->z=to.z;
+    if (++f->timer>=flame_params[(system*6+5)*FLAME_STATE_FIELDS]) f->active=0;
     return 1;
 }
 
@@ -2477,10 +2563,11 @@ static void actor_tick(Actor *a, const Cmd *c) {
         c = &pcmd;
     }
     if (c->swap && a->weapon[1] != W_NONE) {
+        weapon_action_cancel(a);
         cancel_reload(a);
         a->cur ^= 1; a->cooldown = 12; a->zoom = 0; a->charge = 0; a->bloom = a->spin = 0;
         if (a->overheat) { a->overheat = 0; a->heat[a->cur ^ 1] = 99; }   // the vent finishes in the holster
-        if (LOCAL(a)) sfx_event(EV_WEAPON_READY, 0, 2);
+        weapon_ready_sound(a);
     }
     if (c->melee && a->cooldown == 0) { do_melee(a, 1); a->zoom = 0; }
     if (c->reload) begin_reload(a);
@@ -2540,7 +2627,12 @@ EWRAM_BSS static u16 nav_prev[MAP_MAX_NAV_NODES];
 EWRAM_BSS static u32 nav_done[(MAP_MAX_NAV_NODES + 31) / 32];   // bitset (EWRAM budget: was a byte per node)
 // Also col_slide's candidate list (collide.arm.c): plan_path never runs inside col_slide, nor col_slide inside
 // plan_path's search loop, so the two scratch arrays share storage (EWRAM budget).
-EWRAM_BSS u16 nav_open[MAP_MAX_NAV_NODES] __attribute__((aligned(4)));
+// Simulation/path search and rendering run sequentially. Keep the shared
+// collision candidates/open list alive only until simulation returns; far
+// clusters are rebuilt and consumed within render_end before the next tick.
+#define NAV_RENDER_SCRATCH_COUNT ((MAP_MAX_NAV_NODES > MAP_MAX_CLUSTERS) ? MAP_MAX_NAV_NODES : MAP_MAX_CLUSTERS)
+EWRAM_BSS u16 nav_open[NAV_RENDER_SCRATCH_COUNT] __attribute__((aligned(4)));
+extern u16 far_clus[NAV_RENDER_SCRATCH_COUNT] __attribute__((alias("nav_open")));
 // Edge costs (length >> 4, + 1, at most 255) are cooked per map (tools/pack_maps.py).
 #define nav_ecost (map_cur.nav_ecost)
 static u8 map_style_for = 0xFF;                     // map whose streak colours are loaded
@@ -3394,8 +3486,10 @@ static void match_init(void) {
     if (rep_mode == 2) setup.map = rep_info.map;   // replay: the recorded map
     if (lockstep) setup.map = link_match.map;
     if (setup.map >= MAP_COUNT) setup.map = 0;
-    if (setup.map != map_id || map_style_for != setup.map) {
-        if (setup.map != map_id) map_select(setup.map);
+    // Menus borrow the renderer's texture storage for their static background.
+    // Rebuild it on every match entry, including a rematch on the same map.
+    map_select(setup.map);
+    if (map_style_for != setup.map) {
         map_style_for = setup.map;
         for (int i = 0; i < STREAK_TYPES * STREAK_REC; i++)   // colours 0-8 of each record (0 = none stays 0)
             map_streak_style[i] = (i % STREAK_REC) <= 8 ? map_cur.spr_remap[streak_style[i]] : streak_style[i];
@@ -3565,7 +3659,8 @@ static void sim_tick(void) {
     update_pickups();
     if (!det) dbg_hooks();
     tick_decals();
-    for (int i = 0; i < MAX_FX; i++) if (fx[i].active && !tick_vehicle_fx(&fx[i]) && ++fx[i].timer >= (fx[i].type >= FX_IMP ? impact_seq[(fx[i].type - FX_IMP) * 4 + 3] >> 8 : 2)) {
+    emit_flame_fx();
+    for (int i = 0; i < MAX_FX; i++) if (fx[i].active && !tick_flame_fx(&fx[i]) && !tick_vehicle_fx(&fx[i]) && ++fx[i].timer >= (fx[i].type >= FX_IMP ? impact_seq[(fx[i].type - FX_IMP) * 4 + 3] >> 8 : 2)) {
         fx[i].timer = 0;
         int ft = fx[i].type;
         if (ft >= FX_IMP) { if (++fx[i].frame >= (impact_seq[(ft - FX_IMP) * 4 + 3] & 0xFF)) fx[i].active = 0; continue; }
@@ -3661,7 +3756,28 @@ static s32 mortar_previous8(s32 position,s32 velocity,s32 gravity,int ticks) {
     return (position-velocity*ticks-gravity*ticks*ticks/2)>>4;
 }
 
+static void draw_flame_fx(const Fx *f) {
+    int system=f->type==FX_FLAME_WORLD,state=flame_state(system,f->timer);
+    const u16 *p=&flame_params[(system*6+state)*FLAME_STATE_FIELDS];
+    const u16 *next=state<5 ? p+FLAME_STATE_FIELDS : p;
+    int start=state ? p[-FLAME_STATE_FIELDS] : 0,transition=p[0]-start-p[4];
+    int blend=transition>0 ? ((int)f->timer-start-p[4])*16/transition : 0;
+    if (blend<0) blend=0;
+    if (blend>16) blend=16;
+    int size=p[1]+((int)next[1]-p[1])*blend/16;
+    int alpha=p[3]+((int)next[3]-p[3])*blend/16;
+    int rate=p[2]+((int)next[2]-p[2])*blend/16;
+    int frame=((u32)tick*rate/(30*256))%FLAME_FRAME_COUNT;
+    if (!alpha) return;
+    Billboard flame={flame_frames+frame*FLAME_FRAME_BYTES,
+                     FLAME_FRAME_SIZE,FLAME_FRAME_SIZE,FLAME_FRAME_SIZE,blend,0,
+                     f->x,f->y-size/2,f->z,size,size,0,130,alpha,
+                     &flame_palettes[(system*6+state)*16],0};
+    render_billboard(&flame);
+}
+
 static void draw_projectile_streak(const Proj *q) {
+    if (q->type==P_FLAME) return; // source visual emitter owns the flame, not its damage slot
     if (q->type==P_MORTAR) {
         // The source charge particle is the blue-white plasma core. Its
         // emitter inherits projectile motion; retain a peak plate at the head
@@ -3962,7 +4078,6 @@ static void draw_world(void) {
             Proj *q = &proj[i];
             if (q->type == P_NONE || q->type == P_FRAG || q->type == P_PNADE || (q->type == P_FLAME) != pass) continue;
             if (q->type == P_NEEDLE && q->bounces == 1 && q->target == local_player) continue;
-            if (q->type == P_FLAME && q->owner == local_player && FLAME_LIFE - q->life < 5) continue;   // our own nozzle burst would fill the view
             draw_projectile_streak(q);
         }
         if (!pass) draw_tracers();
@@ -3990,6 +4105,7 @@ static void draw_world(void) {
     for (int i = 0; i < MAX_FX; i++) {
         Fx *f = &fx[i];
         if (!f->active) continue;
+        if (f->type==FX_FLAME_FP || f->type==FX_FLAME_WORLD) {draw_flame_fx(f);continue;}
         if (f->type==FX_MORTAR_BLAST && f->timer<vehicle_flare_params[2]) {
             int cell=vehicle_flare_params[0]+f->timer*vehicle_flare_params[1]/vehicle_flare_params[2];
             s32 size=vehicle_flare_params[3]*2;
@@ -4694,7 +4810,7 @@ void match_run(void) {
 static void results_screen(void) {
     video_init_menu(menu_pal);         // also resets BG2Y: the match may have left it on row 80
     u16 *pg = (u16 *)VRAM;
-    for (int k = 0; k < 8; k++) dma3_copy32(pg + k * 2400, menu_bitmap + k * 4800, 1200);   // chunks: link IRQs stay timely
+    menu_background(pg);   // foreground decode: link/audio IRQs stay timely
     REG_DISPCNT &= ~DCNT_PAGE;
     int order[4] = { 0, 1, 2, 3 };
     for (int i = 0; i < nact; i++) for (int j = i + 1; j < nact; j++)

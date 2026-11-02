@@ -1,4 +1,4 @@
-"""AR flash emitters resolved from the owned firing effect, including its rays."""
+"""Muzzle emitters resolved from owned firing effects and camera applicability."""
 import struct
 
 import halo
@@ -9,7 +9,7 @@ _CACHE = {}
 def source_layers(cache, first_person, variant=0, stem='assault rifle'):
     key = cache.name, first_person, variant, stem
     if key in _CACHE: return _CACHE[key]
-    if stem not in ('assault rifle', 'pistol'):raise ValueError('Unsupported source flash recipe: '+stem)
+    if stem not in ('assault rifle', 'pistol', 'plasma rifle'):raise ValueError('Unsupported source flash recipe: '+stem)
     weapon = cache.tag('weap', 'weapons\\'+stem+'\\'+stem)
     trigger = cache.block(weapon.address + cache.fields('Weapon')['triggers'], 'WeaponTrigger', 8)[0]
     firing = cache.block(trigger + cache.fields('WeaponTrigger')['firing effects'], 'WeaponTriggerFiringEffect', 16)[0]
@@ -19,7 +19,8 @@ def source_layers(cache, first_person, variant=0, stem='assault rifle'):
     for event in cache.block(effect.address + cache.fields('Effect')['events'], 'EffectEvent', 32):
         for row in cache.block(event + cache.fields('EffectEvent')['particles'], 'EffectParticle', 128):
             particle = cache.dependency(row + ef['particle type'])
-            prefix='flash h ar' if stem=='assault rifle' else 'flash h pistol'
+            prefix={'assault rifle':'flash h ar', 'pistol':'flash h pistol',
+                    'plasma rifle':'flash c generic'}[stem]
             if not particle or not particle.name.rsplit('\\', 1)[-1].startswith(prefix): continue
             rd = lambda field, fmt: struct.unpack(fmt, cache.read(row + ef[field], struct.calcsize(fmt)))
             create = rd('create', '<H')[0]
@@ -40,6 +41,7 @@ def source_layers(cache, first_person, variant=0, stem='assault rifle'):
                          direction=rd('relative direction vector','<3f'),
                          camera_mode=create)
             layers.append(layer)
-    if len(layers) < (7 if stem=='assault rifle' else 3): raise ValueError('Source flash ray/center emitters missing: '+stem)
+    minimum={'assault rifle':7, 'pistol':3, 'plasma rifle':5}[stem]
+    if len(layers) < minimum: raise ValueError('Source flash ray/center emitters missing: '+stem)
     _CACHE[key] = layers
     return layers

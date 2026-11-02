@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'tools/bake/audio'))
 import xbox_sound
 import engine_contract
+import weapon_actions
 AUDIO = ROOT / 'assets-local' / 'baked' / 'audio'
 OUT = ROOT / 'build' / 'gen'
 EVENTS = ['fire_pistol', 'fire_assault_rifle', 'fire_sniper_rifle', 'fire_rocket_launcher', 'fire_needler', 'fire_plasma_rifle',
@@ -135,6 +136,7 @@ def main():
         sys.exit('No source-derived audio manifest: run the installer audio stage')
     if manifest.get('decoder_revision') != xbox_sound.DECODER_REVISION:
         sys.exit('Stale Xbox ADPCM decode: regenerate the complete source audio set')
+    source_bindings = json.loads((AUDIO / 'bindings.json').read_text())
     for name in entries:
         if name not in EVENTS:
             EVENTS.append(name)
@@ -185,7 +187,8 @@ def main():
             blob += bytes((-len(blob)) % 4)
         starts.append(shared[data]); lens.append(len(data))
         records[name] = {'samples': len(data), 'offset': shared[data], 'source_tag': e.get('source_tag') if isinstance(e, dict) else None}
-    (OUT / 'sfx_report.json').write_text(json.dumps({'events': records, 'missing_required': missing, 'unique_payloads': len(shared), 'synthesized_fallbacks': False}, indent=2) + '\n')
+    (OUT / 'sfx_report.json').write_text(json.dumps({'events': records, 'missing_required': missing, 'unique_payloads': len(shared), 'synthesized_fallbacks': False,
+        'weapon_actions': source_bindings.get('weapon_actions', {})}, indent=2) + '\n')
     if missing:
         sys.exit('Required source audio missing/excluded: ' + ', '.join(missing))
     blob += bytes(256)
@@ -204,7 +207,7 @@ def main():
     h.append('static const unsigned char sfx_perm_count[%d] = {%s};' % (len(EVENTS), ','.join(map(str, perm_count))))
     h.append('static const unsigned char sfx_perm_events[%d] = {%s};' % (max(1, len(perm_events)), ','.join(map(str, perm_events or [0]))))
     h += ['#define EV_LOOP_%s 1' % n.upper() for n in LOOPS]
-    bindings = json.loads((AUDIO / 'bindings.json').read_text())['vehicles']
+    bindings = source_bindings['vehicles']
     engine_rows = []
     engine_modifiers = []
     for key in ('warthog', 'ghost', 'scorpion', 'banshee', 'rwarthog', 'turret', 'warthog', 'wraith'):
@@ -230,6 +233,7 @@ def main():
         '{%s}' % ','.join('{%s}' % ','.join(map(str, engine_rows[t * 8 + s * 4:t * 8 + s * 4 + 4])) for s in range(2)) for t in range(8)))
     h.append('static const short vehicle_engine_scale[8][2][7] = {%s}; // source input, start/loop/end pitch endpoints Q12; gains unity' % ','.join(
         '{%s}' % ','.join('{%s}' % ','.join(map(str, engine_modifiers[t * 2 + s])) for s in range(2)) for t in range(8)))
+    h += weapon_actions.header(source_bindings.get('weapon_actions', {}), EVENTS)
     h += ambient_header()
     (OUT / 'sfx_data.h').write_text('\n'.join(h) + '\n')
     print('sfx: %d of %d events, %d bytes' % (found, len(EVENTS), len(blob)))

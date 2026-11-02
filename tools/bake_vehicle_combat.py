@@ -4,6 +4,7 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT/'tools/bake'),str(ROOT/'tools/bake/vehicle_pipeline')]
 import halo,sources,pc_source
+from source_vehicle_metadata import validate_metadata
 
 def sha(path):
     with Path(path).open('rb') as stream:return hashlib.file_digest(stream,'sha256').hexdigest()
@@ -14,6 +15,8 @@ def floats(c,address,kind,name,count=1):
     return list(values) if count>1 else values[0]
 
 def main():
+    metadata_path=sources.OUT/'vehicles/vehicles.json'
+    metadata=validate_metadata(json.loads(metadata_path.read_text()))['vehicles']
     reader=pc_source.Reader();pc=reader.c;xbox=halo.Cache('bloodgulch')
     paths=[sources.PC_CAMPAIGN_MAPS/'a50.map',sources.cache_path('bloodgulch')]
     before={str(path):sha(path) for path in paths}
@@ -46,8 +49,6 @@ def main():
     if len(events)!=1:raise ValueError('Unexpected mortar attachment effect events')
     w['particle_interval']=floats(pc,events[0],'EffectEvent','duration bounds',2)
     vehicle=pc.tag('vehi',pc_source.VEHI);model=pc.dependency(vehicle.address+pc.fields('Vehicle')['model'])
-    metadata_path=sources.OUT/'vehicles/vehicles.json'
-    metadata=json.loads(metadata_path.read_text())['vehicles']
     ai_radii=[round(metadata[key]['vehicle']['ai_destination_radius']*256) for key in
               ('warthog','ghost','scorpion','banshee','rwarthog','turret','warthog_mp')]
     ai_radii.append(round(floats(pc,vehicle.address,'Vehicle','ai destination radius')*256))

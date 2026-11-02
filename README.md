@@ -13,9 +13,21 @@ computer from your own game copies.
 
 ## Status
 
-Development preview. All 19 multiplayer maps build into one ROM, with bots and
-link play, and run in the mGBA emulator. Hardware acceptance is still open, and
-not every feature is complete yet.
+Build026 content preview with the installer RAM fix. The required native correctness gates
+passed for the measured content-preview tests. Physical hardware QA, complete
+FPS/AI work and a full current cold installation remain open. In the matched
+cinematic vehicle scene, measured performance is 2.5 FPS versus 3.6 FPS in the
+earlier 025 build; this is a disclosed regression, not a speedup claim.
+
+The preview includes all 19 maps by reusing earlier cooked map packages. It
+does not establish a fresh complete world recook. Vehicle tier fallback uses
+the existing selection policy; this is not a claim that every tier or every
+part/disfigurement diagnostic passes.
+
+Only source/tools/notices are prepared here. The owner has approved reviewed
+source-only distribution to the existing private repositories with unresolved
+content-authorization findings recorded. This is not legal clearance. Technical
+validation and all normal source/privacy/publication checks remain mandatory.
 
 ## What you need
 
@@ -79,9 +91,13 @@ Microsoft owns the original game content. Microsoft's
 restrict reverse engineering used to access game assets. This project does not
 claim permission under those rules. Ownership of a game copy does not establish
 permission to extract, adapt or redistribute its content. Authorization for this
-installer and its derived local builds remains unresolved; publication is on
-hold pending owner review of these legal findings. Qualified legal review is
-recommended. The project is not endorsed by or affiliated with Microsoft.
+installer and its derived local builds remains unresolved. The owner has
+acknowledged these unresolved findings and authorized source-only distribution
+to these private repositories. This approval does not clear content permissions
+or authorize distributing game assets or generated ROMs. Technical validation
+and normal publication checks remain mandatory under PUBLICATION-HOLD.json.
+Qualified legal review is recommended. The project is not endorsed by or
+affiliated with Microsoft.
 <!-- legal-notice:end -->
 
 No game files are distributed with this project. The source-code licence

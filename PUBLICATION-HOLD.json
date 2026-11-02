@@ -1,19 +1,25 @@
 {
-  "schema": "HCE-PUBLICATION-HOLD-1",
+  "schema": "HCE-PUBLICATION-HOLD-2",
   "project": "HCE+PC GBA",
   "repository": "HCE-PC-GBA-Public",
-  "recorded_utc": "2026-11-02T18:36:52+00:00",
+  "recorded_utc": "2026-11-02T22:14:53+00:00",
   "push_allowed": false,
   "source_pushed": false,
   "remote_created": false,
   "intended_visibility": "private",
-  "reason": "Submission is on hold at the owner request. Extraction and derived-build authorization remains unresolved; owner review of the legal findings and explicit submission approval are pending.",
+  "preparation_label": "026-content-installer-ramfix",
+  "reason": "Owner explicitly approved publication of the reviewed source only to both existing private repositories with unresolved content-authorization findings recorded. Technical validation is still pending; no game assets or ROMs are authorized.",
   "lift_requires": [
-    "owner review of unresolved legal findings and explicit submission approval",
-    "owner approval of the licence and notices",
-    "security_scan.py and legal_check.py pass on the committed tree",
-    "tools/check_no_ip.py passes",
-    "history_guard.py passes on every commit in the pushed range",
-    "owner sets push_allowed to true in a reviewed commit"
-  ]
+    "explicit owner source-only approval and acknowledgement of unresolved findings",
+    "reviewed technical validation complete",
+    "security/privacy/no-IP/notice and full-history checks pass on the exact commits",
+    "push_allowed enabled in a reviewed commit; normal hooks remain mandatory"
+  ],
+  "publication_policy": "owner-acknowledged-private-source-only",
+  "source_only": true,
+  "game_assets_included": false,
+  "owner_source_only_approval": true,
+  "owner_acknowledged_unresolved_findings": true,
+  "legal_authorization_cleared": false,
+  "technical_validation_complete": false
 }

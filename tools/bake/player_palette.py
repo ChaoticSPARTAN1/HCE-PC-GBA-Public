@@ -1,5 +1,5 @@
 """A shared source-derived player palette for stable color and row sharing."""
-import json
+import hashlib,json
 
 from PIL import Image
 
@@ -29,7 +29,9 @@ def main():
         quant = Image.new('RGBA', im.size)
         quant.putdata(pixels)
         quant.save(out_path('sprites/' + name + '.png'))
-    out_path('sprites/player_palette.json').write_text(json.dumps(dict(colors=palette, shared_by=names), indent=2) + '\n')
+    policy=dict(revision='declared-source-player-bank-v1',selection='fresh-source-histogram',
+                colors_sha256=hashlib.sha256(json.dumps(palette).encode()).hexdigest())
+    out_path('sprites/player_palette.json').write_text(json.dumps(dict(colors=palette, shared_by=names,palette_policy=policy), indent=2) + '\n')
     print('Shared player palette:', len(palette), 'colors across', len(names), 'sheets', flush=True)
 
 

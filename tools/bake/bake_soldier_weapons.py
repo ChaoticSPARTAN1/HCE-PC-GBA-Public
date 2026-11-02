@@ -251,6 +251,10 @@ def bake_sheet(cache, driver, asset, stem, debug=False):
     meta = dict(body.receipt(), file=name, cell=list(CELL), facings=COLS,
                 attachment=weapon_parts.binding, animation_cache=cache.name,
                 rows=rows_obj.meta, keys=KEYS, geometry='owned model, full source geometry')
+    if asset == 'pistol' and not debug:
+        import world_pistol_flash
+        meta['world_flash'] = world_pistol_flash.write_receipt(cache,raw,
+            out_path('preview/source_soldier_pistol.png'),out_path)
     out_path(name.replace('.png', '.json')).write_text(json.dumps(meta, indent=2) + '\n')
     cols = pixel.opaque_colours(sheet)
     return dict(file=name, colours=len(cols), keys=all(k in cols for k in KEYS), size=sheet.size,

@@ -50,6 +50,7 @@ void video_wait_vblank(void);
 // ---- renderer
 typedef struct { s32 x, y, z; u16 yaw; s16 pitch_px; u16 focal; } Camera;  // Q8; focal px, 0 = default 86
 void render_init(void);
+u16 *render_menu_buffer(void);       // texture-cache storage while outside a match
 void render_begin(const Camera *cam, u16 *target);
 void render_world(void);
 // Billboard: world feet position Q8, size Q8, sprite sheet frame.
@@ -112,6 +113,8 @@ void fmt_int(char *out, int v);
 
 // ---- states
 void menu_run(void);                 // returns when a match should start
+void menu_background(u16 *destination); // foreground decode keeps link/audio IRQs live
+void menu_background_invalidate(void); // called before rebuilding world textures
 void match_run(void);                // returns when match ends
 // Halo PC game-variant vehicle options (vehicle.h VSET_*): red's and blue's vehicle set, the
 // custom counts per team (warthog, ghost, scorpion, rocket warthog, banshee, gun turret), respawn time.

@@ -4,6 +4,7 @@ import struct
 
 import xbox_sound as xs
 import engine_contract
+import weapon_actions
 
 VEHICLES = (
     ('warthog', 'bloodgulch', r'vehicles\warthog\warthog'),
@@ -179,6 +180,7 @@ def resolve(base_rows):
                 record['impacts'].append({'field': field, 'tag': sound.name, 'event': name})
         report['vehicles'][key] = record
     rows.extend(groups)  # append new groups without changing existing event IDs
+    report['weapon_actions'] = weapon_actions.resolve(add)
     expanded = []
     for row in rows:
         extra = row[7] if len(row) > 7 else {}

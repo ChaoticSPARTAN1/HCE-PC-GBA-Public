@@ -338,6 +338,10 @@ class Context:
 
     def cancel(self):
         self._cancel.set()
+        self.stop_process()
+
+    def stop_process(self):
+        """Stop only this installer's child tree, also after a pipe failure."""
         p = self.proc
         if p and p.poll() is None:
             if os.name=='nt':subprocess.run(['taskkill','/PID',str(p.pid),'/T','/F'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
@@ -378,11 +382,49 @@ def run(ctx, args, env, label):
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     if ctx._cancel.is_set():
         ctx.cancel()  # cancellation may arrive between the initial check and Popen
-    for line in ctx.proc.stdout:
-        ctx.log(line.rstrip())
+    # A reader thread keeps log streaming responsive while the main worker emits
+    # bounded activity updates even when Blender is silently processing a tier.
+    output = queue.Queue()
+    read_errors = []
+    def read_output():
+        try:
+            for line in ctx.proc.stdout:
+                output.put(line.rstrip())
+        except Exception as error:
+            read_errors.append(error)
+            ctx.stop_process()
+        finally:
+            output.put(None)
+    reader = threading.Thread(target=read_output, daemon=True)
+    started = last_output = last_activity = time.monotonic()
+    activity = next((Path(str(a)).name for a in args if str(a).endswith('.py')), Path(str(args[0])).name)
+    reader.start()
+    while True:
+        try:
+            line = output.get(timeout=2.0)
+            if line is None:
+                break
+            ctx.log(line)
+            last_output = time.monotonic()
+            if line.startswith(('Vehicle stage:', 'Vehicle completed:', 'Vehicle cache hit:', 'Vehicle cache miss:')):
+                activity = line[:180]
+        except queue.Empty:
+            pass
+        now = time.monotonic()
+        if now-last_activity >= 2.0:
+            ctx.emit('activity', label=label, tool=activity, elapsed=round(now-started, 1),
+                     quiet=round(now-last_output, 1))
+            last_activity = now
     rc = ctx.proc.wait()
+    reader.join()
+    ctx.proc.stdout.close()
     ctx.proc = None
+    elapsed = round(time.monotonic()-started, 3)
+    ctx.emit('tool_timing', command=list(map(str,args)), label=label, seconds=elapsed, exit_code=rc)
+    ctx.log('Tool finished in %.2f seconds (exit %d).' % (elapsed, rc))
     ctx.check()
+    if read_errors:
+        raise StepFailed('%s output could not be read: %s' % (label, read_errors[0]))
     if rc != 0:
         raise StepFailed('%s failed (exit %d)' % (label, rc))
 
@@ -424,6 +466,13 @@ def steps(s, report):
         out.append(('prepare','Prepare private PC converter inputs',[[py,'-B','tools/prepare_pc_maps.py',
             '--source',n['source'],'--tools',s['invader_tools'],'--definitions',s['invader_definitions'],
             '--ffmpeg',s['ffmpeg'],'--out',n['output'],'--maps',*n['maps']]]))
+    if st.get('bake', True):
+        # Validate the actual metadata and weapon bindings before hours of model
+        # processing. These source-only checks are cheap and safe to repeat.
+        out.append(('preflight','Check source vehicle metadata and combat bindings',[
+            [py,'-B','tools/source_vehicle_metadata.py','--check-only'],
+            [py,'-B','tools/source_vehicle_metadata.py'],
+            [py,'-B','tools/bake_vehicle_combat.py']]))
     if st.get('extract', True):
         out.append(('extract', 'Extract maps', [[py, '-B', 'tools/extract/extract_map.py', m, '--cache', cache_for(m, report)] for m in maps]))
     if st.get('bake', True):
@@ -433,7 +482,6 @@ def steps(s, report):
         cmds += [[py, '-B', 'tools/bake/bake_sky.py', m] for m in maps if m != 'beavercreek']
         cmds.append([py, '-B', 'tools/bake/bake_map_cards.py'])
         cmds.append([py,'-B','tools/bake/bake_vehicle_pipeline.py','--phase','prepare','--blender',s['blender'],'--maps',*rom_maps(s,maps)])
-        cmds.append([py,'-B','tools/bake_vehicle_combat.py'])
         cmds.append([py,'-B','tools/pack_vehicle_library.py','--blender',s['blender']])
         cmds.append([py,'-B','tools/bake/check_baked.py'])
         out.append(('bake', 'Bake source player cycles, pickups, vehicles, HUD and world art', cmds))

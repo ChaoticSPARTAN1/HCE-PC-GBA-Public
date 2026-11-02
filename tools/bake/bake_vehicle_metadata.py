@@ -1,9 +1,10 @@
 """Read vehicle placements and collision spheres directly from the owned caches."""
 import json,math,struct,sys
 from pathlib import Path
-sys.path[:0]=[str(Path(__file__).resolve().parent),str(Path(__file__).resolve().parents[1]/'extract')]
+sys.path[:0]=[str(Path(__file__).resolve().parent),str(Path(__file__).resolve().parents[1]),str(Path(__file__).resolve().parents[1]/'extract')]
 import halo
 import mapcache
+import source_vehicle_metadata
 from common import OUT
 SPECS={
     'warthog':('bloodgulch',r'vehicles\warthog\warthog'),
@@ -39,14 +40,14 @@ def spheres(c,tag,nodes):
 
 def bake(names):
     folder=OUT/'vehicles';folder.mkdir(parents=True,exist_ok=True);caches={}
+    # Resolve and validate the inexpensive downstream physics/combat contract
+    # before any expensive model rendering. Never replace it with empty data.
+    source_vehicle_metadata.write_metadata(folder)
     for key,(mapname,path) in SPECS.items():
         c=caches.setdefault(mapname,None)
         if c is None:c=caches[mapname]=halo.Cache(mapname)
         vehicle=c.tag('vehi',path);model=c.dependency(vehicle.address+c.fields('Vehicle')['model'])
         (folder/(key+'_spheres.json')).write_text(json.dumps(spheres(c,vehicle,c.model_nodes(model)),indent=2)+'\n')
-    # The cooker accepts pretransformed source spheres; it need not approximate
-    # a bone's rotation by summing parent translations.
-    (folder/'vehicles.json').write_text(json.dumps(dict(schema='hce-gba-source-spheres-v2',vehicles={}),indent=2)+'\n')
     placements=folder/'placements';placements.mkdir(exist_ok=True)
     for name in names:
         c=caches.get(name) or halo.Cache(name);sf=c.fields('Scenario');scenario=c.map.scenario.address

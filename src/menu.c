@@ -31,6 +31,51 @@ static void draw_anim(u16 *destination) {
     __asm__ volatile("swi 0x12" : "+r"(source), "+r"(target) : : "r2", "r3", "memory");
 }
 
+static u8 menu_background_ready;
+void menu_background_invalidate(void) { menu_background_ready = 0; }
+static void menu_background_copy(u16 *destination, const u16 *source) {
+    // Retain the results screen's short DMA bursts so link IRQs stay timely.
+    for (int k = 0; k < 8; k++) dma3_copy32(destination + k * 2400, source + k * 2400, 1200);
+}
+
+// Menu and match rendering are mutually exclusive. Decode once into the existing
+// texture cache, then retain the original DMA speed for interactive menu frames.
+// map_select invalidates this cache and rebuilds every world texture on entry.
+void menu_background(u16 *destination) {
+    u16 *cache = render_menu_buffer();
+    if (cache && menu_background_ready) {
+        menu_background_copy(destination, cache);
+        return;
+    }
+    const u8 *source = menu_bitmap_lz + 4;
+    volatile u16 *out = cache ? cache : destination;
+    unsigned at = 0;
+    u16 pending = 0;
+    while (at < 240 * 160) {
+        unsigned flags = *source++;
+        for (unsigned bit = 128; bit && at < 240 * 160; bit >>= 1) {
+            unsigned count = 1, distance = 0;
+            if (flags & bit) {
+                unsigned ref = (source[0] << 8) | source[1]; source += 2;
+                count = (ref >> 12) + 3; distance = (ref & 4095) + 1;
+            }
+            while (count--) {
+                // The producer forbids distance 1: references always point to
+                // committed halfwords, including overlapping copy sequences.
+                unsigned old = at - distance;
+                u16 value = distance ? (out[old >> 1] >> ((old & 1) * 8)) & 255 : *source++;
+                if (at & 1) out[at >> 1] = pending | (value << 8);
+                else pending = value;
+                at++;
+            }
+        }
+    }
+    if (cache) {
+        menu_background_ready = 1;
+        menu_background_copy(destination, cache);
+    }
+}
+
 static u16 *menu_page(void) { return (u16 *)(page_sel ? VRAM_PAGE1 : VRAM); }
 static void menu_show(void) {
     video_wait_vblank();
@@ -143,7 +188,7 @@ static void vehicle_options(VehSettings *vs, int map, void (*poll)(void)) {
     if (!enabled) {
         // Keep the chosen outdoor settings while showing why they are inactive.
         for (;;) {
-            u16 *pg = menu_page(); dma3_copy32(pg, menu_bitmap, 240 * 160 / 4);
+            u16 *pg = menu_page(); menu_background(pg);
             text_draw(pg, 16, 12, "VEHICLE OPTIONS", C_YELLOW);
             text_draw_center(pg, 62, "NO VEHICLES ON THIS MAP", C_GREY);
             text_draw_center(pg, 80, "INDOOR / SMALL MAP", C_GREY);
@@ -165,7 +210,7 @@ static void vehicle_options(VehSettings *vs, int map, void (*poll)(void)) {
             wanted += veh_spawn_allowed(map, i, vs, GT_SLAYER, counted);
         if (sel >= rows) sel = rows - 1;
         u16 *pg = menu_page();
-        dma3_copy32(pg, menu_bitmap, 240 * 160 / 4);
+        menu_background(pg);
         text_draw(pg, 16, 12, "VEHICLE OPTIONS", C_YELLOW);
         fill_rect(pg, 16, 23, 208, 1, C_CYAN);
         char cb[12];
@@ -218,7 +263,7 @@ __attribute__((noinline)) static int quick_battle(void) {
     menu_video(menu_pal);
     for (;;) {
         u16 *pg = menu_page();
-        dma3_copy32(pg, menu_bitmap, 240 * 160 / 4);
+        menu_background(pg);
         text_draw(pg, 16, 12, "QUICK BATTLE", C_YELLOW);
         fill_rect(pg, 16, 23, 208, 1, C_CYAN);
         if (setup.map >= MAP_COUNT) setup.map = 0;
@@ -386,7 +431,7 @@ __attribute__((noinline)) static void profile_page(void) {
 static void text_page(const char *title, const char *const *lines, int n) {
     menu_video(menu_pal);
     u16 *pg = menu_page();
-    dma3_copy32(pg, menu_bitmap, 240 * 160 / 4);
+    menu_background(pg);
     text_draw(pg, 16, 16, title, C_YELLOW);
     fill_rect(pg, 16, 27, 208, 1, C_CYAN);
     int dy = n > 10 ? 9 : 11, y0 = n > 10 ? 34 : 38;
@@ -413,7 +458,7 @@ __attribute__((noinline)) static void credits_page(void) {
     int top = 0, last = CREDIT_LINES - CREDIT_ROWS;
     for (;;) {
         u16 *pg = menu_page();
-        dma3_copy32(pg, menu_bitmap, 240 * 160 / 4);
+        menu_background(pg);
         text_draw(pg, 16, 16, "CREDITS", C_YELLOW);
         fill_rect(pg, 16, 27, 208, 1, C_CYAN);
         for (int i = 0; i < CREDIT_ROWS && top + i < CREDIT_LINES; i++) {
@@ -442,7 +487,7 @@ __attribute__((noinline)) static void performance_page(void) {
     menu_video(menu_pal);
     for (;;) {
         u16 *pg = menu_page();
-        dma3_copy32(pg, menu_bitmap, 240 * 160 / 4);
+        menu_background(pg);
         text_draw(pg, 16, 6, "PERFORMANCE", C_YELLOW);
         text_draw(pg, 16, 38, "VEHICLES", C_WHITE);
         text_draw(pg, 130, 38, tiers[profile.vehicle_detail], C_YELLOW);
@@ -472,7 +517,7 @@ __attribute__((noinline)) static void sandbox_page(void) {
     menu_video(menu_pal);
     for (;;) {
         u16 *pg = menu_page();
-        dma3_copy32(pg, menu_bitmap, 240 * 160 / 4);
+        menu_background(pg);
         text_draw(pg, 16, 6, "SANDBOX", C_YELLOW);
         text_draw(pg, 16, 38, "RADIAL WEAPON CYCLE", C_WHITE);
         text_draw(pg, 188, 38, profile.sandbox_radial ? "ON" : "OFF", C_YELLOW);
@@ -498,7 +543,7 @@ __attribute__((noinline)) static void controls_page(void) {
     for (;;) {
         if (profile.motion_mode != MOTION_OFF) motion_sample();     // live readout
         u16 *pg = menu_page();
-        dma3_copy32(pg, menu_bitmap, 240 * 160 / 4);
+        menu_background(pg);
         text_draw(pg, 16, 6, "CONTROLS", C_YELLOW);
         fill_rect(pg, 16, 16, 208, 1, C_CYAN);
         for (int r = 0; r < CR_ROWS; r++) {

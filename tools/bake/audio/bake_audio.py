@@ -27,7 +27,7 @@ import bindings  # noqa: E402
 ROOT = HERE.parents[2]
 OUT = ROOT / 'assets-local' / 'baked' / 'audio'
 RATE = 13379
-BUDGET = 3 * 1024 * 1024 + 192 * 1024  # complete PC flame and Wraith loops; final ROM size is separately checked
+BUDGET = 3 * 1024 * 1024 + 512 * 1024  # source ready/melee cues; the final 32 MiB cartridge guard remains mandatory
 SCHEMA = 'hce-gba-audio-set-v2'
 
 
@@ -167,11 +167,11 @@ def preview_html(manifest):
     groups = {}
     for name, r in manifest['events'].items():
         groups.setdefault(r['loudness_class'], []).append((name, r))
-    parts = ['<!doctype html><html><head><meta charset="utf-8"><title>HCE+PC GBA sound set</title>',
+    parts = ['<!doctype html><html><head><meta charset="utf-8"><title>Halo CE GBA sound set</title>',
              '<style>body{font:14px system-ui,sans-serif;margin:24px;background:#111;color:#ddd}table{border-collapse:collapse}'
              'td,th{padding:4px 10px;border-bottom:1px solid #333;text-align:left}h2{margin-top:28px}audio{height:28px}'
              'code{color:#9cf}</style></head><body>',
-             '<h1>HCE+PC GBA sound set (%d Hz, 8-bit mono)</h1>' % manifest['rate'],
+             '<h1>Halo CE GBA sound set (%d Hz, 8-bit mono)</h1>' % manifest['rate'],
              '<p>%d events, %d bytes total (budget %d). Local preview only; retail-derived files stay in assets-local/.</p>'
              % (len(manifest['events']), manifest['total_bytes'], manifest['budget_bytes'])]
     for klass in events.CLASSES:

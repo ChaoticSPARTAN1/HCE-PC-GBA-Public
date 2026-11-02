@@ -172,12 +172,22 @@ def composite(image, cache, stem, pos, direction, cam, ss, max_px=240, visual=VI
     spec = MUZZLE.get(stem)
     if spec is None or pos is None:
         return image
+    if stem == 'flamethrower' and first_person:
+        # The PC first-person jet is the spawn-fire particle attachment. The
+        # generic preset below was an authored static three-layer blob; the
+        # runtime now draws the owned animated FP attachment instead.
+        return image
     if stem=='pistol' and first_person:
         if marker_matrix is None:raise ValueError('First-person pistol flash requires its full source marker transform')
         import pistol_flash
         return pistol_flash.composite(image,cache,marker_matrix,cam,ss,variant)
+    if stem == 'plasma rifle' and first_person:
+        if marker_matrix is None:
+            raise ValueError('First-person PR flash requires its full original marker transform')
+        import plasma_rifle_flash
+        return plasma_rifle_flash.composite(image, cache, marker_matrix, cam, ss, variant)
     d = raster.normalize(direction)
-    if stem in ('assault rifle', 'pistol'):
+    if stem in ('assault rifle', 'pistol', 'plasma rifle'):
         import ar_flash
         layers = ar_flash.source_layers(cache, first_person, variant, stem=stem)
     else:
@@ -244,3 +254,5 @@ def describe():
     for stem, spec in MUZZLE.items():
         out[stem] = dict(effect=spec['effect'], layers=['%s#%d %s r=%.3f tint=%s' % (l['part'], l['seq'], l['orient'], l['r'], l['tint']) for l in spec['layers']])
     return out
+
+

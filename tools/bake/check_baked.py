@@ -10,6 +10,7 @@ Run:  python -B tools/bake/check_baked.py
 """
 import json
 import hashlib
+import os
 import sys
 from pathlib import Path
 
@@ -71,6 +72,28 @@ def main():
         rows.append(('PASS' if ok is True else 'SKIP' if ok is None else 'FAIL', name, note))
         if ok is False:
             fails += 1
+
+    if os.environ.get('HCE_GBA_REQUIRE_BAKED') == '1':
+        sys.path.insert(0,str(ROOT/'tools'))
+        import viewmodel_color_contract
+        for weapon in ('plasma_pistol','needler'):
+            try:
+                viewmodel_color_contract.validate(OUT,weapon)
+                row(weapon+' source material color proof',True)
+            except (OSError,ValueError,KeyError,TypeError) as error:
+                row(weapon+' source material color proof',False,str(error))
+        import plasma_rifle_flash_contract
+        try:
+            plasma_rifle_flash_contract.validate(OUT)
+            row('plasma_rifle original registered flash',True)
+        except (OSError,ValueError,KeyError,TypeError) as error:
+            row('plasma_rifle original registered flash',False,str(error))
+        import world_pistol_flash_contract
+        try:
+            world_pistol_flash_contract.validate(OUT)
+            row('world pistol original source layers',True)
+        except (OSError,ValueError,KeyError,TypeError) as error:
+            row('world pistol original source layers',False,str(error))
 
     mounted = OUT / 'sprites/vehicle_fx.png'
     if mounted.is_file():
@@ -411,6 +434,15 @@ def main():
             w, h = Image.open(png).size
             ok = all(r['x'] + r['w'] <= w and r['y'] + r['h'] <= h for r in d['cells'].values())
         row('sprites/flame.json', ok, '%d cells' % len(d.get('cells', {})))
+    if (OUT / 'sprites/flame_source.json').is_file():
+        sys.path.insert(0, str(HERE.parent))
+        import flame_source
+        try:
+            packed, source = flame_source.load(OUT)
+            ok = True; detail = '%d original PC frames; %d packed bytes' % (source['runtime_frames'], len(packed))
+        except (ValueError, KeyError, OSError) as exc:
+            ok = False; detail = str(exc)
+        row('sprites/flame_source.json', ok, detail)
 
     # needler magazine states share one palette with the plain needler files
     nj = OUT / 'weapons/needler_ammo.json'

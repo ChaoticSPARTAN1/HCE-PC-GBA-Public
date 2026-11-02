@@ -140,6 +140,10 @@ def verify(phase,maps):
         not pistol.get('sprite_registration_exact') or not pistol.get('additive_before_reduction') or
         sha(BAKED/'weapons/pistol_flash.png')!=pistol.get('flash_png_sha256')):
         raise ValueError('Pistol flash needs its source-registered additive bake')
+    import plasma_rifle_flash_contract
+    required.extend(BAKED/file for file in plasma_rifle_flash_contract.validate(BAKED)['files'])
+    import world_pistol_flash_contract
+    required.extend(BAKED/file for file in world_pistol_flash_contract.validate(BAKED)['files'])
     mounted=json.loads((BAKED/'vehicles/hud/manifest.json').read_text())['vehicles']
     if not mounted.get('wraith',{}).get('file') or mounted['wraith'].get('alias'):
         raise ValueError('Missing source Wraith targeting reticle')

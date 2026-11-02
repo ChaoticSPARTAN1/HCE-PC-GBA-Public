@@ -33,7 +33,7 @@ def posed(cache, mt, graph, parts, clip, index):
 def bake_weapon(asset, stem):
     cache = weapon_cache(stem)
     wt, mt, graph = weapon_fp(cache, stem)
-    parts = cache.model(mt.name, material_reader=bv.material_reader)
+    parts = cache.model(mt.name, material_reader=bv.fp_material_reader)
     clip = cache.clip(graph, 'first-person melee')
     kind = 'overlay' if isinstance(clip, halo.Overlay) else 'base'
     if kind == 'overlay':
@@ -77,6 +77,25 @@ def bake_weapon(asset, stem):
 
 def main(only=None):
     report = {}
+    selected = set(only or ())
+    names = {asset for asset, _ in WEAPONS}
+    if selected - names:
+        raise ValueError('Unknown first-person melee weapon: ' + ', '.join(sorted(selected - names)))
+    if selected and selected != names:
+        manifest = out_path('weapons/melee.json')
+        if not manifest.is_file():
+            raise ValueError('A scoped melee bake needs the existing complete source manifest')
+        previous = json.loads(manifest.read_text()).get('weapons', {})
+        for name in names - selected:
+            row = previous.get(name)
+            if (not isinstance(row, dict) or row.get('armor_mask_exact') is not True or
+                    row.get('hands', {}).get('procedural_fallback') is not False or
+                    len(row.get('files', [])) != 4 or len(row.get('frames_used', [])) != 4 or
+                    set(row.get('source_armor_masks_sha256', {})) != set(row.get('files', []))):
+                raise ValueError('Missing or invalid unchanged source melee entry: ' + name)
+            if any(Path(file).name != file or not out_path('weapons/' + file).is_file() for file in row['files']):
+                raise ValueError('Missing unchanged source melee frame: ' + name)
+            report[name] = row
     for asset, stem in WEAPONS:
         if only and asset not in only:
             continue
@@ -87,6 +106,8 @@ def main(only=None):
              'ticks_per_frame = source frames between the sampled frames' % (PHASES,),
         weapons=report), indent=2) + '\n')
     for a, r in report.items():
+        if selected and a not in selected:
+            continue
         print('%s %s %s frames %s of %d, %d colours%s' % ('PASS' if r['colours'] <= 15 else 'FAIL', a, r['kind'], r['frames_used'], r['frame_count'], r['colours'], ' (team keys)' if r['team_keys'] else ''))
     return report
 

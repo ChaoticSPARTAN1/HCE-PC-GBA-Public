@@ -42,11 +42,18 @@ def material_reader(cache, tag):
         perp, par, env = m['reflect']
         m['reflect'] = (tuple(c * 2.2 for c in perp), tuple(c * 1.6 for c in par), env)
     if 'plasma pistol' in tag.name and m.get('reflect'):
-        # The plasma pistol's bright cubemap washes the dark green-grey body out under the
-        # mean-cube approximation; damp it so the body stays dark and glossy.
         perp, par, env = m['reflect']
-        m['reflect'] = (tuple(c * 0.35 for c in perp), tuple(c * 0.3 for c in par), env)
+        m['reflect'] = (tuple(c * .35 for c in perp), tuple(c * .3 for c in par), env)
     return m
+
+
+def fp_material_reader(cache, tag):
+    # The actor/held-weapon baker also imports material_reader. Keep the new
+    # perspective material path explicit to first-person and melee geometry.
+    if tag.name.startswith(('weapons\\plasma pistol\\', 'weapons\\needler\\')):
+        import fp_reflections
+        return fp_reflections.apply(cache, tag, materials.read_material(cache, tag, target=256))
+    return material_reader(cache, tag)
 
 
 def flash_sprite(cache, name, index):
@@ -141,7 +148,7 @@ def set_view_stem(stem):
     _CURRENT_STEM[0] = stem
 
 
-def render_screen(posed, spill=0.3):
+def render_screen(posed, spill=0.3, track_reflection_colors=False):
     """Render at the game framing; source hand armor masks write team-key ids.
     spill: raster.glow halo threshold (NO_SPILL keeps emissive glow inside the silhouette)."""
     off = VIEW_OFFSET.get(_CURRENT_STEM[0])
@@ -154,7 +161,11 @@ def render_screen(posed, spill=0.3):
         cam.focal *= off.get('scale', 1.0)
         cam.cx += off.get('shift', (0, 0))[0] * SS
         cam.cy += off.get('shift', (0, 0))[1] * SS
-    frame, _ = raster.render(posed, cam, RIG, key_lookup=lambda m: m.get('key') or 0)
+    frame, _ = raster.render(posed, cam, RIG, key_lookup=lambda m: m.get('key') or 0,
+                             source_surface=track_reflection_colors)
+    if track_reflection_colors:
+        import viewmodel_palette
+        frame.palette_color_capture = viewmodel_palette.capture(frame, SS)
     raster.glow(frame, radius=16, gain=1.3, spill=spill)
     return cam, frame
 
@@ -363,7 +374,7 @@ def meter_outputs(frames, images, names, asset, stem, meters):
     return any_band
 
 
-def bake_needler_ammo(cache, asset, mt, graph, parts, idle, fire, fire_index, cam):
+def bake_needler_ammo(cache, asset, mt, graph, parts, idle, fire, fire_index, cam, palette_anchors=()):
     """Needler magazine states: the source 'first-person ammunition' OVERLAY animation has one
     frame per rounds-loaded (0..20); the game applies frame = rounds_loaded on top of the
     current pose (first_person_weapons.c), retracting the crystal needles into the body one
@@ -394,7 +405,8 @@ def bake_needler_ammo(cache, asset, mt, graph, parts, idle, fire, fire_index, ca
             moved = sorted(k for k in pos if math.dist(pos[k], prev[k]) > 0.002)
             order.append(dict(rounds=n, moved_from_next=moved))
         prev = pos
-    quantised, pal = pixel.quantise(images, 15, reserved=TEAM_KEYS, key_maps=key_maps)
+    import viewmodel_palette
+    quantised, pal = viewmodel_palette.quantise(images, 15, TEAM_KEYS, key_maps, palette_anchors)
     for im, name in zip(quantised, names):
         pixel.save(im, out_path(name))
     # the plain idle/fire files are the full magazine (overlay frame 20 is the identity)
@@ -446,7 +458,7 @@ def record_flash_layer(asset, anchor, variants):
 def bake_weapon(cache, asset, stem):
     set_view_stem(stem)
     wt, mt, graph = weapon_fp(cache, stem)
-    parts = cache.model(mt.name, material_reader=material_reader)
+    parts = cache.model(mt.name, material_reader=fp_material_reader)
     meters = [p['material']['meter'] for p in parts if p['material'].get('meter')]
     full_parts = parts
     if stem == 'assault rifle':
@@ -458,7 +470,7 @@ def bake_weapon(cache, asset, stem):
     posed_idle = posed_frame(cache, mt, graph, parts, idle, 0)
     posed_fire = posed_frame(cache, mt, graph, parts, fire, fire_index)
     spill = NO_SPILL if stem == 'needler' else 0.3
-    cam, f_idle = render_screen(posed_idle, spill)
+    cam, f_idle = render_screen(posed_idle, spill, track_reflection_colors=stem in ('plasma pistol','needler'))
     _, f_fire = render_screen(posed_fire, spill)
     if stem == 'assault rifle':
         lcd = next((p['material'] for p in parts if p['shader'].group_name == 'soso' and p['shader'].name.endswith('display')), None)
@@ -474,10 +486,8 @@ def bake_weapon(cache, asset, stem):
     flash = blank_layer()
     anchor = None
     if stem == 'flamethrower':
-        # firing is an overlay clip in the source; the projectile's flame stream out of the nozzle
-        # (marker 'spawn fire') plus the firing effect's nozzle flash (muzzle.py)
-        # The flame jet itself is the PROJECTILE's particles (drawn by the engine from
-        # sprites/flame.png), not part of the firing effect, so it is not stamped here.
+        # The source weapon attaches fp_defoliant2/3 at spawn fire. Gameplay
+        # draws their PC flipbook; no authored static jet is stamped into OBJ.
         mf = marker_frame(cache, mt, graph, fire, fire_index, 'spawn fire')
         if mf:
             flash = muzzle.composite(flash, cache, stem, mf[0], mf[1], cam, SS, first_person=True,
@@ -499,6 +509,12 @@ def bake_weapon(cache, asset, stem):
         source=pistol_flash.receipt(cache,marker_matrix(cache,mt,graph,fire,fire_index,'primary trigger'),cam,SS)
         source['flash_png_sha256']=hashlib.sha256(out_path('weapons/pistol_flash.png').read_bytes()).hexdigest()
         write_json('weapons/pistol_flash_source.json',source)
+    if stem == 'plasma rifle':
+        import plasma_rifle_flash
+        from common import write_json
+        source = plasma_rifle_flash.receipt(cache, marker_matrix(cache,mt,graph,fire,fire_index,'primary trigger'),cam,SS)
+        source['flash_png_sha256'] = hashlib.sha256(out_path('weapons/plasma_rifle_flash.png').read_bytes()).hexdigest()
+        write_json('weapons/plasma_rifle_flash_source.json', source)
     variants = []
     if stem == 'assault rifle' and mf:
         matrix=marker_matrix(cache,mt,graph,fire,fire_index,'primary trigger')
@@ -532,14 +548,19 @@ def bake_weapon(cache, asset, stem):
         names.append('weapons/%s_charge.png' % asset)
     # a weapon with a meter shader keeps 4 palette entries for the fill bands: gun in 11 colours
     has_meter = meter_outputs(frames, images, names, asset, stem, meters)
-    quantised, pal = pixel.quantise(images, 11 if has_meter else 15, reserved=TEAM_KEYS, key_maps=key_maps)
+    import viewmodel_palette
+    reflection_sources = [part['material']['reflection_source'] for part in parts if part['material'].get('reflection_source')]
+    palette_anchors = viewmodel_palette.anchors(images[0], getattr(f_idle, 'palette_color_capture', None), reflection_sources)
+    if stem in ('plasma pistol','needler') and not palette_anchors:
+        raise ValueError('No visible original material hue survived source sampling: ' + asset)
+    quantised, pal = viewmodel_palette.quantise(images, 11 if has_meter else 15, TEAM_KEYS, key_maps, palette_anchors)
     cells = []
     for im, name in zip(quantised, names):
         pixel.save(im, out_path(name))
         cells.append(nonempty_cells(im))
     print('    %s: non-empty 32x32 cells %s of %d' % (asset, '/'.join(map(str, cells)), (SCREEN[0] // 32 + 1) * (SCREEN[1] // 32)))
     if stem == 'needler':
-        bake_needler_ammo(cache, asset, mt, graph, parts, idle, fire, fire_index, cam)
+        bake_needler_ammo(cache, asset, mt, graph, parts, idle, fire, fire_index, cam, palette_anchors)
     mask_receipts={}
     for name,source_image,keys in zip(names,images,key_maps):
         source_mask=bytes(bool(k and p[3]) for k,p in zip(keys,source_image.getdata()))
@@ -551,12 +572,52 @@ def bake_weapon(cache, asset, stem):
     report=dict(fire_frame=fire_index, fire_clip=FIRE_CLIPS[stem], palette=len(pal), cells=cells, source=cache.name,
                 meter=has_meter, hands=fp_hands.receipt(cache), model=mt.name, graph=graph.name, armor_mask_exact=True,
                 source_armor_masks_sha256=mask_receipts,
+                source_reflections=reflection_sources,
+                source_color_anchors=palette_anchors,
+                color_palette_revision=viewmodel_palette.REVISION,
                 visible_armor_pixels=[sum(bool(k) for k in keys) for keys in key_maps],
                 outputs_sha256={Path(name).name:hashlib.sha256(out_path(name).read_bytes()).hexdigest() for name in names},
                 camera=dict(horizontal_fov_degrees=70, screen=list(SCREEN), source_origin=[0,0,0]))
+    if palette_anchors:
+        report['source_palette_proof'] = viewmodel_palette.proof(images[0], f_idle.palette_color_capture,
+            palette_anchors, out_path('weapons/' + asset + '.png'), out_path)
     from common import write_json
     write_json('weapons/%s_source.json' % asset, report)
     return report
+
+
+def refresh_color_proof(asset):
+    """Replay the source idle sampler, without replacing any already baked frame."""
+    import json
+    import viewmodel_palette
+    if asset not in ('plasma_pistol','needler'):
+        raise ValueError('Source color proof refresh supports only the two reflective viewmodels')
+    path = out_path('weapons/' + asset + '_source.json')
+    meta = json.loads(path.read_text())
+    if meta.get('color_palette_revision') != viewmodel_palette.REVISION:
+        raise ValueError('The existing viewmodel needs a source rebake, not a proof refresh')
+    for file, digest in meta.get('outputs_sha256', {}).items():
+        if Path(file).name != file or hashlib.sha256(out_path('weapons/' + file).read_bytes()).hexdigest() != digest:
+            raise ValueError('Cannot refresh a proof for changed viewmodel pixels: ' + file)
+    stem = dict(WEAPONS)[asset]
+    cache = weapon_cache(stem)
+    _, model, graph = weapon_fp(cache, stem)
+    set_view_stem(stem)
+    parts = cache.model(model.name, material_reader=fp_material_reader)
+    idle = cache.clip(graph, 'first-person idle')
+    _, frame = render_screen(posed_frame(cache,model,graph,parts,idle,0),
+                             NO_SPILL if stem == 'needler' else .3, track_reflection_colors=True)
+    image, _ = downsample_keys(frame)
+    reflections = [p['material']['reflection_source'] for p in parts if p['material'].get('reflection_source')]
+    selected = viewmodel_palette.anchors(image, frame.palette_color_capture, reflections)
+    if not selected:
+        raise ValueError('Source material proof has no actual visible body color')
+    meta['source_reflections'] = reflections
+    meta['source_color_anchors'] = selected
+    meta['source_palette_proof'] = viewmodel_palette.proof(image,frame.palette_color_capture,selected,
+        out_path('weapons/' + asset + '.png'),out_path)
+    path.write_text(json.dumps(meta,indent=2)+'\n')
+    print('Verified source color proof without changing frames:',asset)
 
 
 def main(only=None):
@@ -570,4 +631,8 @@ def main(only=None):
 
 
 if __name__ == '__main__':
-    print(main(sys.argv[1:] or None))
+    if sys.argv[1:2] == ['--refresh-color-proof']:
+        for asset in sys.argv[2:]:
+            refresh_color_proof(asset)
+    else:
+        print(main(sys.argv[1:] or None))
