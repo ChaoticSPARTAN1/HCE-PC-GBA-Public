@@ -15,7 +15,12 @@ import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-OUT = ROOT / 'assets-local' / 'baked'
+OUT = Path(os.environ.get('HCE_GBA_BAKED_OUT', ROOT / 'assets-local' / 'baked')).resolve()
+def is_output_path(path):
+    try:parts=Path(path).resolve().relative_to(ROOT).parts
+    except ValueError:return False
+    return bool(parts) and parts[0] in ('assets-local','build','private')
+if not is_output_path(OUT):raise ValueError('Bake output must remain in this project\'s ignored output folders')
 PROJECTS = ROOT / 'assets-local' / 'legacy-projects'   # optional developer fallback; set the folders in the installer
 SNES = PROJECTS / 'HaloSNES-SuperFX'
 
@@ -58,6 +63,7 @@ PC_HEK_TAGS = _setting('HCE_GBA_PC_HEK_TAGS', 'pc_hek_tags', PROJECTS / 'Halo64-
 # Retail PC v7 caches (optional): the fuel rod gun's sounds (audio/pcmap.py) and, from ui.map +
 # bitmaps.map, the six PC-only multiplayer map cards (pc_bitmap.py).
 PC_MAPS = _setting('HCE_GBA_PC_MAPS', 'pc_maps', XBOX_MAPS.parent.parent / 'pc' / 'maps')
+PC_CAMPAIGN_MAPS = _setting('HCE_GBA_PC_CAMPAIGN_MAPS', 'pc_campaign_maps', PC_MAPS)
 
 
 def cache_path(name):

@@ -9,6 +9,7 @@ engine's cooker falls back to art/). Exits 1 on any FAIL.
 Run:  python -B tools/bake/check_baked.py
 """
 import json
+import hashlib
 import sys
 from pathlib import Path
 
@@ -26,11 +27,12 @@ FILES = [
     ('menu/map_battle_creek.png', (96, 64), 64),
     ('hud/hud.png', (128, 112), 15),
     ('hud/font_small.png', None, 1),
-    ('sprites/soldier.png', (192, 160), 32),
-    ('sprites/pickups.png', (384, 24), 48),
+    ('sprites/soldier_seated.png', (768, 768), 96),
+    ('sprites/pickups.png', (384, 24), 288),
     ('sprites/powerups.png', (64, 16), 24),
     ('sprites/effects.png', (128, 64), 32),
     ('sprites/effects2.png', (128, 48), 32),
+    ('sprites/vehicle_fx.png', (128, 64), 32),
     ('sprites/streaks.png', (352, 8), 32),
     ('sprites/powerfx.png', (256, 144), 32),
     ('sprites/flame.png', None, 32),
@@ -42,7 +44,7 @@ FILES = [
 for _asset, _ in WEAPONS:
     FILES.append(('weapons/%s.png' % _asset, (240, 160), 15))
     FILES.append(('weapons/%s_fire.png' % _asset, (240, 160), 15))
-    FILES.append(('sprites/soldier_%s.png' % _asset, (256, 384), 48))
+    FILES.append(('sprites/soldier_%s.png' % _asset, (768, 3072), 96))
 FILES.append(('weapons/plasma_pistol_charge.png', (240, 160), 15))
 TEAM_KEYS = {(255, 0, 255), (192, 0, 192), (128, 0, 128)}
 
@@ -69,6 +71,39 @@ def main():
         rows.append(('PASS' if ok is True else 'SKIP' if ok is None else 'FAIL', name, note))
         if ok is False:
             fails += 1
+
+    mounted = OUT / 'sprites/vehicle_fx.png'
+    if mounted.is_file():
+        try:
+            meta = json.loads((OUT / 'sprites/vehicle_fx.json').read_text())
+            receipt = meta['core_reduction']
+            assert receipt['revision'] == 'source-additive-core-reduction-v1'
+            assert meta['png_sha256'] == hashlib.sha256(mounted.read_bytes()).hexdigest()
+            image = Image.open(mounted).convert('RGBA')
+            assert receipt['cells'] == [2,3,4,5]
+            for cell,frame in zip(receipt['cells'],receipt['frames']):
+                crop = image.crop((cell%8*16,cell//8*16,cell%8*16+16,cell//8*16+16))
+                assert hashlib.sha256(crop.getchannel('A').tobytes()).hexdigest() == frame['alpha_sha256']
+            for item in receipt['unchanged_cells']:
+                cell = item['cell'];crop = image.crop((cell%8*16,cell//8*16,cell%8*16+16,cell//8*16+16))
+                assert hashlib.sha256(crop.tobytes()).hexdigest() == item['rgba_sha256']
+            row('sprites/vehicle_fx.json', True, 'source additive core alpha and all other cells exact')
+        except (OSError,KeyError,ValueError,AssertionError) as error:
+            row('sprites/vehicle_fx.json', False, 'stale/mismatched source core receipt: '+str(error))
+    core = OUT / 'sprites/mortar_core.png'
+    if mounted.is_file() or core.is_file():
+        try:
+            meta = json.loads((OUT / 'sprites/mortar_core.json').read_text())
+            assert meta['schema'] == 'hce-gba-source-mortar-additive-v1'
+            assert meta['png_sha256'] == hashlib.sha256(core.read_bytes()).hexdigest()
+            image = Image.open(core)
+            assert image.mode == 'RGB' and image.size == (64,16) and len(meta['frames']) == 4
+            assert meta['framebuffer_blend'] == 3 and meta['gamma_exposure_or_recolour'] is False
+            for frame,item in enumerate(meta['frames']):
+                assert hashlib.sha256(image.crop((frame*16,0,frame*16+16,16)).tobytes()).hexdigest() == item['reduced_rgb_sha256']
+            row('sprites/mortar_core.json', True, 'all four fullprecision source additive RGB frames exact')
+        except (OSError,KeyError,ValueError,AssertionError) as error:
+            row('sprites/mortar_core.json', False, 'stale/missing source additive core: '+str(error))
 
     for rel, size, limit in FILES:
         p = OUT / rel
@@ -113,7 +148,7 @@ def main():
             problems.append('%d colours > %d' % (len(cols), limit))
         if rel == 'menu/font8.png' and cols and cols != {(255, 255, 255)}:
             problems.append('font must be pure white: %s' % sorted(cols)[:3])
-        if (rel == 'sprites/soldier.png' or rel.startswith('sprites/soldier_')) and not TEAM_KEYS <= cols:
+        if rel.startswith('sprites/soldier_') and not TEAM_KEYS <= cols:
             problems.append('missing team keys %s' % sorted(TEAM_KEYS - cols))
         row(rel, not problems, '; '.join(problems) or '%d colours' % len(cols))
 
@@ -126,6 +161,18 @@ def main():
             if c.is_file():
                 union |= colours(c)[1]
             row('weapons/%s (+fire%s palette)' % (asset, '/charge' if c.is_file() else ''), len(union) <= 15, '%d shared colours' % len(union))
+        receipt=OUT/'weapons'/(asset+'_source.json')
+        if receipt.is_file():
+            metadata=json.loads(receipt.read_text());issues=[]
+            if not metadata.get('armor_mask_exact') or not metadata.get('source_armor_masks_sha256'):
+                issues.append('source armor-mask audit missing')
+            for file,digest in metadata.get('source_armor_masks_sha256',{}).items():
+                with Image.open(OUT/'weapons'/file) as image:
+                    mask=bytes(bool(p[3] and p[:3] in TEAM_KEYS) for p in image.convert('RGBA').getdata())
+                if hashlib.sha256(mask).hexdigest()!=digest:issues.append(file+' source armor mask differs')
+            for file,digest in metadata.get('outputs_sha256',{}).items():
+                if hashlib.sha256((OUT/'weapons'/file).read_bytes()).hexdigest()!=digest:issues.append(file+' output differs')
+            row('weapons/'+asset+' source armor masks',not issues,'; '.join(issues) or 'exact source coverage')
 
     # menu animation: up to 16 frames, one palette <= 200
     frames = sorted(OUT.glob('menu/main_anim_*.png'))
@@ -338,12 +385,17 @@ def main():
         problems = []
         for wname, e in d.items():
             union = set()
+            if not e.get('armor_mask_exact') or set(e.get('source_armor_masks_sha256',{}))!=set(e.get('files',[])):
+                problems.append(wname+' source melee armor-mask receipt missing')
             for f in e.get('files', []):
                 fp = OUT / 'weapons' / f
                 if not fp.is_file():
                     problems.append('missing ' + f)
                     continue
                 im, cols, partial = colours(fp)
+                mask=bytes(bool(p[3] and p[:3] in TEAM_KEYS) for p in im.convert('RGBA').getdata())
+                if hashlib.sha256(mask).hexdigest()!=e.get('source_armor_masks_sha256',{}).get(f):
+                    problems.append(f+' source armor mask differs')
                 union |= cols
                 if im.size != (240, 160) or partial:
                     problems.append('%s size/alpha' % f)

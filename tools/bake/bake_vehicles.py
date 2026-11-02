@@ -204,7 +204,7 @@ def base_image(cache, s):
     return im.convert('RGB'), info.get('base_map') or s.name
 
 
-def source(key):
+def source(key,lod='super low'):
     """The lowest-LOD model in engine-local axes: welded positions with their part
     (group, region), triangles with raw corner UVs (they wrap) and shader, and every
     used base map (full resolution). Shared with tools/bake/vehicle_fidelity.py."""
@@ -214,7 +214,7 @@ def source(key):
     nodes = cache.model_nodes(tag)
     names = [n['name'] for n in nodes]
     world = halo.hierarchy(nodes, [(n['rotation'], n['translation'], 1.0) for n in nodes])
-    parts = cache.model(model, lod='super low')
+    parts = cache.model(model, lod=lod)
     posed = halo.skin_parts(parts, halo.bind_pose(cache, tag))
     tnodes = [names.index(n) for n in turret_nodes if n in names]
     pivot = halo.transform_point(world[tnodes[0]], (0.0, 0.0, 0.0)) if tnodes else (0.0, 0.0, 0.0)

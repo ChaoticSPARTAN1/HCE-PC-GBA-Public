@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 
 from PIL import Image, ImageDraw
+import gba_lz
+from sprite_rows import RowDictionary
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
@@ -131,20 +133,22 @@ def regrid(im, cols, rows, cw, ch, ncw, nch):
     return out
 
 
-SOLDIER_W, SOLDIER_H = 32, 48    # cell; rows: idle, walk 1-4, fire, dead
+SOLDIER_W, SOLDIER_H = 96, 96
 
 
 def soldier_sheet(weapon):
     im = find('sprites/soldier_%s.png' % weapon)
+    if im is not None and im.size == (8 * SOLDIER_W, 32 * SOLDIER_H):
+        extra=find('players/directional_%s.png'%weapon)
+        if extra is None or extra.size!=(8*SOLDIER_W,28*SOLDIER_H):
+            raise ValueError('Source directional player cycles missing; run tools/bake_player_directions.py: '+weapon)
+        combined=Image.new('RGBA',(im.width,60*SOLDIER_H),(0,0,0,0))
+        combined.paste(im,(0,0));combined.paste(extra,(0,32*SOLDIER_H))
+        return combined
     if im is not None and im.size == (8 * SOLDIER_W, 7 * SOLDIER_H):
-        return im
+        raise ValueError('Soldier melee row missing: rebake sprites/soldier_%s.png' % weapon)
     # Fallback: the older single sheet (idle, walk A, walk B, fire, dead) in the new layout.
-    old = load('sprites/soldier.png', (192, 160), ph_soldier)[0]
-    old = regrid(old, 8, 5, 24, 32, SOLDIER_W, SOLDIER_H)
-    out = Image.new('RGBA', (8 * SOLDIER_W, 7 * SOLDIER_H), (0, 0, 0, 0))
-    for new_row, old_row in enumerate([0, 1, 2, 1, 2, 3, 4]):
-        out.paste(old.crop((0, old_row * SOLDIER_H, 8 * SOLDIER_W, (old_row + 1) * SOLDIER_H)), (0, new_row * SOLDIER_H))
-    return out
+    raise ValueError('Missing or invalid source-baked soldier sheet: %s' % weapon)
 
 
 def sized(path, size, cols, old_size, old_cell):
@@ -176,6 +180,7 @@ def world_sprite_images():
     eff2 = find('sprites/effects2.png')
     out += [
         ('pickups', pickups_sheet()),
+        ('vehicle_fx', required_vehicle_fx()),
         ('effects2', eff2 if eff2 is not None and eff2.size == (128, 48) else Image.new('RGBA', (128, 48), (0, 0, 0, 0))),
         ('powerups', load('sprites/powerups.png', (64, 16), ph_strip([(240, 240, 240), (100, 255, 120), (160, 120, 255), (200, 170, 70)]))[0]),
         ('effects', load('sprites/effects.png', (128, 64), ph_effects)[0]),
@@ -194,6 +199,13 @@ def world_sprite_images():
     return out
 
 
+def required_vehicle_fx():
+    image=find('sprites/vehicle_fx.png')
+    if image is None or image.size!=(128,64):
+        raise ValueError('Source mounted particle sheet missing; run tools/bake/bake_vehicle_fx.py')
+    return image
+
+
 # ------------------------------------------------------------------ streaks
 # Oriented streaks (render.arm.c render_streak): one record per type, in this
 # order (game.c uses the ST_* defines). sprites/streaks.json from the baker
@@ -202,7 +214,7 @@ def world_sprite_images():
 STREAK_TYPES = [('AR', 'ar_tracer'), ('PISTOL', 'pistol_tracer'), ('SNIPER', 'sniper_trail'), ('ROCKET', 'rocket'),
                 ('PLASMA_RIFLE', 'plasma_rifle_bolt'), ('PLASMA_PISTOL', 'plasma_pistol_bolt'), ('OVERCHARGE', 'overcharge_bolt'),
                 ('NEEDLE', 'needle'), ('FUELROD', 'fuel_rod_bolt'), ('FLAME', 'flame'), ('PELLET', 'shotgun_pellet'),
-                ('FRAG', 'frag_trail'), ('PNADE', 'plasma_grenade')]
+                ('FRAG', 'frag_trail'), ('PNADE', 'plasma_grenade'),('MORTAR','wraith_mortar')]
 STREAK_DEFAULTS = {
     'ar_tracer': dict(head=(255, 240, 170), tail=[(255, 200, 90), (200, 130, 50), (110, 70, 30)], length=0.45, width=0.03),
     'pistol_tracer': dict(head=(255, 240, 200), tail=[(255, 230, 170), (200, 170, 110), (90, 70, 40)], length=0.35, width=0.03),
@@ -221,7 +233,7 @@ STREAK_DEFAULTS = {
 }
 # Glowing types get a rim (edge pixels in the first tail colour, core in the
 # head colour); fade = the tail fraction (of 256) that dithers out.
-STREAK_GLOW = {'plasma_rifle_bolt', 'plasma_pistol_bolt', 'overcharge_bolt', 'needle', 'fuel_rod_bolt', 'plasma_grenade'}
+STREAK_GLOW = {'plasma_rifle_bolt', 'plasma_pistol_bolt', 'overcharge_bolt', 'needle', 'fuel_rod_bolt', 'plasma_grenade','wraith_mortar'}
 STREAK_FADE = {'sniper_trail': 0, 'rocket': 150, 'flame': 190, 'needle': 200, 'ar_tracer': 80, 'pistol_tracer': 80, 'frag_trail': 170}
 STREAK_BRIGHT_HEAD = {'rocket'}
 # Tracers are drawn over a whole tick of travel (several units): keep their
@@ -234,7 +246,13 @@ STREAK_MIN_WIDTH = {'rocket': 0.1, 'flame': 0.25}   # world widths below these r
 def streak_specs():
     """{name: dict(head, tail, length, width)}, and which names came from the bake."""
     out = {k: dict(v) for k, v in STREAK_DEFAULTS.items()}
-    baked = []
+    vehicle_fx=json.loads((BAKED/'sprites/vehicle_fx.json').read_text())
+    mortar=vehicle_fx.get('ribbon_style')
+    if not isinstance(mortar,dict) or not all(k in mortar for k in ('head','tail','width','length')):
+        raise ValueError('Missing source mortar particle ribbon style')
+    out['wraith_mortar']=dict(mortar,head=tuple(int(v) for v in mortar['head']),
+                              tail=[tuple(int(v) for v in color) for color in mortar['tail']])
+    baked = ['wraith_mortar']
     path = BAKED / 'sprites' / 'streaks.json'
     if path.is_file():
         try:
@@ -350,7 +368,7 @@ def meter_record(j, present):
             bgr555(col(j.get('empty'), (40, 40, 48)))] + bands
 
 
-def tiles_4bpp(im, bank, x0, y0, w, h, meter=None):
+def tiles_4bpp(im, bank, x0, y0, w, h, meter=None, team_keys=False):
     """Row-major 8x8 tiles of a region, 4bpp packed as u32 words. Opaque pixels
     where the meter image's red channel is 1..4 take bank entries 12..15."""
     words = []
@@ -363,6 +381,8 @@ def tiles_4bpp(im, bank, x0, y0, w, h, meter=None):
                 for x in range(8):
                     r, g, b, a = px[x0 + tx * 8 + x, y0 + ty * 8 + y]
                     v = index_of(bank, (r, g, b)) if a else 0
+                    if a and team_keys:
+                        v = TEAM_KEYS.get((r, g, b), 0) or (3 + index_of(bank[3:], (r, g, b)))
                     if a and mp is not None:
                         m = mp[x0 + tx * 8 + x, y0 + ty * 8 + y]
                         if m[3] and 1 <= m[0] <= 4:
@@ -385,6 +405,29 @@ class CWriter:
 
     def define(self, name, value):
         self.header.append('#define %s %s' % (name, value))
+
+
+def viewmodel_cells(pad):
+    """Cover occupied 8x8 tiles with legal OBJ rectangles; retain every source pixel."""
+    shapes = [(64, 64, 0, 3), (64, 32, 1, 3), (32, 64, 2, 3),
+              (32, 32, 0, 2), (32, 16, 1, 2), (16, 32, 2, 2),
+              (32, 8, 1, 1), (8, 32, 2, 1), (16, 16, 0, 1),
+              (16, 8, 1, 0), (8, 16, 2, 0), (8, 8, 0, 0)]
+    alpha = pad.getchannel('A')
+    occupied = {(x, y) for y in range(0, 160, 8) for x in range(0, 256, 8)
+                if alpha.crop((x, y, x + 8, y + 8)).getbbox()}
+    cells = []
+    while occupied:
+        x, y = min(occupied, key=lambda p: (p[1], p[0]))
+        for width, height, shape, size in shapes:
+            if x + width > 256 or y + height > 160:
+                continue
+            tiles = {(xx, yy) for yy in range(y, y + height, 8) for xx in range(x, x + width, 8)}
+            if tiles <= occupied:
+                cells.append((x - 16, y, width, height, shape, size))
+                occupied -= tiles
+                break
+    return cells
 
 
 def bitmap_8bpp(images, reserve):
@@ -499,7 +542,16 @@ def main():
     wp = json.loads((OUT / 'world_palette.json').read_text())
     palette = [tuple(c) for c in wp]
     meta = OUT / 'world_palette_meta.json'
-    tex0 = json.loads(meta.read_text()).get('tex0', 32) if meta.is_file() else 32   # skip the unlit sky range
+    palette_meta=json.loads(meta.read_text()) if meta.is_file() else {}
+    tex0 = palette_meta.get('tex0', 32)   # skip the unlit sky range
+    import fx_palette
+    mounted_profile=fx_palette.source(BAKED)
+    mounted_proof=fx_palette.validate(palette,palette_meta,mounted_profile)
+    mounted_meta=json.loads((BAKED/'sprites/vehicle_fx.json').read_text())
+    if mounted_meta['names'][1]!='mortar_charge':
+        raise ValueError('Mounted charge source cell contract missing')
+    charge_first,charge_frames=mounted_meta['params'][1][:2]
+    mounted_unlit_cells=set(mounted_profile['cells'])|set(range(charge_first,charge_first+charge_frames))
     cache = {}
 
     def nearest(rgb):
@@ -514,25 +566,83 @@ def main():
         cache[rgb] = bi
         return bi
 
+    player_rows = RowDictionary()
     for name, im in world_sprite_images():
         data = []
-        for r, g, b, a in im.getdata():
+        for pixel,(r, g, b, a) in enumerate(im.getdata()):
             if not a:
                 data.append(0)
             elif (r, g, b) in TEAM_KEYS:
                 data.append(TEAM_KEYS[(r, g, b)])
+            elif name=='vehicle_fx' and (pixel//im.width//mounted_profile['cell'][1])*mounted_profile['columns']+(pixel%im.width//mounted_profile['cell'][0]) in mounted_unlit_cells:
+                data.append(fx_palette.nearest((r,g,b),palette,palette_meta))
             else:
                 data.append(nearest((r, g, b)))
-        w.array('unsigned char', 'spr_' + name, data, 32)
+        if name.startswith('soldier_'):
+            refs = player_rows.pack(data, im.width, im.height)
+            w.array('unsigned int', 'spr_' + name, refs, 24)
+        else:
+            w.array('unsigned char', 'spr_' + name, data, 32)
         w.define('SPR_%s_W' % name.upper(), im.width)
+    vehicle_fx=json.loads((BAKED/'sprites/vehicle_fx.json').read_text())
+    if vehicle_fx.get('schema')!='hce-gba-mounted-particles-v1' or len(vehicle_fx.get('params',[]))!=6:
+        raise ValueError('Source mounted particle parameters missing')
+    w.parts.append('const short vehicle_fx_params[6][6] __attribute__((aligned(4))) = {'+
+                   ','.join('{'+','.join(str(v) for v in row)+'}' for row in vehicle_fx['params'])+'};')
+    w.header.append('extern const short vehicle_fx_params[6][6];')
+    flare=vehicle_fx.get('flare_params',[])
+    if len(flare)!=4:raise ValueError('Missing source Wraith flare parameters')
+    w.array('short','vehicle_flare_params',flare,4)
+    from cook_vehicle_combat import particle_motion
+    motion=particle_motion(vehicle_fx)
+    w.parts.append('const int vehicle_fx_motion[6][4] __attribute__((aligned(4))) = {'+
+                   ','.join('{'+','.join(map(str,row))+'}' for row in motion)+'};')
+    w.header.append('extern const int vehicle_fx_motion[6][4];')
+    w.define('VEHICLE_FX_PARAM_FIELDS',6)
+    import mortar_glow
+    mortar_core=mortar_glow.load(BAKED)
+    w.array('unsigned char','mortar_glow_frames',mortar_core['indices'],32)
+    w.define('MORTAR_GLOW_CLASSES',mortar_glow.CLASSES)
+    (OUT/'mortar_glow.json').write_text(json.dumps(mortar_core['proof'],indent=2)+'\n')
     # Seated riders (tools/bake/bake_soldier_seated.py): 8 facings x 8 seat poses, 32x48. Not a
     # palette input (world_sprite_images feeds the map cook's palette): the soldier sheets' colours
     # are already there, so this sheet takes the nearest entries and never forces a world re-cook.
     seated = find('sprites/soldier_seated.png')
-    if seated is None or seated.size != (256, 384):
-        seated = Image.new('RGBA', (256, 384), (0, 0, 0, 0))
+    if seated is None or seated.size != (768, 768):
+        raise ValueError('Source-baked seated player sheet missing: expected 768x768')
     data = [0 if not a else TEAM_KEYS[(r, g, b)] if (r, g, b) in TEAM_KEYS else nearest((r, g, b)) for r, g, b, a in seated.getdata()]
-    w.array('unsigned char', 'spr_soldier_seated', data, 32)
+    w.array('unsigned int', 'spr_soldier_seated', player_rows.pack(data, seated.width, seated.height), 24)
+    w.array('unsigned char', 'spr_player_pixels', player_rows.pixels(), 32)
+    w.array('unsigned int', 'spr_player_row_refs', player_rows.references, 24)
+    print('player rows: %d -> %d bytes; all source rows round-trip verified' %
+          (player_rows.raw_bytes, len(player_rows.pixels()) + player_rows.reference_bytes))
+    (OUT / 'player_sprite_report.json').write_text(json.dumps(dict(
+        raw_bytes=player_rows.raw_bytes, pixel_bytes=len(player_rows.pixels()),
+        reference_bytes=player_rows.reference_bytes, unique_rows=len(player_rows.rows),
+        roundtrip=True), indent=2) + '\n')
+    sequences = []
+    for weapon in WEAPONS:
+        metadata = json.loads((BAKED / 'sprites' / ('soldier_' + weapon + '.json')).read_text())
+        if len(metadata['rows']) != 8:
+            raise ValueError('Player animation sequence metadata missing for ' + weapon)
+        for row in metadata['rows']:
+            sequences.extend([row['first'], row['count'], row['duration'] if row['clip'] else 0])
+    w.array('unsigned char', 'player_anim', sequences, 24)
+    for index, state in enumerate(('idle', 'walk', 'fire', 'melee', 'reload', 'air', 'dead', 'crouch')):
+        w.define('PLAYER_' + state.upper(), index)
+    movement=[]
+    states=('back','left','right','crouch_front','crouch_back','crouch_left','crouch_right')
+    for weapon in WEAPONS:
+        metadata=json.loads((BAKED/'players'/('directional_'+weapon+'.json')).read_text())
+        if tuple(row['state'] for row in metadata['rows'])!=states:raise ValueError('Invalid directional cycle order: '+weapon)
+        for row in metadata['rows']:
+            if not row['clip'] or not 0<row['duration']<256:raise ValueError('Invalid source movement clip: '+weapon)
+            movement.extend((32+row['first'],row['count'],row['duration']))
+    w.array('unsigned char','player_move_anim',movement,21)
+    w.define('PLAYER_MOVE_STATES',len(states));w.define('PLAYER_POSES',60)
+    bounds=json.loads((BAKED/'sprites/pickups_physical.json').read_text())
+    if len(bounds['items'])!=12:raise ValueError('Missing source pickup dimensions')
+    w.array('short','pickup_bounds8',[v for row in bounds['items'] for v in row['bounds8']],16)
     w.define('SPR_SOLDIER_SEATED_W', seated.width)
     # seated rows: how far below the seat marker each row's ground line is (world Q8)
     sj = ROOT / 'assets-local' / 'baked' / 'sprites' / 'soldier_seated.json'
@@ -696,8 +806,8 @@ def main():
     base_pal = [0] + [bgr555(c) for c in hud_bank] + [0] * (15 - len(hud_bank))
     hpx = hud.load()
 
-    def remap(src_rect, dst_rect, rgb_fallback):
-        pal = list(base_pal)
+    def remap(src_rect, dst_rect, rgb_fallback, prior=None):
+        pal = list(prior if prior is not None else base_pal)
         x0, y0 = dst_rect[0], dst_rect[1]
         votes = {}
         for yy in range(8):
@@ -722,7 +832,10 @@ def main():
         r = layout.get(name)
         if isinstance(r, dict):
             r = [r['x'], r['y'], r['w'], r['h']]
-        oc += remap(r, rects['shield_full'], rgb)
+        pal = remap(r, rects['shield_full'], rgb)
+        for cap in ('shield_l', 'shield_r'):
+            pal = remap(None, rects[cap], rgb, pal)
+        oc += pal
     flash = (255, 85, 43)
     sc = BAKED / 'hud' / 'shield_colors.json'
     if sc.is_file():
@@ -730,16 +843,34 @@ def main():
             flash = tuple(json.loads(sc.read_text())['hud']['cyborg_mp']['flash']['background_flashing']['rgb'])
         except (KeyError, ValueError, TypeError):
             pass
-    oc += remap(None, rects['shield_empty'], flash)
+    pal = remap(None, rects['shield_empty'], flash)
+    for cap in ('shield_l', 'shield_r'):
+        pal = remap(None, rects[cap], flash, pal)
+    oc += pal
     w.array('unsigned short', 'hud_shield_layer_pal', oc)   # 3 banks of 16: overshield layer 1, layer 2, low-shield flash
     report['shield_layers'] = bool(layout.get('shield_oc1_full'))
     for k, v in offsets.items():
         w.define('HUD_T_%s' % k.upper(), v)
-    wt = []
+    wt, feed_tiles = [], []
     for n in WEAPONS:                         # [weapon][icon 2, reticle 4, reticle_hit 4] tiles
-        wt += per_weapon['icon_' + n] + per_weapon['reticle_' + n] + per_weapon['reticle_%s_hit' % n]
+        icon = find('hud/weapon_icon_%s.png' % n)
+        if icon is None or icon.size != (32, 8): raise ValueError('Missing sourced wide HUD icon: ' + n)
+        wt += tiles_4bpp(icon, hud_bank, 0, 0, 32, 8) + per_weapon['reticle_' + n] + per_weapon['reticle_%s_hit' % n]
+        feed_tiles += per_weapon['icon_' + n]
     w.array('unsigned int', 'obj_hud_wpn_tiles', wt, 8)
-    w.define('HUD_WPN_TILES', 10)
+    w.array('unsigned int', 'obj_hud_feed_tiles', feed_tiles, 8)
+    w.define('HUD_ICON_TILES', 4)
+    w.define('HUD_WPN_TILES', 12)
+    mounted = []
+    mounted_meta = json.loads((BAKED / 'vehicles/hud/manifest.json').read_text())['vehicles']
+    for key in ('warthog', 'ghost', 'scorpion', 'banshee', 'rwarthog', 'turret', 'warthog_mp', 'wraith'):
+        source = mounted_meta[key]
+        if source.get('file'):
+            image = Image.open(BAKED / 'vehicles/hud' / source['file']).convert('RGBA')
+            mounted += tiles_4bpp(image, hud_bank, 0, 0, 16, 16)
+        else:
+            mounted += [0] * 32
+    w.array('unsigned int', 'obj_vehicle_reticle_tiles', mounted, 8)
     # Kill-feed icons (16x8, 2 tiles each) after the 10 weapon icons; missing ones stay blank.
     kill_names = ['kill_melee', 'kill_frag', 'kill_plasma_stick', 'kill_explosion', 'kill_fall', 'kill_suicide', 'kill_headshot']
     kt = []
@@ -822,7 +953,14 @@ def main():
     # frame (idle, fire, and charge for the plasma pistol) keeps its own list of
     # non-empty cells, and only the shown frame is resident (hud.c swaps it), so
     # nothing is dropped: the budget is the largest single frame (VM_MAX_CELLS).
-    max_cells = 0
+    max_cells = max_tiles = 0
+    melee_meta = json.loads((BAKED / 'weapons/melee.json').read_text())['weapons']
+    reload_meta = json.loads((BAKED / 'weapons/reload.json').read_text())
+    reload_phases = ('enter','loop','exit_empty','exit_full')
+    if (reload_meta.get('schema') != 'hce-gba-fp-reload-v1' or not reload_meta.get('armor_mask_exact') or
+        tuple(row['phase'] for row in reload_meta['phases']) != reload_phases):
+        raise ValueError('Missing source shotgun reload phases; run tools/bake_reload.py')
+    melee_timings = []
     firsts, counts, ptr_lines = [], [], []
     meter_info = []
     state_first, state_count, state_weapon, state_map = [], [], -1, []
@@ -833,11 +971,46 @@ def main():
             if im is None:
                 if suffix == '_charge':
                     break
-                im = Image.new('RGBA', (96, 64), (0, 0, 0, 0)); ph_weapon((90, 95, 80))(ImageDraw.Draw(im), (96, 64))
+                raise ValueError('Missing source viewmodel: %s%s' % (name, suffix))
             if im.size != (240, 160):        # older 96x64 bakes sit in the bottom-right corner
                 full = Image.new('RGBA', (240, 160), (0, 0, 0, 0)); full.paste(im, (240 - im.width, 160 - im.height)); im = full
             frames.append(im)
+        while len(frames) < 3:
+            frames.append(frames[1])
+        # Flash/glow layers are source bakes, composited behind the recoil pose.
+        for frame, suffix in ((1, '_flash'), (2, '_charge_glow')):
+            layer = find('weapons/%s%s.png' % (name, suffix))
+            if layer is not None:
+                if layer.size != (240, 160):
+                    raise ValueError('Invalid source effect framing: %s%s' % (name, suffix))
+                frames[frame] = Image.alpha_composite(layer, frames[frame])
+        meta = melee_meta[name]
+        melee_timings += [int(meta['clip_ticks'])] + [int(n) for n in meta['frames_used']]
+        for i in range(4):
+            im = find('weapons/%s_melee_%d.png' % (name, i))
+            if im is None or im.size != (240, 160):
+                raise ValueError('Missing source melee frame: %s %d' % (name, i))
+            frames.append(im)
         report['weapon_' + name] = find('weapons/%s.png' % name) is not None
+        # Source AR radial emitters sit behind the recoil pose. Unused slots
+        # on other weapons alias the fire frame without adding pixel data.
+        for variant in range(4):
+            if name == 'assault_rifle':
+                layer = find('weapons/assault_rifle_flash_star_%d.png' % variant)
+                recoil = find('weapons/assault_rifle_fire.png')
+                if layer is None or layer.size != (240,160):
+                    raise ValueError('Missing source AR flash variant %d' % variant)
+                frames.append(Image.alpha_composite(layer,recoil))
+            else:
+                frames.append(frames[1])
+        # Reload phases use the same source weapon/hand camera and the same
+        # final OBJ palette as idle/fire/melee. Only the shown frame is resident.
+        for row in reload_meta['phases']:
+            for file in row['files']:
+                image = find('weapons/'+file) if name == 'shotgun' else frames[0]
+                if image is None or image.size != (240,160):
+                    raise ValueError('Missing source shotgun reload frame: '+file)
+                frames.append(image)
         # Heat / battery / charge meter (optional bake): weapons/<name>_meter.png,
         # red channel = band 1..4 aligned to the viewmodel. Those pixels take
         # bank entries 12..15 (hud.c recolours them live); the gun keeps 1..11.
@@ -850,6 +1023,7 @@ def main():
             else:
                 m = None
             meters.append(m)
+        meters += [None] * (len(frames) - len(meters))
         has_meter = any(m is not None for m in meters)
         mj = BAKED / 'weapons' / ('%s_meter.json' % name)
         meter_info.append(meter_record(json.loads(mj.read_text()) if has_meter and mj.is_file() else None, has_meter))
@@ -867,30 +1041,52 @@ def main():
                 pair = [find('weapons/%s_%d.png' % (name, st)), find('weapons/%s_fire_%d.png' % (name, st))]
                 if any(im is None or im.size != (240, 160) for im in pair):
                     state_imgs = []; break
+                flash = find('weapons/%s_flash.png' % name)
+                if flash is not None:
+                    pair[1] = Image.alpha_composite(flash,pair[1])
                 state_imgs += pair
             if state_imgs:
                 state_of = [distinct.index(v) for v in sfr]
-        bank = make_bank(frames + state_imgs, limit=11 if has_meter else 15)
+        bank_images = []
+        for image in frames + state_imgs:
+            clean = image.copy()
+            clean.putdata([(0, 0, 0, 0) if px[:3] in TEAM_KEYS else px for px in image.getdata()])
+            bank_images.append(clean)
+        bank = list(TEAM_KEYS) + make_bank(bank_images, limit=8 if has_meter else 12)
         words, cells_xy = [], []
         fr_first, fr_count = [], []
         all_frames = frames + state_imgs
         for fi, f in enumerate(all_frames):
+            if 7 <= fi < 11 and name != 'assault_rifle':
+                fr_first.append(fr_first[1]); fr_count.append(fr_count[1]); continue
+            if 11 <= fi < len(frames) and name != 'shotgun':
+                fr_first.append(fr_first[0]); fr_count.append(fr_count[0]); continue
+            if fi == 2 and name != 'plasma_pistol':
+                # Only this weapon has a charged pose. Other weapons never
+                # select frame 2; share the fire cells instead of duplicating
+                # an unused full-screen frame in cartridge ROM.
+                fr_first.append(fr_first[1]); fr_count.append(fr_count[1])
+                continue
             mpad = meters[fi] if fi < len(meters) else None
             pad = Image.new('RGBA', (256, 160), (0, 0, 0, 0)); pad.paste(f, (16, 0))   # x0 may be -16
-            cells = []
-            for gy in range(5):
-                for gx in range(8):
-                    x0, y0 = 240 - 32 * (8 - gx), gy * 32
-                    if any(px[3] for px in pad.crop((x0 + 16, y0, x0 + 48, y0 + 32)).getdata()):
-                        cells.append((x0, y0))
+            cells = viewmodel_cells(pad)
             if fi >= len(frames):
-                state_first.append(len(cells_xy) // 2); state_count.append(len(cells))
+                state_first.append(len(cells_xy) // 6); state_count.append(len(cells))
             else:
-                fr_first.append(len(cells_xy) // 2); fr_count.append(len(cells))
+                fr_first.append(len(cells_xy) // 6); fr_count.append(len(cells))
             max_cells = max(max_cells, len(cells))
-            for x0, y0 in cells:
-                words += tiles_4bpp(pad, bank, x0 + 16, y0, 32, 32, mpad)
-                cells_xy += [x0, y0]
+            frame_tiles = 0
+            frame_blocks = {}
+            for x0, y0, cw, ch, shape, size in cells:
+                tile_count = cw * ch // 64
+                block = tiles_4bpp(pad, bank, x0 + 16, y0, cw, ch, mpad, team_keys=True)
+                identity = (cw, ch, tuple(block))
+                if identity not in frame_blocks:
+                    frame_blocks[identity] = len(words) // 8
+                    words += block
+                    frame_tiles += tile_count
+                cells_xy += [x0, y0, shape, size, frame_blocks[identity], tile_count]
+            max_tiles = max(max_tiles, frame_tiles)
         while len(fr_first) < 3:              # no charge frame: show the fire frame
             fr_first.append(fr_first[1]); fr_count.append(fr_count[1])
         firsts += fr_first; counts += fr_count
@@ -904,6 +1100,12 @@ def main():
     w.array('unsigned short', 'vm_meter', [v for r in meter_info for v in r])   # [weapon][source, flags, empty, band 1..4 colours]
     w.array('unsigned short', 'vm_frame_first', firsts)                   # [weapon][idle, fire, charge] first cell
     w.array('unsigned char', 'vm_frame_count', counts)
+    w.define('VM_ANIM_FRAMES', 27)
+    w.define('VM_RELOAD_FIRST', 11)
+    for row in reload_meta['phases']:
+        w.define('SHOTGUN_RELOAD_'+row['phase'].upper()+'_TICKS',int(row['ticks']))
+    w.array('unsigned char','vm_shotgun_reload_frames',[int(frame) for row in reload_meta['phases'] for frame in row['frames']],4)
+    w.array('unsigned char', 'vm_melee_timing', melee_timings, 5)
     # Magazine-state frames (needler): [state][idle, fire] first cell / count, and rounds -> state.
     w.define('VM_STATE_WEAPON', state_weapon)
     w.define('VM_STATE_ROUNDS', len(state_map))
@@ -913,12 +1115,18 @@ def main():
     w.define('VM_WEAPONS', len(WEAPONS))
     ar_screen(w)
     w.define('VM_MAX_CELLS', max_cells)
+    w.define('VM_MAX_TILES', max_tiles)
 
     # ---- profile preview: the soldier's idle row at 2x (64x96) for all 8 facings
     # as 4bpp OBJ tiles. Armour keys become bank entries 1..3 so the menu can
     # recolour them live; everything else shares entries 4..15.
     sheet = soldier_sheet('assault_rifle')
-    cells = [sheet.crop((c * SOLDIER_W, 0, (c + 1) * SOLDIER_W, SOLDIER_H)).resize((64, 96), Image.NEAREST) for c in range(8)]
+    cells = []
+    for c in range(8):
+        cell = sheet.crop((c * SOLDIER_W + 16, 0, c * SOLDIER_W + 80, SOLDIER_H))
+        padded = Image.new('RGBA', (64, 96), (0, 0, 0, 0))
+        padded.paste(cell, (0, 0))
+        cells.append(padded)
     plain = [px[:3] for im in cells for px in im.getdata() if px[3] and px[:3] not in TEAM_KEYS]
     if plain:
         q = Image.new('RGB', (len(plain), 1)); q.putdata(plain)
@@ -999,7 +1207,18 @@ def main():
     w.define('MENU_BAKED_LAYOUT', 1 if lay else 0)
     w.define('MENU_ANIM_FRAMES', len(adata))
     w.array('unsigned short', 'menu_anim_pal', [bgr555(c) for c in apal])
-    w.array('unsigned char', 'menu_anim_bitmap', [v for frame in adata for v in frame], 48)
+    packed, offsets, use = bytearray(), [], [0] * 256
+    for frame in adata:
+        raw = bytes(frame)
+        compressed = gba_lz.compress(raw)
+        if gba_lz.decompress(compressed) != raw:
+            raise ValueError('Menu animation LZ77 round trip failed')
+        offsets.append(len(packed)); packed.extend(compressed)
+        for c in raw: use[c] = min(65535, use[c] + 1)
+    w.array('unsigned char', 'menu_anim_lz', packed, 48)
+    w.array('unsigned int', 'menu_anim_offsets', offsets)
+    w.array('unsigned short', 'menu_anim_counts', use)
+    print('menu animation: %d -> %d bytes (lossless, every frame verified)' % (sum(map(len, adata)), len(packed)))
     (OUT / 'menu_layout.json').write_text(json.dumps(lay, indent=2))
     w.array('unsigned short', 'title_pal', [bgr555(c) for c in tpal])
     w.array('unsigned char', 'title_bitmap', tdata, 48)

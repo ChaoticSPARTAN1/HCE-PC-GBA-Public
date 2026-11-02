@@ -12,6 +12,7 @@ along +Halo-Y, yaw increases clockwise seen from above (toward +X); row 80 is
 the horizon, row 0 is +46.8 degrees up, row 119 is -22.8 degrees down.
 """
 import math
+import re
 import struct
 import sys
 from pathlib import Path
@@ -37,10 +38,12 @@ SKY_MODEL = r'sky\mp clear afternoon\mp clear afternoon'
 def sky_tag(cache):
     sc = cache.map.scenario
     skies = cache.block(sc.address + cache.fields('Scenario')['skies'], 'ScenarioSky', 8)
-    return cache.dependency(skies[0], 'sky ')
+    return cache.dependency(skies[0], 'sky ') if skies else None
 
 
 def fog_colour(cache, sky):
+    if sky is None:
+        return (0, 0, 0)  # No scenario sky: an enclosed map has no outdoor sky colour.
     f = cache.fields('Sky')
     rgb = struct.unpack('<3f', cache.read(sky.address + f['outdoor fog color'], 12))
     return tuple(int(round(c * 255)) for c in rgb)
@@ -79,6 +82,7 @@ def sky_material(cache, tag):
              emissive=(0.0, 0.0, 0.0), spec=0.0, blend=None, alpha_test=0.35, two_sided=True, tint=None)
     maps = _maps(cache, tag) if tag.group_name in ('schi', 'sotr') else []
     short = tag.name.split('\\')[-1]
+    role = shader_role(tag.name)
     if not maps:
         # other maps' skies may use other shader kinds: the base map (senv) opaque, else grey
         base = cache.dependency(tag.address + cache.fields('ShaderEnvironment')['base map']) if tag.group_name == 'senv' else None
@@ -86,13 +90,15 @@ def sky_material(cache, tag):
         im.putalpha(255)
         m['texture'] = Texture(im)
         m['alpha_test'] = 0.0
-    elif short.startswith('sky'):
+    elif role in ('sky', 'space'):
         # dome: the gradient map is the last Chicago stage (stars/twinkle are night detail)
         grad = cache.image(maps[-1][0], target=256).convert('RGBA')
         grad.putalpha(255)
         m['texture'] = Texture(grad)
         m['alpha_test'] = 0.0
-    elif short.startswith('clouds') and len(maps) >= 2:
+        if role == 'space':
+            m['scale'] = maps[-1][1:]
+    elif role == 'clouds' and len(maps) >= 2:
         mask, _, _ = maps[0]
         colour, us, _ = maps[1]
         m['texture'] = composed(cache.image(colour, target=256), us, cache.image(mask, target=256))
@@ -102,7 +108,26 @@ def sky_material(cache, tag):
         m['texture'] = Texture(cache.image(maps[0][0], target=512))
         m['alpha_test'] = 0.04
         m['blend'] = 'alpha'      # the plates' authored alpha fades the ring base into the haze
+    if role in ('space','galaxy') and tag.group_name in ('schi','sotr'):
+        kind = 'ShaderTransparentChicago' if tag.group_name == 'schi' else 'ShaderTransparentGeneric'
+        blend = struct.unpack('<H', cache.read(tag.address + cache.fields(kind)['framebuffer blend function'], 2))[0]
+        if blend == 3:
+            m['blend'] = 'add'
+    m['sky_role'] = role
+    m['source_bitmaps'] = [row[0].name for row in maps if row[0]]
+    m['selected_bitmap'] = (maps[-1][0].name if role in ('sky','space') else maps[0][0].name) if maps and maps[0][0] else None
     return m
+
+
+def shader_role(name):
+    """The PC shader names prefix the layer with a map name, unlike Xbox names."""
+    words = re.split(r'[ _]+', name.split('\\')[-1].lower())
+    return next((role for role in ('sky', 'clouds', 'ring', 'threshold', 'basis', 'space', 'galaxy', 'horizon') if role in words), 'other')
+
+
+def part_role(part):
+    role = part['region'].split('.')[-1]
+    return role if role in ('sky', 'clouds', 'ring', 'threshold', 'basis', 'space', 'galaxy', 'horizon') else part['material']['sky_role']
 
 
 def direction(yaw_deg, pitch_deg):
@@ -130,15 +155,15 @@ def render_views(parts):
         # The dome is a backdrop: the ring and planets sit beyond it (the source blends the dome
         # over them), and the cloud layer is nearest. Draw back to front, clearing depth between.
         frame = None
-        for layer in (('sky',), ('ring', 'threshold', 'basis'), ('clouds',)):
-            sel = [p for p in parts if p['region'].split('.')[-1] in layer]
+        for layer in (('sky', 'space'), ('galaxy',), ('ring', 'threshold', 'basis'), ('horizon', 'clouds')):
+            sel = [p for p in parts if part_role(p) in layer]
             frame, _ = raster.render(sel, cam, raster.default_rig(), frame=frame, cull=None, lit=False)
             frame.z = [math.inf] * (frame.w * frame.h)
         views.append((yaw, cam, frame))
     return views
 
 
-def stitch(views, fog):
+def stitch(views, fog, flat=False):
     """Sample every panorama pixel (at SS) from the view whose yaw is nearest."""
     pw, ph = W * SS, H * SS
     out = Image.new('RGBA', (pw, ph))
@@ -171,13 +196,13 @@ def stitch(views, fog):
     known = [h for h in horizon_rgb if h]
     mean = tuple(sum(h[i] for h in known) // max(1, len(known)) for i in range(3)) + (255,) if known else fog + (255,)
     for c in range(pw):
-        own = horizon_rgb[c] or mean
+        own = fog + (255,) if flat else horizon_rgb[c] or mean
         for r in range(ph):
             if px[c, r][3] == 0:
                 if r < HORIZON * SS:
                     px[c, r] = own
                 else:
-                    base = mean
+                    base = fog + (255,) if flat else mean
                     t = min(1.0, (r - HORIZON * SS) / float(ph - HORIZON * SS))
                     t = t ** 0.7
                     px[c, r] = tuple(int(base[i] * (1 - t) + fog[i] * t) for i in range(3)) + (255,)
@@ -193,29 +218,38 @@ def main(name='beavercreek'):
     cache = halo.Cache(name)
     sky = sky_tag(cache)
     fog = fog_colour(cache, sky)
-    model = SKY_MODEL if name == 'beavercreek' else sky_model_name(cache, sky)   # other maps: their sky tag's model
-    if not model:
-        print('%s: sky %s has no model; no panorama' % (name, sky.name))
-        return 1
+    model = SKY_MODEL if name == 'beavercreek' else sky_model_name(cache, sky) if sky else None
+    fallback = not model
+    source_cache = cache
+    if fallback:
+        # Explicit small backdrop for maps without source sky geometry. Reuse the
+        # owned ring plate, never an invented silhouette or an uninitialised sky.
+        source_cache = halo.Cache('beavercreek')
+        model = SKY_MODEL
     with Timer('sky model'):
-        parts = cache.model(model, material_reader=sky_material)
+        parts = source_cache.model(model, material_reader=sky_material)
+        if fallback:
+            parts = [p for p in parts if part_role(p) == 'ring']
+        if not parts:
+            raise ValueError('Sky has no supported source layers: '+name)
     with Timer('sky views x%d' % VIEWS):
         views = render_views(parts)
     with Timer('sky stitch'):
-        big = stitch(views, fog)
+        big = stitch(views, fog, flat=fallback)
     with Timer('sky downsample + palette'):
-        small = big.resize((W, H), Image.Resampling.BOX).convert('RGBA')
+        width,height,horizon = (W//2,H//2,HORIZON//2) if fallback else (W,H,HORIZON)
+        small = big.resize((width, height), Image.Resampling.BOX).convert('RGBA')
         small.putalpha(255)
         # Circular continuity before quantisation: the panorama wraps (column W-1 is the
         # neighbour of column 0), so cross-fade the SEAM_BLEND columns either side toward the
         # seam mean so the wrap difference is no larger than an ordinary neighbour step.
         spx = small.load()
-        for y in range(H):
-            a, b = spx[0, y], spx[W - 1, y]
+        for y in range(height):
+            a, b = spx[0, y], spx[width - 1, y]
             seam = tuple((a[i] + b[i]) / 2.0 for i in range(3))
             for k in range(SEAM_BLEND):
                 w = (SEAM_BLEND - k) / float(SEAM_BLEND + 1)
-                for c in (k, W - 1 - k):
+                for c in (k, width - 1 - k):
                     q = spx[c, y]
                     spx[c, y] = tuple(int(round(q[i] * (1 - w) + seam[i] * w)) for i in range(3)) + (255,)
         pal = pixel.build_palette([small], COLOURS)
@@ -223,32 +257,34 @@ def main(name='beavercreek'):
         # After quantisation every row's wrap step must stay within the row's median neighbour
         # step + 12 (check_baked rule); re-snap the last column where the palette split the seam.
         fpx = final.load()
-        for y in range(H):
-            diffs = sorted(sum(abs(fpx[c, y][i] - fpx[c + 1, y][i]) for i in range(3)) for c in range(W - 1))
+        for y in range(height):
+            diffs = sorted(sum(abs(fpx[c, y][i] - fpx[c + 1, y][i]) for i in range(3)) for c in range(width - 1))
             limit = diffs[len(diffs) // 2] + 12
             a = fpx[0, y]
-            if sum(abs(a[i] - fpx[W - 1, y][i]) for i in range(3)) > limit:
-                mean = tuple((a[i] + fpx[W - 2, y][i]) // 2 for i in range(3))
+            if sum(abs(a[i] - fpx[width - 1, y][i]) for i in range(3)) > limit:
+                mean = tuple((a[i] + fpx[width - 2, y][i]) // 2 for i in range(3))
                 q = pal[pixel.nearest(pal, mean)]
                 if sum(abs(a[i] - q[i]) for i in range(3)) > limit:
                     q = a[:3]
-                fpx[W - 1, y] = tuple(q) + (255,)
+                fpx[width - 1, y] = tuple(q) + (255,)
     pixel.save(final, out_path('sky/%s_sky.png' % name))
     colours = sorted(pixel.opaque_colours(final))
     write_json('sky/%s_sky.json' % name, dict(
-        width=W, height=H, horizon_row=HORIZON, px_per_degree=round(PPD, 4),
+        width=width, height=height, horizon_row=horizon, px_per_degree=round(width/360, 4),
         yaw0='+Halo-Y, clockwise from above toward +X',
         pitch='row 80 = 0 deg, same px/deg vertically: row 0 = +%.1f deg, row 119 = -%.1f deg' % (HORIZON / PPD, (H - HORIZON - 1) / PPD),
         colors=['#%02X%02X%02X' % c for c in colours], fog_color=list(fog),
-        source=dict(cache='%s.map' % name, sky=sky.name, model=model),
-        assumptions=('Sky model used exactly as authored (node "frame sky" identity), centred on the camera with no '
+        source=dict(cache='%s.map' % name, sky=sky.name if sky else None, model=model, model_cache=source_cache.name),
+        fallback=fallback, fallback_rule='flat scenario outdoor fog colour plus owned ring plate' if fallback else None,
+        source_layers=[dict(region=p['region'],shader=p['material']['name'],role=part_role(p),selected_bitmap=p['material']['selected_bitmap']) for p in parts],
+        assumptions=('Sky model used as authored (node "frame sky" identity), centred on the camera with no '
                      'scenario rotation; the sky animation graph is ignored (static frame). Dome colour = the '
-                     '"sky clear blue" gradient stage only (star/twinkle night stages dropped for afternoon). '
-                     'Clouds = cloud mask alpha x clouds colour (scale 6). Ring/planet plates use their texture alpha. '
+                     'final sky/space Chicago stage, with animated star masks/twinkle omitted. '
+                     'Two-stage clouds combine the source mask and colour scale; single-stage clouds use their source RGBA. Ring/planet plates use their texture alpha. '
                      'No distance fog on the sky itself; rows below the horizon fade from the horizon colour to the '
                      'outdoor fog colour. Stitched from %d perspective views, nearest-view sampling, 2x box filter.' % VIEWS)))
     print('  sky colours', len(colours))
-    return len(colours)
+    return 0
 
 
 if __name__ == '__main__':

@@ -14,6 +14,7 @@
 #include "controls.h"
 #include "tuning_data.h"
 #include "vehicle.h"
+#include "vehicle_combat_data.h"
 
 #define MAX_ACTORS  4
 #define MAX_PROJ    48          // flame particles live briefly but come 15 a second per flamethrower
@@ -53,9 +54,10 @@ EWRAM_BSS static u8 map_streak_style[STREAK_TYPES * STREAK_REC];
 
 enum { W_PISTOL, W_AR, W_SNIPER, W_ROCKET, W_NEEDLER, W_PLASMA, W_SHOTGUN, W_PPISTOL, W_FUELROD, W_FLAME, NUM_W, W_NONE = 255 };
 enum { P_NONE, P_ROCKET, P_NEEDLE, P_PLASMA, P_FRAG, P_PNADE, P_PPBOLT, P_OVERCHARGE, P_FUELROD, P_FLAME,
-       P_VBOLT, P_TBOLT, P_SHELL, P_VFUELROD };   // vehicle weapons (game.c "vehicles"; vehicle.h)
+       P_VBOLT, P_TBOLT, P_SHELL, P_VFUELROD, P_MORTAR };   // vehicle weapons
 enum { FX_EXPLODE, FX_SPARK, FX_SHIELD, FX_SMOKE, FX_FREXPLODE, FX_PELLET, FX_FRAGEXP, FX_PNADEEXP, FX_COLUMN, FX_CLODS, FX_SUPER,
-       FX_IMP = 16 };                                  // FX_IMP + IM_*: an impacts.png sequence (art_data impact_seq)
+       FX_MORTAR_CHARGE,FX_MORTAR_SMOKE,FX_MORTAR_TRAIL,FX_MORTAR_BLAST,FX_MORTAR_RING,
+       FX_IMP = 16, FX_VEHICLE_FLASH = 128 };            // FX_IMP + IM_*: impacts.png; vehicle flash is a source attachment
 EWRAM_BSS static u8 stuck_flash;             // render-only: blue screen-edge flash after this console's player is stuck
 // Pickup kinds: weapons are their W_ id (tools/cook_art.py PICKUP_KINDS), then these.
 enum { K_FRAG = NUM_W, K_PLASMA_NADE, K_HEALTH, K_OVERSHIELD, K_CAMO };
@@ -146,7 +148,8 @@ typedef struct {
 // Traversal state per actor (EWRAM: IWRAM is full). Sim state: in sim_hash.
 typedef struct { s16 telefrag; u8 tp_src, blocking, lift, tuck, gfrac, ground_t, block_tp, exit_t; } ActorX;   // exit_t: bot step-hop ticks
 typedef struct { s32 x, y, z, vx, vy, vz; u8 type, owner, target, bounces; s16 life; } Proj;
-typedef struct { s32 x, y, z; u8 type, frame, timer, active; } Fx;
+typedef struct { s16 x, y, z, vx, vy, vz; u8 type, frame, timer, active; } Fx; // presentation Q8 positions/Q12 velocities, unchanged 16-byte pool
+_Static_assert(sizeof(Fx)==16,"FX pool budget");
 typedef struct { s32 x, y, z; u8 kind, present, dynamic; s16 timer, respawn, mag, reserve; } Pickup;
 typedef struct { s16 forward, strafe, turn, pitch_d; u8 fire, fire_hit, jump, swap, grenade, pickup, melee, reload, nosmart, vuse; } Cmd;   // vuse: 1 enter, 2 leave, 3 change seat, 4 flip a vehicle
 
@@ -239,10 +242,27 @@ static s32 player_dist8(s32 x, s32 y, s32 z) {
 
 // Baked Halo sound events (tools/bake/audio); fall back to PSG inside sfx().
 void sfx_event(int event, s32 dist_q8, int prio);
+void sfx_event_owner(int event, s32 dist_q8, int prio, u8 owner);
+void audio_stop_owner_event(u8 owner, int event);
 static void actor_sound(const Actor *a, int ev, int prio) { if (ev >= 0) sfx_event(ev, player_dist8(x8(a), y8(a), z8(a)), prio); }
 // A baked event, or its stand-in while that sample is not baked yet (length 0).
-static int ev_or(int ev, int alt) { return ev >= 0 && ev < SFX_EVENTS && sfx_len[ev] ? ev : alt; }
+static int ev_or(int ev, int alt) { (void)alt; return ev >= 0 && ev < SFX_EVENTS && sfx_len[ev] ? ev : -1; }
 static int weapon_reload_ev(int w) { return ev_or(wdefs[w].reload_ev, wdefs[w].reload_alt); }
+// Only reload one-shots carry an actor owner. Cancelling one must not cut off
+// another player's reload, a weapon report or an engine loop.
+static void actor_reload_sound(const Actor *a, int ev, int prio) {
+    if (ev < 0) return;
+    u8 owner = (u8)(a - act + 1);
+    audio_stop_owner_event(owner, ev);   // one shell insertion at a time
+    sfx_event_owner(ev, player_dist8(x8(a), y8(a), z8(a)), prio, owner);
+}
+static void reload_visual_cancel(const Actor *a);
+static void cancel_reload(Actor *a) {
+    int w = a->weapon[a->cur];
+    if (w < NUM_W) audio_stop_owner_event((u8)(a - act + 1), weapon_reload_ev(w));
+    a->reload = 0;
+    reload_visual_cancel(a);
+}
 static int overheat_ev(int w) {
     return w == W_PPISTOL ? EV_OVERHEAT_PLASMA_PISTOL : w == W_FUELROD ? ev_or(EV_OVERHEAT_FUEL_ROD, EV_OVERHEAT) : EV_OVERHEAT;
 }
@@ -254,16 +274,50 @@ static s8 next_splash_icon = -1;             // kill-feed icon for the next spla
 // Fire frames, muzzle flashes and hitscan tracers. The sim writes these (and
 // ages them per tick) but never reads them back; they are not hashed and use
 // no rng(), so they cannot change a lockstep or replay result.
-typedef struct { u8 flash, fire, melee, seq, seen, prev, hit, hit_os; } ActorVis;   // hit: shield flare ticks (hit_os: overshield)
+typedef struct { u8 flash, fire, melee, seq, seen, prev, hit, hit_os, shell, body_fire, body_melee;
+    u8 reload_phase, reload_age, reload_empty; } ActorVis;
+_Static_assert(sizeof(ActorVis) == 14, "Reload visuals must use only three bytes per actor");
 EWRAM_BSS static ActorVis avis[MAX_ACTORS];
+enum { RLV_NONE, RLV_ENTER, RLV_LOOP, RLV_EXIT_EMPTY, RLV_EXIT_FULL };
+static const u8 reload_visual_ticks[] = { 0, SHOTGUN_RELOAD_ENTER_TICKS, SHOTGUN_RELOAD_LOOP_TICKS,
+    SHOTGUN_RELOAD_EXIT_EMPTY_TICKS, SHOTGUN_RELOAD_EXIT_FULL_TICKS };
+static void reload_visual_cancel(const Actor *a) {
+    ActorVis *v = &avis[a - act];
+    v->reload_phase = v->reload_age = v->reload_empty = 0;
+}
+static void reload_visual_enter(const Actor *a) {
+    ActorVis *v = &avis[a - act];
+    v->reload_phase = RLV_ENTER; v->reload_age = 0; v->reload_empty = a->mag[a->cur] == 0;
+    v->fire = v->flash = v->melee = 0;
+}
+static void reload_visual_loop(const Actor *a) {
+    ActorVis *v = &avis[a - act]; v->reload_phase = RLV_LOOP; v->reload_age = 0;
+}
+static void reload_visual_finish(Actor *a) {
+    int empty = avis[a - act].reload_empty;
+    cancel_reload(a);
+    avis[a - act].reload_phase = empty ? RLV_EXIT_EMPTY : RLV_EXIT_FULL;
+}
 // Ticks the viewmodel fire frame / muzzle flash shows per shot: shorter than
 // the weapon's refire time, so semi-automatics return to idle between shots.
 static const u8 fire_vis_ticks[NUM_W] = { 2, 1, 4, 5, 2, 2, 4, 3, 5, 1 };
 static void shot_visual(const Actor *a, int ticks) {
     ActorVis *v = &avis[a - act];
-    v->flash = ticks; v->fire = ticks < 3 ? 3 : ticks; v->seq++;
+    reload_visual_cancel(a);
+    v->flash = ticks; v->fire = ticks < 3 ? 3 : ticks; v->seq++; v->melee = 0;
+    int w = a->weapon[a->cur];
+    v->body_fire = w < NUM_W ? player_anim[(w * 8 + PLAYER_FIRE) * 3 + 2] : 0;
+    v->body_melee = 0;
 }
-static void melee_visual(const Actor *a) { ActorVis *v = &avis[a - act]; v->melee = 6; v->fire = 6; }
+static void melee_visual(const Actor *a) {
+    ActorVis *v = &avis[a - act];
+    reload_visual_cancel(a);
+    int w = a->weapon[a->cur];
+    v->melee = w < NUM_W ? vm_melee_timing[w * 5] : 0;
+    v->body_melee = w < NUM_W ? player_anim[(w * 8 + PLAYER_MELEE) * 3 + 2] : 0;
+    v->body_fire = 0;
+    v->fire = v->flash = 0;
+}
 
 // Hitscan tracers: muzzle -> hit point. Bullets and pellets show their last
 // tick of travel (TR_SPEED) as a motion-blurred streak. The sniper's smoke
@@ -301,11 +355,27 @@ static void spawn_tracer(const Actor *a, s32 x1, s32 y1, s32 z1, int style, int 
 }
 
 // ---------------------------------------------------------------- effects
-static void spawn_fx(s32 x, s32 y, s32 z, int type) {
+static Fx *spawn_fx(s32 x, s32 y, s32 z, int type) {
+    // Source world vertices/spawns are signed Q8. Reject off-map presentation
+    // points outside that range instead of wrapping a moving particle on screen.
+    if (x<-32768 || x>32767 || y<-32768 || y>32767 || z<-32768 || z>32767) return 0;
     for (int i = 0; i < MAX_FX; i++) if (!fx[i].active) {
-        fx[i] = (Fx){ x, y, z, type, 0, 0, 1 };
-        return;
+        fx[i] = (Fx){ x, y, z, 0, 0, 0, type, 0, 0, 1 };
+        return &fx[i];
     }
+    if (type==FX_MORTAR_BLAST || type==FX_MORTAR_RING) {
+        // Overlapping mortar flights can exhaust the bounded particle pool.
+        // Keep both source impact components by retiring the oldest expendable
+        // mortar puff; its live head and ribbon have independent render paths.
+        int oldest=-1;
+        for (int i=0;i<MAX_FX;i++) if (fx[i].type>=FX_MORTAR_CHARGE && fx[i].type<=FX_MORTAR_TRAIL &&
+            (oldest<0 || fx[i].timer>fx[oldest].timer)) oldest=i;
+        if (oldest>=0) {
+            fx[oldest]=(Fx){x,y,z,0,0,0,type,0,0,1};
+            return &fx[oldest];
+        }
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------- impact decals and debris
@@ -347,11 +417,32 @@ static int in_water(s32 x, s32 y, s32 z) {
 }
 
 static void spawn_decal(s32 x, s32 y, s32 z, const V3 *n, int kind) {
+    if ((unsigned)kind >= DC_KINDS) return;
+    // Projectile and hitscan impacts are nudged1/16unit toward the camera for
+    // their particles. Reattach the mark to the real surface before storing it;
+    // a particle offset must not become a floating decal plane.
+    V3 from={x+(n->x>>6),y+(n->y>>6),z+(n->z>>6)};
+    V3 to={x-(n->x>>6),y-(n->y>>6),z-(n->z>>6)}, hit, normal;
+    if (!col_ray(&from,&to,&hit,&normal)) return;
+    x=hit.x;y=hit.y;z=hit.z;n=&normal;
     int scorch = kind == DC_EXPLOSION || kind == DC_FUELROD || kind == DC_PNADE;
     int i = scorch ? MAX_DECALS + decal_next[1] : decal_next[0];
     if (scorch) decal_next[1] = (decal_next[1] + 1) % MAX_SCORCH;
     else decal_next[0] = (decal_next[0] + 1) % MAX_DECALS;
-    decals[i] = (Decal){ x, y, z, n->x >> 5, n->y >> 5, n->z >> 5, kind, 0 };
+    // +1.0 Q12 becomes128 atQ7: clamp before the signed byte conversion,
+    // otherwise an axis-aligned floor normal wraps to-128 and faces backwards.
+    s32 nx=n->x>>5,ny=n->y>>5,nz=n->z>>5;
+    nx=nx>127?127:nx<-127?-127:nx;ny=ny>127?127:ny<-127?-127:ny;nz=nz>127?127:nz<-127?-127:nz;
+    decals[i] = (Decal){ x, y, z, nx, ny, nz, kind, 0 };
+}
+
+static void tick_decals(void) {
+    for (int i=0;i<MAX_DECALS+MAX_SCORCH;i++) {
+        Decal *d=&decals[i];
+        if (d->kind>=DC_KINDS) continue;
+        u16 end=decal_time[d->kind*3];
+        if (d->age>=end || ++d->age>=end) d->kind=255;
+    }
 }
 
 static inline void spawn_imp(s32 x, s32 y, s32 z, int seq) { spawn_fx(x, y, z, FX_IMP + seq); }
@@ -378,8 +469,10 @@ static void blast_marks(s32 x, s32 y, s32 z, int kind, int column) {
     s32 fy; s16 ny;
     if (in_water(x, y, z)) { spawn_imp(x, water_box[0], z, IM_WATER_SPLASH); return; }
     if (!col_floor(x, y + 32, z, &fy, &ny) || fy < y - 384) return;   // airbursts above 1.5 units leave no mark
-    V3 up = { 0, 4096, 0 };
-    spawn_decal(x, fy, z, &up, kind);
+    V3 up = { 0, 4096, 0 }, from={x,fy+8,z}, to={x,fy-8,z}, hit;
+    // Explosion marks follow the actual sloped floor, not an assumed up plane.
+    if (col_ray(&from,&to,&hit,&up)) spawn_decal(hit.x,hit.y,hit.z,&up,kind);
+    else spawn_decal(x,fy,z,&up,kind);
     if (column) { spawn_fx(x, fy, z, FX_COLUMN); spawn_fx(x, fy, z, FX_CLODS); }
     else spawn_imp(x, fy, z, IM_GRENADE_DUST);
 }
@@ -398,6 +491,7 @@ static void give_loadout(Actor *a) {
 }
 
 static void spawn_actor(Actor *a) {
+    cancel_reload(a);
     int best = 0; s32 bestd = -1;
     for (int k = 0; k < 12; k++) {
         int s = rng_range(WORLD_SPAWNS);
@@ -421,6 +515,7 @@ static void spawn_actor(Actor *a) {
     a->crouch = 0; a->zoom = 0; a->flashlight = 0;
     a->cooldown = 10; a->reload = 0; a->shield_delay = 0; a->fire_anim = 0;
     avis[a - act].flash = avis[a - act].fire = avis[a - act].melee = 0;
+    avis[a - act].body_fire = avis[a - act].body_melee = 0;
     a->needles_stuck = 0;   // embedded needles die with the old body (update_projectiles)
     a->target = -1; a->path_len = 0; a->goal_t = 0; a->react = 0;
     *AX(a) = (ActorX){ 0, 255, 0, 0, 0, 0, 0, 255, 0 };
@@ -457,12 +552,14 @@ static void feed_push(int killer, int victim, int icon, int head) {
 
 EWRAM_BSS static s8 death_icon;                   // kill-feed icon for an attacker-less death other than a fall (telefrag)
 static void kill_actor(Actor *v, int attacker) {
+    cancel_reload(v);
     if (!v->alive) return;
     veh_unseat(v);
     v->alive = 0; v->respawn = RESPAWN_TICKS; v->deaths++; v->spree = 0;
     drop_weapon(v);
     int vi = v - act;
-    sfx(SFX_DIE, player_dist8(x8(v), y8(v), z8(v)));
+    int death_ev = attacker < 0 ? EV_DEATH_FALLING : dmg_kind == DK_SPLASH ? EV_DEATH_VIOLENT : EV_DEATH;
+    sfx_event(death_ev, player_dist8(x8(v), y8(v), z8(v)), 3);
     if (attacker == vi || attacker < 0) {
         if (setup.suicide_penalty) v->kills--;      // CE Slayer: a suicide or fall costs a kill (setting; agreed in link SETTINGS)
         feed_push(255, vi, attacker < 0 ? (death_icon ? death_icon - 1 : ICON_KILL_FALL) : dmg_icon == ICON_KILL_FRAG || dmg_icon == ICON_KILL_PLASMA_STICK ? dmg_icon : ICON_KILL_SUICIDE, 0);
@@ -542,7 +639,7 @@ static void damage(Actor *v, int attacker, int amount, int smul, int hmul, int h
         int aw = attacker >= 0 ? act[attacker].weapon[act[attacker].cur] : W_NONE;
         camo_break(v, (dmg_kind == DK_HITSCAN || dmg_kind == DK_PELLET || dmg_kind == DK_PROJ || dmg_kind == DK_FLAME) && aw < NUM_W ? tune_camo_hit[aw] : 256);
     }
-    if (v->shield > 0 || v->overshield > 0) { ActorVis *hv = &avis[v - act]; hv->hit = 8; hv->hit_os = v->overshield > 0; }   // render-only flare
+    if (v->shield > 0 || v->overshield > 0) { ActorVis *hv = &avis[v - act]; hv->hit = 8; hv->hit_os = v->overshield > 0; hv->shell = 30; }
     if (head == 2) { kill_actor(v, attacker); return; }         // sniper headshot
     if (v->overshield > 0) {
         int sd = amount * smul / 4;
@@ -922,7 +1019,46 @@ static void pp_charge(Actor *a, const Cmd *c) {
     a->charge = 0;
 }
 
+// Reload is an inventory transfer, never a firing shortcut. All entry points
+// use the same guard; only a completed magazine/shell stage moves reserve ammo.
+static int begin_reload(Actor *a) {
+    int w = a->weapon[a->cur];
+    if (w >= NUM_W || a->reload > 0) return 0;
+    const WeaponDef *d = &wdefs[w];
+    if (d->energy || d->reload == 0 || a->reserve[a->cur] <= 0 || a->mag[a->cur] >= d->mag) return 0;
+    a->reload = w == W_SHOTGUN ? SHOTGUN_RELOAD_ENTER_TICKS : d->reload;
+    if (w == W_SHOTGUN) reload_visual_enter(a);
+    a->zoom = 0; a->charge = 0; a->fire_anim = 0;
+    actor_reload_sound(a, weapon_reload_ev(w), 2);
+    return 1;
+}
+
+static void tick_reload(Actor *a, const Cmd *c) {
+    if (a->reload <= 0) return;
+    int w = a->weapon[a->cur];
+    if (w >= NUM_W || wdefs[w].energy || a->reserve[a->cur] <= 0) { cancel_reload(a); return; }
+    // Apply accepted action interruptions before an expiring stage can insert
+    // ammo. An unavailable grenade or a blocked melee does not cancel a reload.
+    if (actor_veh[a - act] < 0 && ((c->swap && a->weapon[a->cur ^ 1] < NUM_W) ||
+        (a->cooldown == 0 && (c->melee || (c->grenade && (a->frags || a->plasmas)))))) {
+        cancel_reload(a); return;
+    }
+    if (--a->reload > 0) return;
+    const WeaponDef *d = &wdefs[w];
+    int need = d->mag - a->mag[a->cur];
+    if (need <= 0) { cancel_reload(a); return; }
+    if (w == W_SHOTGUN) need = 1;
+    if (need > a->reserve[a->cur]) need = a->reserve[a->cur];
+    a->mag[a->cur] += need; a->reserve[a->cur] -= need;
+    if (w == W_SHOTGUN) {
+        if (a->reserve[a->cur] > 0 && a->mag[a->cur] < d->mag) {
+            a->reload = SHOTGUN_RELOAD_LOOP_TICKS; reload_visual_loop(a); actor_reload_sound(a, EV_RELOAD_SHOTGUN, 1);
+        } else { reload_visual_finish(a); actor_sound(a, EV_PUMP_SHOTGUN, 1); }
+    } else cancel_reload(a);
+}
+
 static int do_melee(Actor *a, int force) {
+    if (force) cancel_reload(a);
     for (int i = 0; i < nact; i++) {
         Actor *v = &act[i];
         if (v == a || !v->alive) continue;
@@ -950,19 +1086,19 @@ static int do_melee(Actor *a, int force) {
 static void try_fire(Actor *a, int hit, int held, int smart) {
     if (a->cooldown > 0) return;
     int w = a->weapon[a->cur];
-    if (w == W_NONE) return;
+    if (w >= NUM_W) return;
     const WeaponDef *d = &wdefs[w];
     // The shotgun loads shell by shell; pulling the trigger with a shell in the tube interrupts it.
     if (a->reload > 0) {
-        if (w == W_SHOTGUN && hit && a->mag[a->cur] > 0) a->reload = 0;
+        if (w == W_SHOTGUN && hit && a->mag[a->cur] > 0) cancel_reload(a);
         else return;
     }
-    if (!(d->automatic ? held : hit)) return;
+    if (!((w == W_PISTOL ? setup.pistol_auto : d->automatic) ? held : hit)) return;
     if (a->overheat) return;
     // smart melee when someone is in your face (CLASSIC layout and bots; HCE melees on B)
     if (hit && smart && do_melee(a, 0)) return;
     if (a->mag[a->cur] <= 0) {
-        if (!d->energy && a->reserve[a->cur] > 0) { a->reload = d->reload + (w == W_SHOTGUN ? 8 : 0); actor_sound(a, weapon_reload_ev(w), 2); }
+        if (begin_reload(a)) return;
         else if (!d->energy && hit) { a->cooldown = 10; if (LOCAL(a)) sfx_event(EV_EMPTY, 0, 2); }
         return;
     }
@@ -1017,6 +1153,7 @@ static void throw_grenade(Actor *a) {
     if (!a->nade_type && a->frags <= 0 && a->plasmas > 0) a->nade_type = 1;
     if (a->nade_type) { if (a->plasmas <= 0) return; a->plasmas--; }
     else { if (a->frags <= 0) return; a->frags--; }
+    cancel_reload(a);
     a->cooldown = 15; camo_break(a, 256);
     fire_projectile(a, a->nade_type ? P_PNADE : P_FRAG, 1400, 1600 + (human_aim(a) ? pitch_slope(a) : 0));   // humans throw along their look
     sfx(SFX_THROW, player_dist8(x8(a), y8(a), z8(a)));
@@ -1039,7 +1176,7 @@ static void update_projectiles(void) {
             p->type = P_NONE; continue;
         }
         if (p->type >= P_VBOLT && p->life <= 1) {          // vehicle projectile at the end of its range
-            if (p->type == P_SHELL || p->type == P_VFUELROD) veh_proj_end(p, p->x >> 4, p->y >> 4, p->z >> 4, -1);
+            if (p->type == P_SHELL || p->type == P_VFUELROD || p->type == P_MORTAR) veh_proj_end(p, p->x >> 4, p->y >> 4, p->z >> 4, -1);
             p->type = P_NONE; continue;
         }
         if (--p->life <= 0) {
@@ -1083,6 +1220,7 @@ static void update_projectiles(void) {
         if (p->type == P_FRAG || p->type == P_PNADE) p->vy -= GRAVITY;
         if (p->type == P_FUELROD) p->vy -= FR_GRAVITY;
         if (p->type == P_VFUELROD) p->vy -= VFR_GRAVITY;
+        if (p->type == P_MORTAR) p->vy -= in_water(p->x>>4,p->y>>4,p->z>>4) ? VMORTAR_WATER_GRAVITY12 : VMORTAR_GRAVITY12;
         if (p->type == P_FLAME) { p->vy += 6; p->vx -= p->vx >> 4; p->vz -= p->vz >> 4; }   // rises and slows
         if (p->type == P_NEEDLE && p->target != 255 && act[p->target].alive) {
             // turn-rate-limited homing: steer a quarter of the way to the target heading each tick
@@ -1109,6 +1247,12 @@ static void update_projectiles(void) {
         }
         V3 a = { p->x >> 4, p->y >> 4, p->z >> 4 };
         p->x += p->vx; p->y += p->vy; p->z += p->vz;
+        if (p->type==P_MORTAR) {
+            // Source projectile movement uses mean velocity over the tick.
+            // Alternate the half-unit remainder; no extra per-projectile RAM.
+            s32 g=in_water(a.x,a.y,a.z) ? VMORTAR_WATER_GRAVITY12 : VMORTAR_GRAVITY12;
+            p->y+=(g+((VMORTAR_LIFE-p->life)&1))>>1;
+        }
         V3 b = { p->x >> 4, p->y >> 4, p->z >> 4 }, hit, n;
         if (col_ray(&a, &b, &hit, &n)) {
             hit.x += n.x >> 8; hit.y += n.y >> 8; hit.z += n.z >> 8;   // off the surface (normal Q12 -> 1/16 unit)
@@ -1262,6 +1406,7 @@ static int near_weapon_pickup(Actor *a) {
 }
 
 static void take_weapon(Actor *a, Pickup *p) {
+    cancel_reload(a);
     int slot = a->weapon[1] == W_NONE ? 1 : a->cur;
     if (a->weapon[slot] != W_NONE && slot == a->cur) drop_weapon(a);
     const WeaponDef *d = &wdefs[p->kind];
@@ -1275,6 +1420,22 @@ static void take_weapon(Actor *a, Pickup *p) {
         int ev = p->kind == W_SHOTGUN ? EV_PICKUP_SHOTGUN : p->kind == W_FUELROD ? EV_PICKUP_FUEL_ROD : -1;
         if (ev >= 0 && sfx_len[ev]) sfx_event(ev, 0, 3); else sfx(SFX_PICKUP, 0);
     }
+}
+
+// Explicit local sandbox action: replace only the equipped slot, using the
+// source spawn load. It does not drop a new pickup or replenish the other gun.
+static void sandbox_cycle_weapon(Actor *a, int direction) {
+    cancel_reload(a);
+    int slot = a->cur, w = a->weapon[slot];
+    if (w >= NUM_W) w = direction < 0 ? 0 : NUM_W - 1;
+    w = (w + (direction < 0 ? NUM_W - 1 : 1)) % NUM_W;
+    const WeaponDef *d = &wdefs[w];
+    a->weapon[slot] = w; a->mag[slot] = d->mag;
+    a->reserve[slot] = d->energy ? 0 : d->start_reserve;
+    a->cooldown = 12; a->fire_anim = 0;
+    a->heat[slot] = 0; a->overheat = 0; a->charge = 0; a->zoom = 0;
+    a->bloom = a->spin = a->rof_frac = 0;
+    if (LOCAL(a)) { message("SANDBOX: ", d->name); sfx_event(EV_WEAPON_READY, 0, 2); }
 }
 
 static void update_pickups(void) {
@@ -1344,6 +1505,7 @@ static const WeaponDef veh_tankmg = { "TANK MG", 1, 2, 0, 0, 0, 0, ENG_DMG(10), 
 static const s16 mk_ghost[2][3] = { { 48, 18, 241 }, { -48, 18, 241 } }, mk_banshee[2][3] = { { 41, 88, 135 }, { -41, 88, 135 } };
 static const s16 mk_banshee2[3] = { 0, 83, 99 }, mk_tank[3] = { 0, 307, 390 };   // (the machine gun is hitscan from the eye)
 static const s16 mk_rhog[3] = { 0, 238, 30 }, mk_turret[3][3] = { { -26, 221, 217 }, { 0, 138, 217 }, { 31, 221, 217 } };
+static const s16 mk_wraith[3] = { VMORTAR_MUZZLE8 }, pivot_wraith[3]={ VMORTAR_PIVOT8 };
 // Object bounding radius (vehicle tags), Q8: the vehicle-vs-vehicle prefilter.
 static const s16 veh_bound8[VEH_TYPES] = { 282, 205, 563, 358, 282, 256, 282, 435 };   // wraith: bounding radius 1.7
 // Unit 'aiming velocity maximum' (deg/s -> binary angle per tick); the ghost's 0: unlimited.
@@ -1417,7 +1579,8 @@ static void veh_enter(Actor *a, int vi, int s) {
     if (s < 0 || v->seat[s] >= 0) return;
     int ai = a - act;
     v->seat[s] = ai; actor_veh[ai] = vi; actor_seat[ai] = s;
-    a->zoom = 0; a->crouch = 0; a->reload = 0; a->charge = 0;
+    a->path_len=a->path_pos=0;a->spare=0;
+    a->zoom = 0; a->crouch = 0; cancel_reload(a); a->charge = 0;
     veh_snap(a);
     if (LOCAL(a)) { sfx(SFX_PICKUP, 0); message(veh_names[v->type], ""); }
 }
@@ -1430,6 +1593,7 @@ static void veh_unseat(Actor *a) {
     if (actor_seat[ai] == SEAT_DRIVER) { v->in_fwd = v->in_str = 0; }
     actor_lastveh[ai] = actor_veh[ai];
     actor_veh[ai] = -1;
+    a->path_len=a->path_pos=0;a->spare=0;
 }
 
 // Step out to the left, else the right, else on top; never into a wall.
@@ -1538,27 +1702,165 @@ static int veh_point(s32 x, s32 y, s32 z, int owner) {
 // Vehicle projectiles: speed (initial velocity, Q12 per tick), flight ticks
 // (maximum range / speed; 0 range: the engine's 150), damage, shield and health
 // multipliers x4 (damage 'cyborg energy shield' / 'cyborg armor'), blast radius.
-typedef struct { s32 speed; u8 life; s16 dmg; u8 smul, hmul; s16 radius8; } VProj;
-static const VProj vproj[4] = {
+typedef struct { s32 speed; u16 life; s16 dmg; u8 smul, hmul; s16 radius8; } VProj;
+static const VProj vproj[5] = {
     { 6827,  42, ENG_DMG(12), 8, 2, 0 },               // P_VBOLT: ghost/banshee bolt 1.6667 wu/tick, 50/70 range, 10-14, x2.0 / x0.5
     { 8192, 150, ENG_DMG(20), 6, 6, 0 },               // P_TBOLT: mp gun turret 2.0 wu/tick, 15-20, x1.5 / x1.5
     { 13653, 150, ENG_DMG(351), 4, 4, 832 },           // P_SHELL: tank shell 3.3333 wu/tick, 351 at the core, radius 3.25
     { 2731, 150, ENG_DMG(75), 4, 4, 512 },             // P_VFUELROD: mp_banshee fuel rod 0.6667 wu/tick, gravity 0.6, 75, radius 2.0
+    { VMORTAR_SPEED12, VMORTAR_LIFE, VMORTAR_DAMAGE_HI, 4, 4, VMORTAR_RADIUS8 }, // owned a50 mortar contract
 };
 
-static void veh_proj(Actor *a, Vehicle *v, int type, const s16 *mk, int on_turret, u16 yaw, s32 slope, int life) {
+// Source attachment particles, emitted at its authored interval. The fixed FX
+// pool limits smoke/trail counts to one sample of each source particle type per
+// event (the source asks for 2..4 smoke and 5..6 trail particles). The visible
+// blue head and ribbon are reconstructed from these source particle plates.
+static void mortar_particles(const Proj *p) {
+    s32 speed=(s32)isqrt((u32)(p->vx*p->vx+p->vy*p->vy+p->vz*p->vz));
+    for (int kind=1;kind<=3;kind++) {
+        Fx *f=spawn_fx(p->x>>4,p->y>>4,p->z>>4,FX_MORTAR_CHARGE+kind-1);
+        if (f && speed) {
+            s32 velocity=vehicle_fx_params[kind][4];
+            // Source non-attached particles inherit the emitter velocity.
+            f->vx=p->vx+p->vx*velocity*16/speed;
+            f->vy=p->vy+p->vy*velocity*16/speed;
+            f->vz=p->vz+p->vz*velocity*16/speed;
+        }
+    }
+}
+
+static void vehicle_flash(Vehicle *v,int barrel) {
+    s32 x,y,z;
+    veh_local_pos(v,v->type==VT_GHOST ? mk_ghost[barrel] : mk_banshee[barrel],&x,&y,&z);
+    Fx *f=spawn_fx(x,y,z,FX_VEHICLE_FLASH);
+    if (f) {f->vx=v-veh;f->vy=barrel;}
+}
+
+// Returns 1 for a source vehicle effect, including its final/dead tick. The
+// generic effects retain their original cadence and stationary coordinates.
+static int tick_vehicle_fx(Fx *f) {
+    int kind=f->type==FX_VEHICLE_FLASH ? 0 : f->type-FX_MORTAR_CHARGE+1;
+    if (f->type!=FX_VEHICLE_FLASH && (kind<1 || kind>5)) return 0;
+    const short *params=vehicle_fx_params[kind];
+    if (kind) {
+        const int *motion=vehicle_fx_motion[kind];
+        int medium=in_water(f->x,f->y,f->z) ? 2 : 0;
+        // Source point physics: buoyancy, then drag toward still medium. Keep
+        // fractional Q12 vertical acceleration in the otherwise unused frame
+        // byte; animation frames are sampled from age at draw time.
+        int gravity=f->frame+motion[medium];
+        f->vy+=gravity>>4;f->frame=gravity&15;
+        s32 drag=motion[medium+1];
+        if (kind==3) drag=drag*params[2]/(params[2]+2*f->timer); // source radius animation 1 -> 3
+        s32 keep=65536-drag;
+        s32 vx=f->vx*keep,vy=f->vy*keep,vz=f->vz*keep;
+        f->vx=(vx+(vx<0?-32768:32768))/65536;
+        f->vy=(vy+(vy<0?-32768:32768))/65536;
+        f->vz=(vz+(vz<0?-32768:32768))/65536;
+    }
+    s32 x=f->x+(f->vx+(f->vx<0?-8:8))/16;
+    s32 y=f->y+(f->vy+(f->vy<0?-8:8))/16;
+    s32 z=f->z+(f->vz+(f->vz<0?-8:8))/16;
+    if (!kind) {
+        int vi=f->vx,barrel=f->vy;
+        if (vi<0 || vi>=nveh || !veh[vi].alive || barrel<0 || barrel>1) {f->active=0;return 1;}
+        const Vehicle *v=&veh[vi];
+        veh_local_pos(v,v->type==VT_GHOST ? mk_ghost[barrel] : mk_banshee[barrel],&x,&y,&z);
+    }
+    if (x<-32768 || x>32767 || y<-32768 || y>32767 || z<-32768 || z>32767) {f->active=0;return 1;}
+    f->x=x;f->y=y;f->z=z;
+    if (++f->timer>=params[2]) f->active=0;
+    return 1;
+}
+
+// Integer square root for the ballistic discriminant (Q48). Used only when a
+// mortar fires; the simulation keeps its ordinary 32-bit square root elsewhere.
+static u32 mortar_sqrt64(unsigned long long value) {
+    unsigned long long root=0,bit=1ULL<<62;
+    while (bit>value) bit>>=2;
+    while (bit) {
+        if (value>=root+bit) {value-=root+bit;root=(root>>1)+bit;}
+        else root>>=1;
+        bit>>=2;
+    }
+    return (u32)root;
+}
+
+// Restatement of the source ballistic aiming contract. Coordinates and output
+// velocity are Q12; flight time is Q8. Beyond the source speed's reachable
+// range, choose the minimum-speed solution's direction, then retain the tag's
+// actual initial speed: weapon_aim does not pass a forced projectile velocity.
+static void mortar_ballistic(Proj *p, const V3 *target8, s32 gravity, int lob) {
+    s32 dx=target8->x*16-p->x,dy=target8->y*16-p->y,dz=target8->z*16-p->z;
+    unsigned long long c=(long long)dx*dx+(long long)dy*dy+(long long)dz*dz;
+    if (!c || gravity<=0) return;
+    long long b=(long long)VMORTAR_SPEED12*VMORTAR_SPEED12-(long long)gravity*dy;
+    long long discriminant=b*b-(long long)gravity*gravity*(long long)c;
+    unsigned long long time2;
+    if (b>0 && discriminant>=0) {
+        u32 root=mortar_sqrt64(discriminant);
+        time2=lob ? (2ULL*(b+root)*65536)/(gravity*gravity) : (2ULL*c*65536)/(b+root);
+    } else time2=(2ULL*mortar_sqrt64(c)*65536)/gravity;
+    u32 time=mortar_sqrt64(time2);
+    if (!time) return;
+    s32 vx=(long long)dx*256/time,vz=(long long)dz*256/time;
+    s32 vy=(long long)dy*256/time+(long long)gravity*time/512;
+    u32 speed=mortar_sqrt64((long long)vx*vx+(long long)vy*vy+(long long)vz*vz);
+    if (!speed) return;
+    p->vx=(long long)vx*VMORTAR_SPEED12/speed;
+    p->vy=(long long)vy*VMORTAR_SPEED12/speed;
+    p->vz=(long long)vz*VMORTAR_SPEED12/speed;
+}
+
+#define VEH_CAMERA_FOCAL 86
+#define VEH_CHASE_OFFSET -10
+static s16 veh_chase_pitch(s32 slope) {
+    return VEH_CHASE_OFFSET+((VEH_CAMERA_FOCAL*slope)>>12);
+}
+
+static void mortar_aim(Actor *a, Vehicle *v, Proj *p, u16 yaw, s32 slope, int target) {
+    V3 origin={x8(a),y8(a)+EYE8,z8(a)},end,hit,normal;
+    if (human_aim(a)) {
+        // Match the mounted chase camera's reticle ray, including its existing
+        // downward screen offset. This is a simulation calculation, independent
+        // of render cadence and the last frame's global camera state.
+        const VehInfo *info=&veh_info[v->type];
+        s32 sn=fsin(yaw),cs=fcos(yaw),back=info->radius8*2+300;
+        V3 anchor={v->x>>4,(v->y>>4)+info->height8/2+40,v->z>>4};
+        origin=(V3){anchor.x-((sn*back)>>14),(v->y>>4)+info->height8+150,anchor.z-((cs*back)>>14)};
+        if (col_ray(&anchor,&origin,&hit,&normal)) origin=(V3){hit.x+((normal.x*24)>>12),hit.y+((normal.y*24)>>12),hit.z+((normal.z*24)>>12)};
+        slope=veh_chase_pitch(slope)*4096/VEH_CAMERA_FOCAL;
+    }
+    end=(V3){origin.x+((fsin(yaw)*VMORTAR_RANGE8)>>14),origin.y+(s32)(((long long)slope*VMORTAR_RANGE8)>>12),origin.z+((fcos(yaw)*VMORTAR_RANGE8)>>14)};
+    if (target>=0 && (!human_aim(a) || a->auto_pitch)) end=(V3){x8(&act[target]),y8(&act[target])+100,z8(&act[target])};
+    if (col_ray(&origin,&end,&hit,&normal)) end=hit;
+    s32 dx=end.x-(p->x>>4),dz=end.z-(p->z>>4);
+    int lob=(long long)dx*dx+(long long)dz*dz>(long long)VMORTAR_SUPER_RANGE8*VMORTAR_SUPER_RANGE8;
+    mortar_ballistic(p,&end,in_water(p->x>>4,p->y>>4,p->z>>4) ? VMORTAR_WATER_GRAVITY12 : VMORTAR_GRAVITY12,lob);
+}
+
+static void veh_proj(Actor *a, Vehicle *v, int type, const s16 *mk, int on_turret, u16 yaw, s32 slope, int life, int aim_target) {
     for (int i = 0; i < MAX_PROJ; i++) if (proj[i].type == P_NONE) {
         Proj *p = &proj[i];
         const VProj *d = &vproj[type - P_VBOLT];
-        u16 ry = v->yaw + (on_turret ? v->turret : 0);
-        s32 sn = fsin(ry), cs = fcos(ry);
-        p->x = v->x + (((mk[0] * cs + mk[2] * sn) >> 14) << 4);
-        p->z = v->z + (((mk[2] * cs - mk[0] * sn) >> 14) << 4);
-        p->y = v->y + (mk[1] << 4);
+        s16 local[3] = { mk[0], mk[1], mk[2] };
+        if (on_turret) {
+            s32 sn=fsin(v->turret),cs=fcos(v->turret);
+            s32 px=v->type==VT_WRAITH ? pivot_wraith[0] : 0,pz=v->type==VT_WRAITH ? pivot_wraith[2] : 0;
+            local[0]=px+(((mk[0]-px)*cs+(mk[2]-pz)*sn)>>14);
+            local[2]=pz+(((mk[2]-pz)*cs-(mk[0]-px)*sn)>>14);
+        }
+        s32 x,y,z;
+        veh_local_pos(v,local,&x,&y,&z);
+        p->x=x<<4;p->y=y<<4;p->z=z<<4;
         p->vx = (fsin(yaw) * d->speed) >> 14; p->vz = (fcos(yaw) * d->speed) >> 14;
         p->vy = (slope * (d->speed >> 4)) >> 8;
         p->type = type; p->owner = a - act; p->target = 255; p->bounces = 0;   // bounces: age (draw)
         p->life = life ? life : d->life;
+        if (type==P_MORTAR) {
+            if (VMORTAR_BALLISTIC) mortar_aim(a,v,p,yaw,slope,aim_target);
+            mortar_particles(p);
+        }
         return;
     }
 }
@@ -1567,6 +1869,16 @@ static void veh_proj(Actor *a, Vehicle *v, int type, const s16 *mk, int on_turre
 static void veh_proj_end(Proj *p, s32 x, s32 y, s32 z, int victim) {
     const VProj *d = &vproj[p->type - P_VBOLT];
     if (d->radius8) {
+        if (p->type == P_MORTAR) {
+            // a50 explosion damage: mean upper 100, lower 50, outer radius 2.5.
+            // The separate source shock wave has zero damage; do not add a second blast.
+            next_splash_fx = FX_MORTAR_BLAST; next_splash_ev = EV_VEHICLE_WRAITH_EXPLODE_0;
+            next_splash_icon = ICON_KILL_EXPLOSION;
+            splash_ex(x,y,z,p->owner,VMORTAR_DAMAGE_HI,VMORTAR_DAMAGE_LO,VMORTAR_CORE8,VMORTAR_RADIUS8);
+            spawn_fx(x,y,z,FX_MORTAR_RING);
+            p->type=P_NONE;
+            return;
+        }
         if (p->type == P_SHELL) { next_splash_fx = FX_FRAGEXP; next_splash_ev = EV_EXPLODE_FRAG; }   // shell explosion: frag grenade parts/sound
         else { next_splash_fx = FX_FREXPLODE; next_splash_ev = ev_or(EV_EXPLODE_FUEL_ROD, EV_EXPLODE_PLASMA); }
         next_splash_icon = ICON_KILL_EXPLOSION;
@@ -1588,6 +1900,10 @@ static void veh_proj_end(Proj *p, s32 x, s32 y, s32 z, int victim) {
 // against the actors (vertical cylinders) and the vehicle hulls.
 static void veh_proj_tick(Proj *p, const V3 *a, const V3 *b) {
     if (p->bounces < 255) p->bounces++;
+    if (p->type==P_MORTAR) {
+        int age=VMORTAR_LIFE-p->life;
+        if ((age*VMORTAR_EMIT_Q16>>16)!=((age-1)*VMORTAR_EMIT_Q16>>16)) mortar_particles(p);
+    }
     s32 dx = b->x - a->x, dz = b->z - a->z, dd = dx * dx + dz * dz;
     int ov = p->owner < nact ? actor_veh[p->owner] : -1;
     for (int j = 0; j < nact; j++) {
@@ -1598,9 +1914,11 @@ static void veh_proj_tick(Proj *p, const V3 *a, const V3 *b) {
         s32 t = dd ? ((rx * dx + rz * dz) << 4) / (dd >> 8 ? dd >> 8 : 1) : 0;   // Q12 along a-b
         t = t < 0 ? 0 : t > 4096 ? 4096 : t;
         s32 px = a->x + ((dx * t) >> 12) - x8(v), pz = a->z + ((dz * t) >> 12) - z8(v);
-        if (px * px + pz * pz > (RADIUS8 + 16) * (RADIUS8 + 16)) continue;
+        s32 radius=RADIUS8+(p->type==P_MORTAR ? VMORTAR_COLLISION8 : 16);
+        if (px * px + pz * pz > radius * radius) continue;
         s32 py = a->y + (((b->y - a->y) * t) >> 12) - y8(v);
-        if (py < -10 || py > HEIGHT8 + 10) continue;
+        s32 pad=p->type==P_MORTAR ? VMORTAR_COLLISION8 : 10;
+        if (py < -pad || py > HEIGHT8 + pad) continue;
         veh_proj_end(p, a->x + ((dx * t) >> 12), a->y + (((b->y - a->y) * t) >> 12), a->z + ((dz * t) >> 12), j);
         return;
     }
@@ -1620,7 +1938,7 @@ static s32 veh_period4(Vehicle *v, int held, int t0, int t1, int acc, int dec) {
     s32 s = v->spin;
     s = held ? s + (acc ? 255 / acc + 1 : 255) : s - (dec ? 255 / dec + 1 : 255);
     v->spin = s < 0 ? 0 : s > 255 ? 255 : s;
-    return t0 - (((t0 - t1) * v->spin) >> 8);
+    return v->spin==255 ? t1 : t0 - (((t0 - t1) * v->spin) >> 8);
 }
 
 // Mounted weapons. Primary trigger: fire; secondary trigger (Scorpion machine
@@ -1630,28 +1948,29 @@ static void veh_fire(Actor *a, Vehicle *v, const Cmd *c) {
     s32 pd = player_dist8(x8(a), y8(a), z8(a));
     int t = v->type, shot = 0;
     if (VT_IS_HOG(t)) {                                   // 8 -> 15 rounds/s over 1 s (decel 4 s)
-        s32 per = veh_period4(v, c->fire, 15, 8, 30, 120);
-        if (c->fire && v->cooldown <= 0) { fire_hitscan(a, &veh_chaingun); v->cooldown += per; sfx(SFX_RIFLE, pd); shot = 1; }
+        s32 per = veh_period4(v,c->fire,VWARTHOG_REFIRE_MIN4,VWARTHOG_REFIRE_MAX4,VWARTHOG_ACCEL_TICKS,VWARTHOG_DECEL_TICKS);
+        if (c->fire && v->cooldown <= 0) { fire_hitscan(a, &veh_chaingun); v->cooldown += per; sfx_event(EV_VEHICLE_WARTHOG_FIRE_0, pd, 2); shot = 1; }
     } else if (t == VT_GHOST || t == VT_BANSHEE) {        // 5 -> 6 rounds/s over 1 s, alternating barrels
-        s32 per = veh_period4(v, c->fire, 24, 20, 30, 8);
+        s32 per = veh_period4(v,c->fire,VGHOST_REFIRE_MIN4,VGHOST_REFIRE_MAX4,VGHOST_ACCEL_TICKS,VGHOST_DECEL_TICKS);
         if (c->fire && v->cooldown <= 0) {
             aim_shot(a, 910, 35 * 256, 0, 1, &yaw, &slope);   // autoaim 5.0 deg
-            veh_proj(a, v, P_VBOLT, t == VT_GHOST ? mk_ghost[v->alt] : mk_banshee[v->alt], 0, yaw, slope, t == VT_GHOST ? 30 : 42);
-            v->alt ^= 1; v->cooldown += per; sfx(SFX_PLASMA, pd); shot = 1;
+            veh_proj(a, v, P_VBOLT, t == VT_GHOST ? mk_ghost[v->alt] : mk_banshee[v->alt], 0, yaw, slope, t == VT_GHOST ? 30 : 42, -1);
+            vehicle_flash(v,v->alt);
+            v->alt ^= 1; v->cooldown += per; sfx_event(t == VT_GHOST ? EV_VEHICLE_GHOST_FIRE_0 : EV_VEHICLE_BANSHEE_FIRE_0, pd, 2); shot = 1;
         }
         if (t == VT_BANSHEE && c->grenade && v->cooldown2 <= 0) {   // fuel rod: every round chambered, 4 s
             aim_shot(a, 910, 35 * 256, 0, 1, &yaw, &slope);
-            veh_proj(a, v, P_VFUELROD, mk_banshee2, 0, yaw, slope, 0);
-            v->cooldown2 = 120; sfx_event(ev_or(EV_FIRE_FUEL_ROD, EV_FIRE_ROCKET_LAUNCHER), pd, 2); shot = 1;
+            veh_proj(a, v, P_VFUELROD, mk_banshee2, 0, yaw, slope, 0, -1);
+            v->cooldown2 = 120; sfx_event(EV_VEHICLE_BANSHEE_FIRE_1, pd, 2); shot = 1;
         }
     } else if (t == VT_SCORPION) {
         if (c->fire_hit && v->cooldown <= 0) {           // cannon: every round chambered, 4 s
             aim_shot(a, 1092, 35 * 256, 0, 1, &yaw, &slope);
-            veh_proj(a, v, P_SHELL, mk_tank, 1, yaw, slope, 0);
-            v->cooldown = 120 * 4; sfx_event(EV_EXPLODE_FRAG, pd, 3); shot = 2;   // firing effect sound: frag grenade expl
+            veh_proj(a, v, P_SHELL, mk_tank, 1, yaw, slope, 0, -1);
+            v->cooldown = 120 * 4; sfx_event(EV_VEHICLE_SCORPION_FIRE_0, pd, 3); shot = 2;
         }
         if (c->grenade && v->cooldown2 <= 0) {           // machine gun, 15 rounds/s
-            fire_hitscan(a, &veh_tankmg); v->cooldown2 = 2; sfx(SFX_RIFLE, pd); shot = 1;
+            fire_hitscan(a, &veh_tankmg); v->cooldown2 = VTANKMG_REFIRE; sfx_event(EV_VEHICLE_SCORPION_FIRE_1, pd, 2); shot = 1;
         }
     } else if (t == VT_RWARTHOG) {                        // 1.2 rounds/s, 3 loaded, then 4 s chamber
         if (c->fire && v->cooldown <= 0) {
@@ -1662,13 +1981,21 @@ static void veh_fire(Actor *a, Vehicle *v, const Cmd *c) {
             fire_projectile_yaw(a, P_ROCKET, 2000, slope, yaw);
             a->x = ox; a->y = oy; a->z = oz; a->yaw = sy;
             if (++v->loaded >= 3) { v->loaded = 0; v->cooldown = 120 * 4; } else v->cooldown = 25 * 4;
-            sfx(SFX_ROCKET, pd); shot = 2;
+            sfx_event(EV_VEHICLE_RWARTHOG_FIRE_0, pd, 3); shot = 2;
         }
     } else if (t == VT_TURRET) {                          // 4 rounds/s, three barrels
         if (c->fire && v->cooldown <= 0) {
             aim_shot(a, 183, 35 * 256, 0, 1, &yaw, &slope);
-            veh_proj(a, v, P_TBOLT, mk_turret[v->alt], 1, yaw, slope, 0);
-            v->alt = v->alt == 2 ? 0 : v->alt + 1; v->cooldown += 30; sfx(SFX_PLASMA, pd); shot = 1;
+            veh_proj(a, v, P_TBOLT, mk_turret[v->alt], 1, yaw, slope, 0, -1);
+            v->alt = v->alt == 2 ? 0 : v->alt + 1; v->cooldown += 30; sfx_event(EV_VEHICLE_TURRET_FIRE_0, pd, 2); shot = 1;
+        }
+    } else if (t == VT_WRAITH) {                          // a50 trigger: .5 rounds/s, no magazine
+        if (c->fire && v->cooldown <= 0) {
+            int target=aim_shot(a,VMORTAR_AUTOAIM,VMORTAR_RANGE8,0,1,&yaw,&slope);
+            veh_proj(a,v,P_MORTAR,mk_wraith,1,yaw,slope,0,target);
+            v->cooldown=VMORTAR_REFIRE4;
+            sfx_event(EV_VEHICLE_WRAITH_FIRE_GROUP,pd,3);
+            shot=2;
         }
     }
     if (!shot) return;
@@ -1717,7 +2044,13 @@ static s32 veh_touch(const Vehicle *v, const Actor *t, s32 *nx, s32 *nz) {
 // 0.0667 wu/tick, or 0.0333 wu/tick relative to it, deals the globals' 'vehicle
 // collision' damage, 1000: a kill, credited to the driver; its last rider is
 // exempt for 90 ticks after leaving), riders follow, idle return.
+EWRAM_BSS volatile u16 dbg_veh_sphere_off; // bit 0: transforms uncached; any nonzero: negative memo/squared guard off
+EWRAM_BSS volatile u32 dbg_veh_phases[3]; // physics, hull pairs, riders/bipeds
+EWRAM_BSS volatile u32 dbg_veh_spheres[2]; // world transforms, cached lookups
+extern volatile u32 dbg_veh_pairmemo[2];
 static void veh_tick(void) {
+    if (!nveh) return;
+    u32 phase=timer_cycles();
     for (int i = 0; i < nveh; i++) {
         Vehicle *v = &veh[i];
         int empty = 1;
@@ -1732,6 +2065,7 @@ static void veh_tick(void) {
             continue;
         }
     }
+    dbg_veh_phases[0]+=timer_cycles()-phase;phase=timer_cycles();
     for (int i = 0; i < nveh; i++) {                      // vehicle vs vehicle: collision spheres pushed apart
         Vehicle *v = &veh[i];
         if (!v->alive) continue;
@@ -1740,26 +2074,45 @@ static void veh_tick(void) {
             if (!w->alive) continue;
             s32 dx = (w->x - v->x) >> 4, dz = (w->z - v->z) >> 4, b = veh_bound8[v->type] + veh_bound8[w->type];
             if (dx > b || dx < -b || dz > b || dz < -b) continue;
+            if (!dbg_veh_sphere_off && veh_pair_known_clear(i,j)) { dbg_veh_pairmemo[1]++;continue; }
+            dbg_veh_pairmemo[0]++;
+            // Neither hull moves during the narrow phase. Transform each of
+            // the second hull's sphere centers once, rather than once for
+            // every sphere of the first hull. Oversized future source models
+            // retain the original uncached path; no collision shape is dropped.
+            V3 centers[18];
+            int count=veh_nsph[w->type], cached=!(dbg_veh_sphere_off&1) && count<=18;
+            if (cached) {
+                for (int c=0;c<count;c++) veh_sphere_world(w,c,&centers[c].x,&centers[c].y,&centers[c].z);
+                dbg_veh_spheres[0]+=count;dbg_veh_spheres[1]+=count*veh_nsph[v->type];
+            } else dbg_veh_spheres[0]+=count*veh_nsph[v->type];
             s32 deep = 0, nx = 0, nz = 0;
             for (int a = 0; a < veh_nsph[v->type]; a++) {
                 s32 ax, ay, az; veh_sphere_world(v, a, &ax, &ay, &az);
                 for (int c = 0; c < veh_nsph[w->type]; c++) {
-                    s32 cx, cy, cz; veh_sphere_world(w, c, &cx, &cy, &cz);
+                    s32 cx, cy, cz;
+                    if (cached) { cx=centers[c].x;cy=centers[c].y;cz=centers[c].z; }
+                    else veh_sphere_world(w,c,&cx,&cy,&cz);
                     s32 rr = veh_sph[v->type][a].r + veh_sph[w->type][c].r, ex = cx - ax, ey = cy - ay, ez = cz - az;
                     if (ex > rr || ex < -rr || ey > rr || ey < -rr || ez > rr || ez < -rr) continue;
-                    s32 l = (s32)isqrt((u32)(ex * ex + ey * ey + ez * ez));
+                    // floor(sqrt(d2)) >= R iff d2 >= R*R. A pair that
+                    // cannot improve the deepest contact needs no square root.
+                    s32 limit=rr-deep;
+                    u32 squared=(u32)(ex*ex+ey*ey+ez*ez);
+                    if (!dbg_veh_sphere_off && (limit<=0 || squared>=(u32)limit*limit)) continue;
+                    s32 l = (s32)isqrt(squared);
                     if (l >= rr || rr - l <= deep) continue;
                     s32 lh = (s32)isqrt((u32)(ex * ex + ez * ez));
                     deep = rr - l;
                     if (lh) { nx = (ex << 12) / lh; nz = (ez << 12) / lh; } else { nx = 4096; nz = 0; }
                 }
             }
-            if (!deep) continue;
+            if (!deep) { if (!dbg_veh_sphere_off) veh_pair_remember_clear(i,j);continue; }
             int sv = v->type != VT_TURRET, sw = w->type != VT_TURRET, n = sv + sw;
             if (!n) continue;
             s32 push = ((deep + 2) << 4) / n;
-            if (sv) { v->x -= (nx * push) >> 12; v->z -= (nz * push) >> 12; }
-            if (sw) { w->x += (nx * push) >> 12; w->z += (nz * push) >> 12; }
+            if (sv) { veh_pair_forget(i);v->x -= (nx * push) >> 12; v->z -= (nz * push) >> 12; }
+            if (sw) { veh_pair_forget(j);w->x += (nx * push) >> 12; w->z += (nz * push) >> 12; }
             s32 rel = (((w->vx - v->vx) * nx) + ((w->vz - v->vz) * nz)) >> 12;   // closing speed along the normal
             if (rel < 0) {
                 if (sv) { v->vx += (nx * rel / n) >> 12; v->vz += (nz * rel / n) >> 12; }
@@ -1767,6 +2120,7 @@ static void veh_tick(void) {
             }
         }
     }
+    dbg_veh_phases[1]+=timer_cycles()-phase;phase=timer_cycles();
     for (int i = 0; i < nveh; i++) {
         Vehicle *v = &veh[i];
         if (!v->alive) continue;
@@ -1799,6 +2153,7 @@ static void veh_tick(void) {
         }
         for (int s = 0; s < VEH_SEATS; s++) if (v->seat[s] >= 0) veh_snap(&act[v->seat[s]]);
     }
+    dbg_veh_phases[2]+=timer_cycles()-phase;
 }
 
 // A seat without the 'third person camera' flag: the rider looks from the seat's camera marker.
@@ -1827,7 +2182,7 @@ static void veh_camera(const Actor *p) {
     V3 b = { a.x - ((sn * back) >> 14), (v->y >> 4) + up, a.z - ((cs * back) >> 14) }, h, n;
     if (col_ray(&a, &b, &h, &n)) { b.x = h.x + ((n.x * 24) >> 12); b.y = h.y + ((n.y * 24) >> 12); b.z = h.z + ((n.z * 24) >> 12); }
     camera.x = b.x; camera.y = b.y; camera.z = b.z; camera.yaw = p->yaw; camera.focal = 0;
-    camera.pitch_px = (s16)(-10 + ((86 * pitch_slope(p)) >> 12));
+    camera.pitch_px = veh_chase_pitch(pitch_slope(p));
 }
 
 typedef struct { s16 x, y, z, vy, fy; u8 on_ground, found; } FallRec;
@@ -2065,7 +2420,7 @@ static void move_actor(Actor *a, const Cmd *c) {
 static void actor_tick(Actor *a, const Cmd *c) {
     if (!a->alive) {
         if (LOCAL(a) && a->respawn > 1 && a->respawn % 30 == 1) sfx_event(EV_RESPAWN_TICK, 0, 2);
-        if (--a->respawn <= 0 && !game_over) spawn_actor(a);
+        if (--a->respawn <= 0 && !game_over) { spawn_actor(a); if (LOCAL(a)) sfx_event(EV_RESPAWN_FINISH, 0, 3); }
         return;
     }
     {
@@ -2099,19 +2454,7 @@ static void actor_tick(Actor *a, const Cmd *c) {
         a->camo_reveal = r > 0 ? r : 0;
     }
 
-    if (a->reload > 0 && --a->reload == 0) {
-        int w = a->weapon[a->cur];
-        const WeaponDef *d = &wdefs[w];
-        if (w == W_SHOTGUN) {                             // one shell, then the next if there is room
-            if (a->reserve[a->cur] > 0 && a->mag[a->cur] < d->mag) { a->mag[a->cur]++; a->reserve[a->cur]--; }
-            if (a->reserve[a->cur] > 0 && a->mag[a->cur] < d->mag) { a->reload = d->reload; actor_sound(a, EV_RELOAD_SHOTGUN, 1); }
-            else actor_sound(a, EV_PUMP_SHOTGUN, 1);
-        } else {
-            int need = d->mag - a->mag[a->cur];
-            if (need > a->reserve[a->cur]) need = a->reserve[a->cur];
-            a->mag[a->cur] += need; a->reserve[a->cur] -= need;
-        }
-    }
+    tick_reload(a, c);
     {   // shotgun pump between shots (sound only); flame stream released
         int w = a->weapon[a->cur];
         if (w == W_SHOTGUN && a->cooldown == 11 && a->reload == 0) actor_sound(a, EV_PUMP_SHOTGUN, 1);
@@ -2134,24 +2477,18 @@ static void actor_tick(Actor *a, const Cmd *c) {
         c = &pcmd;
     }
     if (c->swap && a->weapon[1] != W_NONE) {
-        a->cur ^= 1; a->reload = 0; a->cooldown = 12; a->zoom = 0; a->charge = 0; a->bloom = a->spin = 0;
+        cancel_reload(a);
+        a->cur ^= 1; a->cooldown = 12; a->zoom = 0; a->charge = 0; a->bloom = a->spin = 0;
         if (a->overheat) { a->overheat = 0; a->heat[a->cur ^ 1] = 99; }   // the vent finishes in the holster
         if (LOCAL(a)) sfx_event(EV_WEAPON_READY, 0, 2);
     }
     if (c->melee && a->cooldown == 0) { do_melee(a, 1); a->zoom = 0; }
-    if (c->reload) {
-        int rw = a->weapon[a->cur];
-        if (rw != W_NONE && !wdefs[rw].energy && a->reload == 0 && a->mag[a->cur] < wdefs[rw].mag && a->reserve[a->cur] > 0) {
-            a->reload = wdefs[rw].reload + (rw == W_SHOTGUN ? 8 : 0); a->zoom = 0; actor_sound(a, weapon_reload_ev(rw), 2);
-        }
-    }
+    if (c->reload) begin_reload(a);
     if (c->pickup) { int i = near_weapon_pickup(a); if (i >= 0) take_weapon(a, &pick[i]); }
     if (c->grenade) throw_grenade(a);
     // auto reload when empty
     int w = a->weapon[a->cur];
-    if (w != W_NONE && !wdefs[w].energy && a->mag[a->cur] == 0 && a->reserve[a->cur] > 0 && a->reload == 0 && a->cooldown == 0) {
-        a->reload = wdefs[w].reload + (w == W_SHOTGUN ? 8 : 0); actor_sound(a, weapon_reload_ev(w), 2);
-    }
+    if (w < NUM_W && a->mag[a->cur] <= 0 && a->cooldown == 0) begin_reload(a);
     if (w != W_NONE && wdefs[w].energy && a->mag[a->cur] <= 0 && a->weapon[a->cur ^ 1] != W_NONE) { a->cur ^= 1; a->cooldown = 12; a->charge = 0; }
     try_fire(a, c->fire_hit, c->fire, !c->nosmart);
     if (a->weapon[a->cur] == W_PPISTOL) pp_charge(a, c);
@@ -2173,9 +2510,15 @@ static int nearest_node(s32 x, s32 y, s32 z) {
 // mid-body line), so it never heads into the wall between it and a closer
 // node on the far side. Up to 4 candidates, nearest first; else the nearest.
 static int nearest_visible_node(const Actor *a) {
-    u8 cand[4]; s32 cd[4]; int nc = 0;
+    u16 cand[4]; s32 cd[4]; int nc = 0;
+    int vi=actor_veh[a-act],driving=vi>=0 && actor_seat[a-act]==SEAT_DRIVER;
+    s32 ox=x8(a),oy=y8(a),oz=z8(a),height=90;
+    if (driving) {
+        ox=veh[vi].x>>4;oy=veh[vi].y>>4;oz=veh[vi].z>>4;
+        height=veh_info[veh[vi].type].height8/2;
+    }
     for (int i = 0; i < NAV_NODES; i++) {
-        s32 dx = nav_nodes[i * 3] - x8(a), dy = nav_nodes[i * 3 + 1] - y8(a), dz = nav_nodes[i * 3 + 2] - z8(a);
+        s32 dx = nav_nodes[i * 3] - ox, dy = nav_nodes[i * 3 + 1] - oy, dz = nav_nodes[i * 3 + 2] - oz;
         s32 d = (dx < 0 ? -dx : dx) + (dz < 0 ? -dz : dz) + (dy < 0 ? -dy : dy) * 3;
         int k = nc < 4 ? nc++ : 4;
         if (k == 4) { if (d >= cd[3]) continue; k = 3; }
@@ -2184,7 +2527,7 @@ static int nearest_visible_node(const Actor *a) {
     }
     for (int k = 0; k < nc; k++) {
         int i = cand[k];
-        V3 p = { x8(a), y8(a) + 90, z8(a) }, q = { nav_nodes[i * 3], nav_nodes[i * 3 + 1] + 90, nav_nodes[i * 3 + 2] };
+        V3 p = { ox, oy+height, oz }, q = { nav_nodes[i * 3], nav_nodes[i * 3 + 1]+height, nav_nodes[i * 3 + 2] };
         if (col_los(&p, &q)) return i;
     }
     return nc ? cand[0] : 0;
@@ -2207,6 +2550,8 @@ static u8 map_style_for = 0xFF;                     // map whose streak colours 
 static void plan_path(Actor *a, int goal) {
     int start = nearest_visible_node(a);
     int avoid = tick < a->bad_until;                   // an edge this bot got stuck on recently
+    int riding = actor_veh[a-act];
+    int driving = riding >= 0 && actor_seat[a-act] == SEAT_DRIVER;
     for (int i = 0; i < NAV_NODES; i++) { nav_cost[i] = 0xFFFF; nav_prev[i] = NAV_NONE; }
     for (int i = 0; i < (NAV_NODES + 31) / 32; i++) nav_done[i] = 0;
     u16 *open = nav_open; int nopen = 1;
@@ -2220,6 +2565,9 @@ static void plan_path(Actor *a, int goal) {
         nav_done[u >> 5] |= 1u << (u & 31);
         for (int k = nav_start[u]; k < nav_start[u + 1]; k++) {
             int v = nav_list[k];
+            // The infantry graph also contains jumps, drops, ladders and teleports.
+            // A vehicle cannot execute those links; only ground walk links are routes.
+            if (driving && map_cur.nav_kind[k] != NAVK_WALK) continue;
             if (nav_done[v >> 5] >> (v & 31) & 1) continue;
             if (avoid && u == a->bad_u && v == a->bad_v) continue;
             u32 c = bc + nav_ecost[k];
@@ -2344,6 +2692,109 @@ static void bot_pick_goal(Actor *a) {
     a->goal_t = 300 + rng_range(300);
 }
 
+// Test the hull corridor, rather than an infantry centre-line, before driving.
+// Deterministic collision queries use the same source world as the vehicle; no
+// teleport/position correction is used to get a driver through a blocked route.
+static int bot_drive_clear(const Vehicle *v,u16 yaw) {
+    s32 sn=fsin(yaw),cs=fcos(yaw),rad=veh_info[v->type].radius8;
+    s32 speed=(v->vx<0?-v->vx:v->vx)+(v->vz<0?-v->vz:v->vz);
+    s32 ahead=rad+128+(speed>>1),cy=v->y>>4;
+    for (int side=-1;side<=1;side++) {
+        s32 ox=(cs*rad*side)>>14,oz=(-sn*rad*side)>>14;
+        V3 p={(v->x>>4)+ox,cy+veh_info[v->type].height8/2,(v->z>>4)+oz};
+        V3 q={p.x+((sn*ahead)>>14),p.y,p.z+((cs*ahead)>>14)};
+        s32 fy;
+        // Follow the actual upcoming ground height. A horizontal eye ray
+        // otherwise intersects ordinary uphill terrain and calls it a wall.
+        // Prefer the current floor layer; only search higher for a rising road.
+        int found=col_floor(q.x,cy+128,q.z,&fy,0);
+        if ((!found || fy<cy-256) && !col_floor(q.x,cy+128+ahead/2,q.z,&fy,0)) return 0;
+        if (fy<cy-256) return 0;
+        q.y=fy+veh_info[v->type].height8/2;
+        if (!col_los(&p,&q)) return 0;
+    }
+    for (int i=0;i<nveh;i++) {
+        const Vehicle *other=&veh[i];
+        if (other==v || !other->alive) continue;
+        s32 dx=(other->x-v->x)>>4,dz=(other->z-v->z)>>4;
+        s32 f=(dx*sn+dz*cs)>>14,r=(dx*cs-dz*sn)>>14;
+        s32 width=rad+veh_info[other->type].radius8;
+        if (f>0 && f<ahead+veh_info[other->type].radius8 && r>-width && r<width) return 0;
+    }
+    return 1;
+}
+
+static void bot_drive_route(Actor *a,Cmd *c,s16 turn_rate) {
+    Vehicle *v=&veh[actor_veh[a-act]];
+    s32 reach=vehicle_ai_destination8[v->type];
+    if (!reach) reach=veh_info[v->type].radius8; // zero source AI radius: use the actual hull proxy
+    if (reach<256) reach=256;
+    s32 x=v->x>>4,z=v->z>>4,dx=0,dz=0;
+    while (a->path_pos<a->path_len) {
+        int node=APATH(a)[a->path_pos];
+        dx=nav_nodes[node*3]-x;dz=nav_nodes[node*3+2]-z;
+        if (dx*dx+dz*dz>=reach*reach) break;
+        a->path_pos++;
+    }
+    if (a->path_pos>=a->path_len) {c->forward=0;return;}
+    u16 want=fatan2(dx,dz);
+    s16 aim=(s16)(want-a->yaw),hull=(s16)(want-v->yaw);
+    c->turn=aim>turn_rate ? turn_rate : aim<-turn_rate ? -turn_rate : aim;
+    // The driver can turn their view much faster than a jeep can turn its
+    // hull. Throttle is based on hull heading, never the already-turned camera.
+    c->forward=hull>-16384 && hull<16384 ? 1 : -1;
+    c->strafe=0;
+}
+
+static void bot_blocked_route(Actor *a) {
+    if (a->path_len>1) {
+        int to=a->path_pos ? a->path_pos : 1;
+        if (to<a->path_len) {
+            a->bad_u=APATH(a)[to-1];a->bad_v=APATH(a)[to];a->bad_until=tick+300;
+        }
+    }
+    a->path_len=0;a->think=10;
+}
+
+static void bot_drive_safely(Actor *a,Cmd *c) {
+    int index=a-act,vi=actor_veh[index];
+    if (vi<0 || actor_seat[index]!=SEAT_DRIVER || veh[vi].type==VT_TURRET) return;
+    Vehicle *v=&veh[vi];
+    if (v->type==VT_BANSHEE || !c->forward || (a->backoff>0 && c->forward>0)) return;
+    if (c->forward<0) {
+        if ((a->spare!=5 && a->spare!=6) || ((tick+index)&3)==0)
+            a->spare=bot_drive_clear(v,(u16)(v->yaw+32768)) ? 5 : 6;
+        if (a->spare==6) {c->forward=0;c->strafe=0;bot_blocked_route(a);a->backoff=0;}
+        return;
+    }
+    // Stagger the corridor probes at 7.5 Hz. The look-ahead includes eight
+    // ticks of travel, so this does not require three ray/floor sets every tick.
+    if (a->spare<1 || a->spare>4 || ((tick+index)&3)==0) {
+        if (bot_drive_clear(v,v->yaw)) a->spare=1;
+        else {
+            int left=bot_drive_clear(v,(u16)(v->yaw-8192));
+            int right=bot_drive_clear(v,(u16)(v->yaw+8192));
+            a->spare=left && !right ? 2 : !left && right ? 3 :
+                left ? (c->turn<0 ? 2 : c->turn>0 ? 3 : (a->stuck_n&1)?2:3) : 4;
+        }
+    }
+    if (a->spare==1) return;
+    // Keep steering toward a clear corridor while braking. Both blocked: use
+    // the ordinary backed-off/replan state, not the infantry strafe shortcut.
+    c->forward=0;c->strafe=0;
+    if (a->spare!=4) {
+        c->turn=a->spare==2 ? -1300 : 1300;
+        if (VT_IS_HOG(v->type) || v->type==VT_RWARTHOG) {
+            if (bot_drive_clear(v,(u16)(v->yaw+32768))) c->forward=-1;
+            else {bot_blocked_route(a);a->spare=0;}
+        }
+    } else {
+        bot_blocked_route(a);
+        a->backoff=12;a->back_strafe=0;
+        a->spare=0;
+    }
+}
+
 static void bot_think(Actor *a, Cmd *c) {
     static const u8 react_ticks[4] = { 22, 13, 8, 4 };
     static const u16 aim_error[4] = { 2600, 1500, 900, 450 };
@@ -2399,6 +2850,7 @@ static void bot_think(Actor *a, Cmd *c) {
             c->strafe = 0;
             int vt = veh[vseat].type;
             if (actor_seat[idx] == SEAT_DRIVER && veh_info[vt].gun_seat != SEAT_DRIVER) c->forward = 1;
+            else if (actor_seat[idx] == SEAT_DRIVER) c->forward=d>12*256 ? 1 : 0;
         }
         if (a->react == 0) {
             s16 err = (s16)(want - a->yaw - c->turn);
@@ -2410,6 +2862,13 @@ static void bot_think(Actor *a, Cmd *c) {
             if (ok && err > -2500 && err < 2500) {
                 c->fire = 1; c->fire_hit = (tick & 3) == 0 || (w != W_NONE && wdefs[w].automatic);
                 if (w == W_PPISTOL) c->fire = c->fire_hit;
+                if (vseat>=0 && actor_seat[idx]==veh_info[veh[vseat].type].gun_seat) {
+                    // Mounted triggers use the vehicle's cadence, independent of
+                    // whichever infantry weapon the rider happens to carry.
+                    c->fire=1;c->fire_hit=(tick&3)==0;
+                    if (veh[vseat].type==VT_SCORPION) c->grenade=1;
+                    else if (veh[vseat].type==VT_BANSHEE && d>4*256) c->grenade=1;
+                }
             }
             if (a->frags && d > 1024 && d < 3000 && rng_range(240) == 0) c->grenade = 1;
         }
@@ -2424,17 +2883,7 @@ static void bot_think(Actor *a, Cmd *c) {
         }
         if (a->path_pos < a->path_len) {
             if (vseat < 0) bot_follow(a, c, turn_rate[diff]);   // on foot: edge kinds (jump, ladder, teleport)
-            else {                                       // driving: plain walk edges, wide turns
-                int n = APATH(a)[a->path_pos];
-                s32 dx = nav_nodes[n * 3] - x8(a), dz = nav_nodes[n * 3 + 2] - z8(a);
-                s32 reach = 260;                         // vehicles turn wide
-                if (dx * dx + dz * dz < reach * reach) a->path_pos++;
-                u16 want = fatan2(dx, dz);
-                s16 diffang = (s16)(want - a->yaw);
-                s16 tr = turn_rate[diff];
-                c->turn = diffang > tr ? tr : diffang < -tr ? -tr : diffang;
-                c->forward = (diffang > -9000 && diffang < 9000) ? 1 : 0;
-            }
+            else if (actor_seat[idx]==SEAT_DRIVER) bot_drive_route(a,c,turn_rate[diff]);
         }
         // On foot with nothing to fight: take a ground vehicle's free driver seat
         // within 14 units (walk straight at it; START when in reach).
@@ -2442,10 +2891,11 @@ static void bot_think(Actor *a, Cmd *c) {
             int best = -1; s32 bd = 14 * 256 * 14 * 256;
             for (int i = 0; i < nveh; i++) {
                 const Vehicle *v = &veh[i];
-                if (!v->alive || v->seat[SEAT_DRIVER] >= 0 || v->type == VT_BANSHEE || v->type == VT_TURRET || v->type == VT_WRAITH) continue;
+                if (!v->alive || v->seat[SEAT_DRIVER] >= 0 || v->type == VT_BANSHEE || v->type == VT_TURRET || !(veh_info[v->type].anim_seats&1)) continue;
                 s32 dx = (v->x >> 4) - x8(a), dz = (v->z >> 4) - z8(a), dy = (v->y >> 4) - y8(a);
                 s32 d = dx * dx + dz * dz;
-                if (d < bd && dy > -300 && dy < 300) { bd = d; best = i; }
+                V3 from={x8(a),y8(a)+EYE8,z8(a)},to={v->x>>4,(v->y>>4)+128,v->z>>4};
+                if (d < bd && dy > -300 && dy < 300 && col_los(&from,&to)) { bd = d; best = i; }
             }
             if (best >= 0) {                             // walk to the driver's entry point, stop there, enter
                 const Vehicle *v = &veh[best];
@@ -2466,6 +2916,7 @@ static void bot_think(Actor *a, Cmd *c) {
         if (pi >= 0 && (pick[pi].kind == W_ROCKET || pick[pi].kind == W_SNIPER || pick[pi].kind == W_NEEDLER ||
                         pick[pi].kind == W_FUELROD || pick[pi].kind == W_SHOTGUN || (!det && dbg_goal[0] == 1 && idx == 1 && pi == dbg_goal[1]))) c->pickup = 1;
     }
+    bot_drive_safely(a,c);
     {   // Teleporter exits: a bot warned by a blocked teleport (its telefrag count rising) moves off
         // the pad at once; one standing on any exit keeps moving.
         ActorX *x = AX(a);
@@ -2488,12 +2939,13 @@ static void bot_think(Actor *a, Cmd *c) {
     if (a->backoff > 0) {
         a->backoff--;
         c->forward = -1; c->strafe = a->back_strafe; c->fire = c->fire_hit = 0;
+        if (vseat>=0 && actor_seat[idx]==SEAT_DRIVER) {c->strafe=0;bot_drive_safely(a,c);}
         return;
     }
     if (AX(a)->lift) { a->stuck_t = 0; a->stuck_x = x8(a); a->stuck_z = z8(a); }   // riding a ladder lift is progress
     if (++a->stuck_t >= 30) {
         s32 mx = x8(a) - a->stuck_x, mz = z8(a) - a->stuck_z;
-        if (c->forward > 0 && mx * mx + mz * mz < 20 * 20) {
+        if ((c->forward > 0 || (vseat>=0 && c->forward<0)) && mx * mx + mz * mz < 20 * 20) {
             dbg_stuck++;
             s32 sn = fsin(a->yaw), cs = fcos(a->yaw);
             V3 p = { x8(a), y8(a) + 90, z8(a) }, q = { x8(a) + (sn >> 6), y8(a) + 90, z8(a) + (cs >> 6) }, h, n;
@@ -2526,7 +2978,8 @@ static int zoom_mult(const Actor *a) {
 static u8 radial_disabled(const Actor *a) {
     u8 m = 0;
     if (zoom_levels(a) == 1) m |= 1 << W_RZOOM;
-    if (!a->frags || !a->plasmas) m |= 1 << W_RGRENADE;
+    // Selection is independent of stock; throwing still checks the selected count.
+    if (profile.sandbox_radial && !link_match.active && actor_veh[a - act] >= 0) m |= 1 << W_RPAUSE;
     return m;
 }
 
@@ -2545,7 +2998,7 @@ static u8 radial_disabled(const Actor *a) {
 // acceleration, motion aim, sensitivity, invert, aim slowdown, rotational
 // tracking, auto-level) runs on the local console; the sim applies the values.
 // Radial and pause state stay local too; only the chosen action travels.
-enum { ACT_NONE, ACT_SWAP, ACT_ZOOM, ACT_NADE_TYPE, ACT_FLASH, ACT_CROUCH, ACT_USE, ACT_MELEE, ACT_THROW };
+enum { ACT_NONE, ACT_SWAP, ACT_ZOOM, ACT_NADE_TYPE, ACT_FLASH, ACT_CROUCH, ACT_USE, ACT_MELEE, ACT_THROW, ACT_SECONDARY, ACT_SANDBOX };
 #define W_FWD(v)   ((v) << 3)
 #define W_STR(v)   ((v) << 5)
 #define W_FIRE     0x0080
@@ -2583,7 +3036,7 @@ static u8 st_t, st_combo, score_peek;
 static int pause_pressed(void) {
     if (profile.layout != LAYOUT_HCE) return (key_hit & KEY_START) != 0;
     u16 k = key_held, h = key_hit;
-    if ((k & KEY_START) && (k & KEY_SELECT) && (h & (KEY_START | KEY_SELECT))) {   // whichever came second
+    if ((key_chords & INPUT_CHORD_ST) || ((k & KEY_START) && (k & KEY_SELECT) && (h & (KEY_START | KEY_SELECT)))) {
         st_combo = 1; radial_cancel(); score_peek = 0;
         return 1;
     }
@@ -2717,33 +3170,37 @@ static u32 build_word(Actor *a, u32 t) {
         else if (h & KEY_R) w |= W_FIRE_HIT;           // pressed: decoded as pressed + held, no smart melee
         else if (k & KEY_R) w |= W_FIRE;
         if ((h & KEY_A) && !simtilt) w |= W_JUMP;
-        if (h & KEY_L) act = ACT_THROW;
+        if (actor_veh[local_player] >= 0 && (k & KEY_L)) act = ACT_SECONDARY;
+        else if (h & KEY_L) act = ACT_THROW;
         if ((h & KEY_B) && !simtilt && !(k & KEY_SELECT)) { if (act) ui_pending = ACT_MELEE; else act = ACT_MELEE; }
         // START: tap = reload / pick up (on release), hold = scoreboard; START + SELECT = pause (pause_pressed).
-        if (k & KEY_START) { if (st_t < 255) st_t++; if (k & KEY_SELECT) st_combo = 1; }
+        if (k & KEY_START) { st_t=key_start_age>=510 ? 255 : key_start_age/2; if (!st_t) st_t=1; if (k & KEY_SELECT) st_combo=1; }
         else {                                         // released (or tapped between two ticks: edge only)
-            if ((st_t || (h & KEY_START)) && st_t <= START_TAP_TICKS && !st_combo) use = 1;
+            if ((st_t || (h & KEY_START)) && key_start_age <= START_TAP_TICKS*2 && !st_combo) use = 1;
             st_t = 0; st_combo = 0;
         }
-        score_peek = (k & KEY_START) && st_t >= START_PEEK_TICKS && !st_combo;
+        score_peek = (k & KEY_START) && key_start_age >= START_PEEK_TICKS*2 && !st_combo;
     } else {
         // CLASSIC: A fire (smart melee point-blank), B jump, L/R strafe, L+R grenade.
         int both = (k & KEY_L) && (k & KEY_R);
+        int chord = (key_chords & INPUT_CHORD_LR) || (both && (h & (KEY_L | KEY_R)));
         if (!both && !simtilt) w |= W_STR((k & KEY_R) ? 1 : (k & KEY_L) ? 2 : 0);
         tdir = simtilt ? 0 : (k & KEY_RIGHT) ? 1 : (k & KEY_LEFT) ? -1 : 0;
         if (ui_fire_latch) { if (!(k & KEY_A)) ui_fire_latch = 0; }
         else if (h & KEY_A) w |= W_FIRE | W_FIRE_HIT;  // a press always counts as held (a tap shorter than a tick)
         else if (k & KEY_A) w |= W_FIRE;
         if (h & KEY_B) w |= W_JUMP;
-        if (both && (h & (KEY_L | KEY_R))) act = ACT_THROW;
+        if ((both || chord) && actor_veh[local_player] >= 0) act = ACT_SECONDARY;
+        else if (chord) act = ACT_THROW;
         score_peek = 0;
     }
-    int r = radial_input(k, h, radial_disabled(a));
+    int r = radial_input(k, h, radial_disabled(a), profile.sandbox_radial && !link_match.active);
     int still = radial_open;                            // pad is neutral while the ring is up; the match keeps running
     if (still) { w = NET_NEUTRAL2; act = ACT_NONE; tdir = 0; }
-    static const u8 rad_act[RAD_SWAP + 1] = { [RAD_SWAP] = ACT_SWAP, [RAD_ZOOM] = ACT_ZOOM, [RAD_GRENADE] = ACT_NADE_TYPE,
-        [RAD_FLASHLIGHT] = ACT_FLASH, [RAD_CROUCH] = ACT_CROUCH, [RAD_RELOAD] = ACT_USE, [RAD_MELEE] = ACT_MELEE };
-    int ra = r >= 0 && r <= RAD_SWAP ? rad_act[r] : 0;
+    static const u8 rad_act[RAD_SANDBOX + 1] = { [RAD_SWAP] = ACT_SWAP, [RAD_ZOOM] = ACT_ZOOM, [RAD_GRENADE] = ACT_NADE_TYPE,
+        [RAD_FLASHLIGHT] = ACT_FLASH, [RAD_CROUCH] = ACT_CROUCH, [RAD_RELOAD] = ACT_USE, [RAD_MELEE] = ACT_MELEE,
+        [RAD_SANDBOX] = ACT_SANDBOX };
+    int ra = r >= 0 && r <= RAD_SANDBOX ? rad_act[r] : 0;
     if (r == RAD_PAUSE) { paused = 1; pause_sel = 0; }
     if (ra) { if (act) ui_pending = act; act = ra; }       // two actions in one tick: the throw waits a tick
     else if (!act && ui_pending) { act = ui_pending; ui_pending = 0; }
@@ -2796,6 +3253,11 @@ static void decode_cmd(Actor *a, u32 w, Cmd *c) {
         break;
     case ACT_MELEE: c->melee = 1; break;
     case ACT_THROW: c->grenade = 1; break;
+    case ACT_SECONDARY: if (actor_veh[a - act] >= 0) c->grenade = 1; break;
+    case ACT_SANDBOX:
+        // A local testing preference never permits a cheat in a network match.
+        if (!link_match.active && !a->is_bot && actor_veh[a - act] < 0) sandbox_cycle_weapon(a, 1);
+        break;
     }
 }
 
@@ -2868,7 +3330,7 @@ volatile u16 dbg_desync;          // harness self-test: replay pass 2 nudges one
 void net_loop_reset(void);
 EWRAM_BSS u32 rep_words[REP_TICKS][REP_HUMANS];
 EWRAM_BSS u32 rep_hash[3][REP_TICKS / 30 + 2];       // [0] recording, [1] [2] replay passes
-typedef struct { u32 seed, nhumans, bots, difficulty, score_limit, ticks, nhash[3], pass, sync_checks, resends, loadout, aim, map, suicide, ladders; VehSettings veh; } RepInfo;   // aim: 4 bits per human
+typedef struct { u32 seed, nhumans, bots, difficulty, score_limit, ticks, nhash[3], pass, sync_checks, resends, loadout, aim, map, suicide, ladders; VehSettings veh; u32 pistol_auto; } RepInfo;   // aim: 4 bits per human
 EWRAM_BSS RepInfo rep_info;
 static int rep_mode, rep_pass;    // latched at match start
 static u32 rep_frame_rng = 1;
@@ -2876,6 +3338,7 @@ static u32 rep_frame_rng = 1;
 static u32 sim_hash(void) {
     u32 h = 2166136261u ^ tick;
 #define MIX(v) h = (h ^ (u32)(v)) * 16777619u
+    MIX(setup.pistol_auto);
     for (int i = 0; i < nact; i++) {
         const Actor *a = &act[i];
         MIX(a->x); MIX(a->y); MIX(a->z); MIX(a->yaw);
@@ -2889,6 +3352,7 @@ static u32 sim_hash(void) {
         const ActorX *x = &ax[i];
         MIX((u16)x->telefrag | (x->tp_src << 16) | (x->lift << 24)); MIX(x->gfrac | (x->tuck << 8) | (x->ground_t << 16) | (x->exit_t << 24));
         MIX(a->vx); MIX(a->vy); MIX(a->vz); MIX(a->crouch);
+        MIX(a->spare);                                  // cached vehicle-driver obstacle decision
     }
     int np = 0;
     for (int i = 0; i < MAX_PROJ; i++) if (proj[i].type != P_NONE) { np++; MIX(proj[i].x); MIX(proj[i].y); MIX(proj[i].z); }
@@ -2922,7 +3386,7 @@ static void match_init(void) {
         seed = rep_info.seed; nhumans = rep_info.nhumans; local_player = 0;
         setup.bots = rep_info.bots; setup.difficulty = rep_info.difficulty; setup.score_limit = rep_info.score_limit;
         setup.loadout[0] = rep_info.loadout & 0xFF; setup.loadout[1] = rep_info.loadout >> 8;
-        setup.suicide_penalty = rep_info.suicide; setup.ladders = rep_info.ladders;
+        setup.suicide_penalty = rep_info.suicide; setup.ladders = rep_info.ladders; setup.pistol_auto = rep_info.pistol_auto;
         setup.veh = rep_info.veh;
         rep_pass = rep_info.pass < 2 ? ++rep_info.pass : 2;
         rep_info.nhash[rep_pass] = 0;
@@ -2953,7 +3417,7 @@ static void match_init(void) {
         rep_info.ticks = 0; rep_info.nhash[0] = 0; rep_info.pass = 0;
         rep_info.loadout = setup.loadout[0] | (setup.loadout[1] << 8);
         rep_info.map = setup.map; rep_info.veh = setup.veh;
-        rep_info.suicide = setup.suicide_penalty; rep_info.ladders = setup.ladders;
+        rep_info.suicide = setup.suicide_penalty; rep_info.ladders = setup.ladders; rep_info.pistol_auto = setup.pistol_auto;
     }
     // Starting weapons: the Quick Battle choice; link matches use the default
     // (the setting is not part of the link SETTINGS message).
@@ -3010,6 +3474,8 @@ volatile s16 dbg_place[2][5];     // x, y, z (Q8), yaw, on: 1 hold all, 3 = drop
 volatile u16 dbg_showcase;        // 1 = lay out at the next tick, 2 = done
 volatile u16 dbg_bot_fire;        // harness: the held bot (actor 1) fires along its facing (screenshots of streaks from the side)
 volatile u16 dbg_power;           // harness (powertest): low byte 1 = active camo, 2 = overshield; high byte the actor
+EWRAM_BSS volatile u16 dbg_player_row;   // visual review: actor 1, row+1; never used in deterministic play
+EWRAM_BSS volatile u8 dbg_player_rows[MAX_ACTORS]; // most recently submitted body row, render-only
 // Harness: Actor field offsets and size (ROM only).
 const u16 dbg_actor_off[] = { sizeof(Actor), offsetof(Actor, camo), offsetof(Actor, camo_reveal), offsetof(Actor, overshield),
                               offsetof(Actor, os_charge), offsetof(Actor, shield), offsetof(Actor, target), offsetof(Actor, alive),
@@ -3066,7 +3532,11 @@ static void sim_tick(void) {
     extern volatile u16 dbg_autoplay;
     legacy_auto = dbg_autoplay && !det;        // solo benchmark: the player drives like a bot (bot brain, sim rng)
     for (int i = 0; i < nact; i++) {
-        if (act[i].is_bot || (i == local_player && legacy_auto)) bot_think(&act[i], &cmds[i]);
+        // Harness driving supplies a complete command. Bot thinking also turns
+        // the actor directly, so overriding only its command cannot hold a route.
+        int driven = !det && dbg_drive[0] > 0 && i == (dbg_drive_who < (u16)nact ? dbg_drive_who : local_player);
+        if (driven) cmds[i] = (Cmd){ 0 };
+        else if (act[i].is_bot || (i == local_player && legacy_auto)) bot_think(&act[i], &cmds[i]);
         else decode_cmd(&act[i], cmd_words[i], &cmds[i]);
     }
     if (dbg_bot_fire && !det && nact > 1 && dbg_place[1][4]) {   // harness only: never in lockstep or replay
@@ -3094,11 +3564,8 @@ static void sim_tick(void) {
     prof_acc.bots += t1 - t0; prof_acc.move += t2 - t1; prof_acc.proj += t3 - t2; prof_acc.ticks += 100;
     update_pickups();
     if (!det) dbg_hooks();
-    for (int i = 0; i < MAX_DECALS + MAX_SCORCH; i++) {
-        Decal *d = &decals[i];
-        if (d->kind < DC_KINDS && ++d->age >= decal_time[d->kind * 3]) d->kind = 255;
-    }
-    for (int i = 0; i < MAX_FX; i++) if (fx[i].active && ++fx[i].timer >= (fx[i].type >= FX_IMP ? impact_seq[(fx[i].type - FX_IMP) * 4 + 3] >> 8 : 2)) {
+    tick_decals();
+    for (int i = 0; i < MAX_FX; i++) if (fx[i].active && !tick_vehicle_fx(&fx[i]) && ++fx[i].timer >= (fx[i].type >= FX_IMP ? impact_seq[(fx[i].type - FX_IMP) * 4 + 3] >> 8 : 2)) {
         fx[i].timer = 0;
         int ft = fx[i].type;
         if (ft >= FX_IMP) { if (++fx[i].frame >= (impact_seq[(ft - FX_IMP) * 4 + 3] & 0xFF)) fx[i].active = 0; continue; }
@@ -3110,7 +3577,16 @@ static void sim_tick(void) {
         if (v->flash) v->flash--;
         if (v->fire) v->fire--;
         if (v->melee) v->melee--;
+        if (v->body_fire) v->body_fire--;
+        if (v->body_melee) v->body_melee--;
+        if (v->reload_phase && ++v->reload_age >= reload_visual_ticks[v->reload_phase]) {
+            // Enter/insert are replaced by the inventory stage transition;
+            // completed source exit clips return to idle independently of FPS.
+            if (v->reload_phase >= RLV_EXIT_EMPTY) reload_visual_cancel(&act[i]);
+            else v->reload_age = reload_visual_ticks[v->reload_phase] - 1;
+        }
         if (v->hit) v->hit--;
+        if (v->shell) v->shell--;
     }
     for (int i = 0; i < MAX_TRACERS + MAX_RIBBONS; i++) {
         Tracer *t = i < MAX_TRACERS ? &trc[i] : &rib[i - MAX_TRACERS];
@@ -3160,17 +3636,60 @@ static int fire_visual(int i, int w) {
     return on;
 }
 
+// Samples retain the source clip's timing. Presentation never feeds simulation.
+static int player_frame(int weapon, int state, int age, int loop) {
+    const u8 *seq = &player_anim[(weapon * 8 + state) * 3];
+    int duration = seq[2], frame = 0;
+    if (duration > 1) {
+        if (loop) frame = (age % duration) * seq[1] / duration;
+        else { frame = age * (seq[1] - 1) / (duration - 1); if (frame >= seq[1]) frame = seq[1] - 1; }
+    }
+    return seq[0] + frame;
+}
+
 static inline const u8 *streak_sty(int st) { return &map_streak_style[st * STREAK_REC]; }
 // Projectile streak per type: style, launch life (for the age) and speed (Q8 per tick).
 // Vehicle projectiles map to the infantry streaks by their tags (RESULT2.md): ghost/banshee bolt =
 // the plasma rifle's 'plasma' contrail; turret bolt and tank shell: nearest style (no bake of their own);
 // banshee fuel rod: the fuel rod gun's.
-static const u8 proj_streak[P_VFUELROD + 1] = { 0, ST_ROCKET, ST_NEEDLE, ST_PLASMA_RIFLE, 0, 0, ST_PLASMA_PISTOL, ST_OVERCHARGE, ST_FUELROD, ST_FLAME,
-                                                ST_PLASMA_RIFLE, ST_PLASMA_RIFLE, ST_ROCKET, ST_FUELROD };
-static const u16 proj_speed8[P_VFUELROD + 1] = { 1, TW_SPEED_3 >> 4, NEEDLE_SPEED >> 4, TW_SPEED_5 >> 4, 1, 1, TW_SPEED_7 >> 4, 1100 >> 4, FR_SPEED >> 4, FLAME_SPEED >> 4,
-                                                 6827 >> 4, 8192 >> 4, 13653 >> 4, 2731 >> 4 };
+static const u8 proj_streak[P_MORTAR + 1] = { 0, ST_ROCKET, ST_NEEDLE, ST_PLASMA_RIFLE, 0, 0, ST_PLASMA_PISTOL, ST_OVERCHARGE, ST_FUELROD, ST_FLAME,
+                                                ST_PLASMA_RIFLE, ST_PLASMA_RIFLE, ST_ROCKET, ST_FUELROD, 0 };
+static const u16 proj_speed8[P_MORTAR + 1] = { 1, TW_SPEED_3 >> 4, NEEDLE_SPEED >> 4, TW_SPEED_5 >> 4, 1, 1, TW_SPEED_7 >> 4, 1100 >> 4, FR_SPEED >> 4, FLAME_SPEED >> 4,
+                                                 6827 >> 4, 8192 >> 4, 13653 >> 4, 2731 >> 4, VMORTAR_SPEED12 >> 4 };
+
+static s32 mortar_previous8(s32 position,s32 velocity,s32 gravity,int ticks) {
+    return (position-velocity*ticks-gravity*ticks*ticks/2)>>4;
+}
 
 static void draw_projectile_streak(const Proj *q) {
+    if (q->type==P_MORTAR) {
+        // The source charge particle is the blue-white plasma core. Its
+        // emitter inherits projectile motion; retain a peak plate at the head
+        // between the authored particle emissions so the ball stays readable.
+        s32 size=vehicle_fx_params[1][3]*2;
+        Billboard core={spr_vehicle_fx,SPR_VEHICLE_FX_W,16,16,2,0,
+                        q->x>>4,(q->y>>4)-size/2,q->z>>4,size,size,0,1};
+        render_billboard(&core);
+        // The source's dense, blue particle ribbon is sampled by four curved
+        // pieces. Reconstruct earlier ballistic positions rather than drawing
+        // a straight fuel-rod streak through the curved flight path.
+        int age=VMORTAR_LIFE-q->life,life=vehicle_fx_params[3][2];
+        if (age<life) life=age;
+        s32 gravity=in_water(q->x>>4,q->y>>4,q->z>>4) ? VMORTAR_WATER_GRAVITY12 : VMORTAR_GRAVITY12;
+        for (int part=0;part<4;part++) {
+            int near=life*part/4,far=life*(part+1)/4;
+            if (far<=near) continue;
+            Streak ribbon={0};ribbon.style=streak_sty(ST_MORTAR);
+            ribbon.hx=mortar_previous8(q->x,q->vx,0,near);ribbon.hz=mortar_previous8(q->z,q->vz,0,near);
+            ribbon.hy=mortar_previous8(q->y,q->vy,gravity,near);
+            ribbon.tx=mortar_previous8(q->x,q->vx,0,far);ribbon.tz=mortar_previous8(q->z,q->vz,0,far);
+            ribbon.ty=mortar_previous8(q->y,q->vy,gravity,far);
+            ribbon.wmul=16+32*near/vehicle_fx_params[3][2];
+            ribbon.alpha=near<=8 ? 16 : 16-(near-8)*16/30;
+            render_streak(&ribbon);
+        }
+        return;
+    }
     Streak k;
     const u8 *y = streak_sty(proj_streak[q->type]);
     k.style = y; k.wmul = 16; k.alpha = 16; k.fixc = 0;
@@ -3235,8 +3754,10 @@ static void draw_tracers(void) {
 // Decals as billboards on the hit point, squashed by the view angle to the
 // surface (floors in height, walls in width) and drawn a unit early in the
 // front-to-back order so the surface under them does not claim their pixels
-// first. Back faces and sub-pixel marks are skipped; the foliage impostors keep
-// their billboard slots. Cost cap: at most DECAL_DRAW marks and DECAL_PX
+// first. Marks are submitted with a fixed surface normal, then sampled only in
+// the visible runs of matching world faces. Their texture never faces the camera.
+// Back faces and sub-pixel marks are skipped; foliage keeps its billboard slots.
+// Cost cap: at most DECAL_DRAW marks and DECAL_PX
 // projected pixels a frame (scorches first, then the newest holes), about 3 %
 // of a frame at worst.
 #define DECAL_DRAW 6
@@ -3259,14 +3780,14 @@ static void draw_decals(void) {
         s32 ax = vx < 0 ? -vx : vx, ay = vy < 0 ? -vy : vy, az = vz < 0 ? -vz : vz;
         s32 m = ax > ay ? (ax > az ? ax : az) : (ay > az ? ay : az);
         s32 dist = m + (((ax + ay + az - m) * 3) >> 3);                 // ~ length, within 10 %
+        if (dist>16*256) continue;
         const u16 *di = &decal_info[d->kind * 14], *dt = &decal_time[d->kind * 3];
+        if (d->age>=dt[0]) continue;
         s32 size = di[13] * 2;
         if (size * 86 * 2 < dist * 3 || dist < 4) continue;            // under 1.5 px across
         u32 inv = recip_tab[dist >> 2];                                // 2^24 / (dist / 4)
         s32 spx = (s32)(((u32)(size * 86) * (inv >> 10)) >> 16);       // projected size, px
         px_left -= spx * spx;
-        s32 c8 = (s32)(((u32)(nv >> 6) * (inv >> 9)) >> 6);            // cos(view, normal) Q8: nv * 2 / dist
-        c8 = c8 < 48 ? 48 : c8 > 256 ? 256 : c8;
         int hot = dt[2] && d->age < dt[2];
         int fade = d->age + dt[1] >= dt[0] ? 1 + (d->age + dt[1] - dt[0]) * 2 / dt[1] : 0;
         if (fade > 2) fade = 2;
@@ -3274,10 +3795,10 @@ static void draw_decals(void) {
         Billboard b = { 0 };
         b.sheet = spr_decals + cell[1] * SPR_DECALS_W + cell[0]; b.sheet_w = SPR_DECALS_W; b.fw = b.fh = di[12];
         b.w = b.h = size;
-        if (d->ny > 90 || d->ny < -90) b.h = (size * c8) >> 8; else b.w = (size * c8) >> 8;
-        b.x = d->x + (d->nx >> 4); b.z = d->z + (d->nz >> 4);
-        b.y = d->y + (d->ny >> 4) - b.h / 2;
-        b.bright = hot; b.zbias = 8;
+        b.x=d->x;b.y=d->y;b.z=d->z;
+        // Surface mode reuses these three bytes for the fixed world Q7 normal.
+        b.frame_x=(u8)d->nx;b.frame_y=(u8)d->ny;b.team=(u8)d->nz;
+        b.bright=16|hot;
         render_billboard(&b); room--;
     }
 }
@@ -3316,17 +3837,41 @@ static void draw_world(void) {
         // Active camo: refraction shimmer; firing briefly breaks it, as in CE.
         Billboard b = { 0 };
         // Per-weapon soldier sheet: rows idle, walk 1-4, fire, dead (32x48 cells).
-        static const u8 *const sheets[NUM_W] = { spr_soldier_pistol, spr_soldier_assault_rifle, spr_soldier_sniper_rifle,
+        static const unsigned int *const sheets[NUM_W] = { spr_soldier_pistol, spr_soldier_assault_rifle, spr_soldier_sniper_rifle,
             spr_soldier_rocket_launcher, spr_soldier_needler, spr_soldier_plasma_rifle, spr_soldier_shotgun,
             spr_soldier_plasma_pistol, spr_soldier_fuel_rod, spr_soldier_flamethrower };
         int wpn = a->weapon[a->cur] < NUM_W ? a->weapon[a->cur] : W_AR;
-        b.sheet = sheets[wpn]; b.sheet_w = SPR_SOLDIER_PISTOL_W; b.fw = 32; b.fh = 48;
+        b.sheet = spr_player_pixels; b.rows = (const u8 *)sheets[wpn]; b.sheet_w = 96; b.fw = 96; b.fh = 96;
         u16 to_cam = fatan2(camera.x - x8(a), camera.z - z8(a));
         b.frame_x = (u16)(a->yaw - to_cam + 4096) >> 13;
         int flash = a->alive && fire_visual(i, wpn);
-        b.frame_y = !a->alive ? 6 : (flash || avis[i].fire) ? 5 : a->walk_phase ? 1 + ((a->walk_phase >> 7) & 3) : 0;
-        b.x = x8(a); b.y = y8(a); b.z = z8(a);
-        b.w = 136; b.h = 204; b.team = a->team; b.bright = 0;
+        if (!a->alive) b.frame_y = player_frame(wpn, PLAYER_DEAD, RESPAWN_TICKS - a->respawn, 0);
+        else if (avis[i].body_melee) b.frame_y = player_frame(wpn, PLAYER_MELEE, player_anim[(wpn * 8 + PLAYER_MELEE) * 3 + 2] - avis[i].body_melee, 0);
+        else if (avis[i].body_fire || flash) b.frame_y = player_frame(wpn, PLAYER_FIRE, player_anim[(wpn * 8 + PLAYER_FIRE) * 3 + 2] - avis[i].body_fire, 0);
+        else if (a->reload) {
+            const u8 *seq = &player_anim[(wpn * 8 + PLAYER_RELOAD) * 3];
+            int duration = wdefs[wpn].reload, remaining = a->reload;
+            if (remaining > duration) remaining = duration;
+            b.frame_y = seq[0] + (duration ? (duration - remaining) * seq[1] / duration : 0);
+        } else if (!a->on_ground) b.frame_y = player_frame(wpn, PLAYER_AIR, a->vy > 0 ? 0 : 255, 0);
+        else if (a->walk_phase) {
+            s32 sn=fsin(a->yaw),cs=fcos(a->yaw);
+            s32 forward=(a->vx*sn+a->vz*cs)>>14,right=(a->vx*cs-a->vz*sn)>>14;
+            s32 af=forward<0?-forward:forward,ar=right<0?-right:right;
+            int direction=ar>af?(right>0?3:2):(forward>=0?0:1); // front, back, left, right
+            if (!a->crouch && !direction) b.frame_y=player_anim[(wpn*8+PLAYER_WALK)*3]+((a->walk_phase>>6)&7);
+            else {
+                int move=a->crouch?3+direction:direction-1;
+                const u8 *seq=&player_move_anim[(wpn*PLAYER_MOVE_STATES+move)*3];
+                b.frame_y=seq[0]+(((u32)a->walk_phase*seq[1]>>9)%seq[1]);
+            }
+        }
+        else if (a->crouch) b.frame_y = player_frame(wpn, PLAYER_CROUCH, tick, 1);
+        else b.frame_y = player_frame(wpn, PLAYER_IDLE, tick, 1);
+        if (!det && i == 1 && dbg_player_row && dbg_player_row <= PLAYER_POSES) b.frame_y = dbg_player_row - 1;
+        b.x = x8(a); b.y = y8(a) - 64; b.z = z8(a);
+        if (!a->alive) b.y -= 64;  // corpse sheet's ground anchor includes extra fall padding
+        b.w = 384; b.h = 384; b.team = a->team; b.bright = 32 | 64; // player rows + exact world occlusion
         if (seated) {                                     // the seat's pose (bake_soldier_seated.py), at the seat marker
             const Vehicle *v = &veh[actor_veh[i]];
             const VehInfo *I = &veh_info[v->type];
@@ -3338,12 +3883,13 @@ static void draw_world(void) {
             if (row >= 0) {
                 int turns = st == I->gun_seat && (VT_IS_HOG(v->type) || v->type == VT_RWARTHOG || v->type == VT_TURRET);
                 u16 face = v->yaw + I->seat_yaw[st] + (turns ? v->turret : 0);
-                b.sheet = spr_soldier_seated; b.sheet_w = SPR_SOLDIER_SEATED_W;
+                b.rows = (const u8 *)spr_soldier_seated;
                 b.frame_x = (u16)(face - to_cam + 4096) >> 13; b.frame_y = row;
-                b.y = y8(a) - seated_lift8[row];
+                b.y = y8(a) - seated_lift8[row] - 64;
             }
         }
         int vis = a->alive ? camo_vis(a) : 256;
+        dbg_player_rows[i]=b.frame_y;
         b.refract = vis < 256 ? 1 + (vis >> 6) : 0;       // 1 full camo .. 4 nearly revealed
         render_billboard(&b);
         // Overshield, render-only (sprites/powerfx.png): the orange shell (8 facings,
@@ -3353,25 +3899,28 @@ static void draw_world(void) {
         s32 nx = ((camera.x - b.x) * 40) / 256, nz = ((camera.z - b.z) * 40) / 256;   // toward the camera
         s32 nl = (nx < 0 ? -nx : nx) + (nz < 0 ? -nz : nz);
         if (nl > 40) { nx = nx * 40 / nl; nz = nz * 40 / nl; }
-        if (a->alive && (a->overshield > 0 || a->os_charge) && vis >= 128) {
+        if (a->alive && (avis[i].shell || a->os_charge) && vis >= 128) {
             Billboard o = b;
             o.sheet = spr_powerfx; o.sheet_w = SPR_POWERFX_W; o.frame_y = (tick >> 3) & 1;
-            o.x += nx; o.z += nz; o.team = 0; o.bright = 1; o.refract = 5;
-            render_billboard(&o);
+            o.fw = 32; o.fh = 48; o.w = 136; o.h = 204;
+            o.y = y8(a);
+            o.rows = 0;
+            o.x += nx; o.z += nz; o.team = 0; o.bright = 1 | 64; o.refract = 5 + (avis[i].shell > 20 ? 2 : avis[i].shell > 10 ? 1 : 0);
+            if (avis[i].shell) render_billboard(&o);
             if (a->os_charge) {
                 Billboard c = { spr_powerfx + 112 * SPR_POWERFX_W, SPR_POWERFX_W, 16, 16, (frames >> 1) & 3, 0,
-                                b.x + nx * 2, b.y + 40, b.z + nz * 2, 170, 170, 0, 1 };
+                                b.x + nx * 2, y8(a) + 40, b.z + nz * 2, 170, 170, 0, 1 | 64 };
                 render_billboard(&c);
             }
         }
         if (a->alive && avis[i].hit && vis >= 128) {
             Billboard f = { spr_powerfx + 96 * SPR_POWERFX_W, SPR_POWERFX_W, 16, 16, (avis[i].hit_os ? 4 : 0) + ((8 - avis[i].hit) >> 1), 0,
-                            b.x + nx * 3, b.y + 70, b.z + nz * 3, 110, 110, 0, 1 };
+                            b.x + nx * 3, y8(a) + 70, b.z + nz * 3, 110, 110, 0, 1 | 64 };
             render_billboard(&f);
         }
-        if (flash && wpn != W_FLAME) {                    // world-space muzzle flash at the gun
+        if (flash && wpn != W_FLAME && (!seated || (veh_info[veh[actor_veh[i]].type].weapon_seats>>actor_seat[i]&1))) { // infantry gun only; mounted flashes use vehicle markers
             s32 fs = fsin(a->yaw), fc = fcos(a->yaw);
-            Billboard m = { spr_effects, SPR_EFFECTS_W, 16, 16, 6 + (frames & 1), 1, 0, 0, 0, 72, 72, 0, 1 };
+            Billboard m = { spr_effects, SPR_EFFECTS_W, 16, 16, 6 + (frames & 1), 1, 0, 0, 0, 72, 72, 0, 1 | 64 };
             if (wpn == W_PLASMA) { m.frame_x = 2; m.w = m.h = 60; }
             else if (wpn == W_NEEDLER) { m.frame_x = 4 + (frames & 1); m.w = m.h = 56; }
             else if (wpn == W_PPISTOL || wpn == W_FUELROD) {
@@ -3393,10 +3942,15 @@ static void draw_world(void) {
         int wk = k->kind <= K_PLASMA_NADE;
         if (wk) { b.sheet = spr_pickups; b.sheet_w = SPR_PICKUPS_W; b.frame_x = cell[k->kind]; }
         else { b.sheet = spr_powerups_glow; b.sheet_w = SPR_POWERUPS_GLOW_W; b.frame_x = (k->kind - K_HEALTH) * 2 + ((tick >> 3) & 1); }
-        if (wk) { b.fw = 32; b.fh = 24; b.w = 200; b.h = 150; }      // weapons lie ~0.8 units long
+        if (wk) { b.fw = 32; b.fh = 24; b.w = pickup_bounds8[cell[k->kind]*4]; b.h = pickup_bounds8[cell[k->kind]*4+1]; }
         else { b.fw = 24; b.fh = 24; b.w = 110; b.h = 110; }
         b.frame_y = 0;
         b.x = k->x; b.y = k->y + 8 + ((fsin((u16)(tick * 1200 + i * 9000)) * 10) >> 14); b.z = k->z;
+        if (wk) {
+            const s16 *bounds=&pickup_bounds8[cell[k->kind]*4];
+            b.x+=fcos(camera.yaw)*bounds[2]>>14;b.z-=fsin(camera.yaw)*bounds[2]>>14;
+            b.y=k->y+bounds[3];
+        }
         b.team = 0; b.bright = k->kind >= K_HEALTH;   // powerups glow
         render_billboard(&b);
     }
@@ -3436,6 +3990,13 @@ static void draw_world(void) {
     for (int i = 0; i < MAX_FX; i++) {
         Fx *f = &fx[i];
         if (!f->active) continue;
+        if (f->type==FX_MORTAR_BLAST && f->timer<vehicle_flare_params[2]) {
+            int cell=vehicle_flare_params[0]+f->timer*vehicle_flare_params[1]/vehicle_flare_params[2];
+            s32 size=vehicle_flare_params[3]*2;
+            Billboard flare={spr_vehicle_fx,SPR_VEHICLE_FX_W,16,16,cell&7,cell>>3,
+                             f->x,f->y-size/2,f->z,size,size,0,1};
+            render_billboard(&flare);
+        }
         Billboard b = { spr_effects, SPR_EFFECTS_W, 16, 16, 0, 0, f->x, f->y - 40, f->z, 90, 90, 0, 1 };
         switch (f->type) {
         case FX_EXPLODE: b.frame_x = f->frame; b.frame_y = 0; b.w = 400; b.h = 400; b.y = f->y - 200; break;
@@ -3457,6 +4018,19 @@ static void draw_world(void) {
                          b.frame_x = f->frame; b.frame_y = 0; b.w = b.h = 340; b.y = f->y - 170; break;
         case FX_PELLET:  b.sheet = spr_effects2; b.sheet_w = SPR_EFFECTS2_W; b.frame_x = f->frame & 1; b.frame_y = 2;
                          b.w = 40; b.h = 40; b.y = f->y - 20; break;
+        case FX_MORTAR_CHARGE:case FX_MORTAR_SMOKE:case FX_MORTAR_TRAIL:case FX_MORTAR_BLAST:case FX_MORTAR_RING:case FX_VEHICLE_FLASH: {
+            int kind=f->type==FX_VEHICLE_FLASH ? 0 : f->type-FX_MORTAR_CHARGE+1;
+            const short *params=vehicle_fx_params[kind];
+            int cell=params[0]+f->timer*params[1]/params[2];
+            b.sheet=spr_vehicle_fx;b.sheet_w=SPR_VEHICLE_FX_W;b.fw=b.fh=16;
+            b.frame_x=cell&7;b.frame_y=cell>>3;
+            s32 size=params[3]*2;
+            if (kind==3) size+=size*2*f->timer/params[2]; // source mortar trail radius animation 1 -> 3
+            if (kind==5) size=size*(params[2]+79*f->timer)/(4*params[2]); // source expanding ring .25 -> 20
+            b.w=b.h=size;b.y=f->y-size/2;
+            if (kind && f->timer*2>params[2]) b.refract=f->timer*4>params[2]*3 ? 5 : 6;
+            break;
+        }
         default:
             if (f->type >= FX_IMP) {                      // impacts.png sequence: puffs centred on the hit, splashes and columns rise from it
                 const u16 *q = &impact_seq[(f->type - FX_IMP) * 4];
@@ -3642,14 +4216,21 @@ static void draw_hud(void) {
         int pt = radial_pointed;
         switch (pt) {
         case W_RZOOM: v = zoom_levels(p) == 1 ? " -" : p->zoom ? " OFF" : " 2X"; if (p->weapon[p->cur] == W_SNIPER && p->zoom == 1) v = " 8X"; break;
-        case W_RGRENADE: v = p->nade_type ? ": PLASMA" : ": FRAG"; break;
+        case W_RGRENADE: v = p->nade_type ? ": FRAG" : ": PLASMA"; break;   // type this action selects
         case W_RFLASH: v = p->flashlight ? " OFF" : " ON"; break;
         case W_RCROUCH: v = p->crouch ? ": STAND" : ""; break;
         case W_RRELOAD: if (pi >= 0) v = ""; break;
+        case W_RPAUSE:
+            if (profile.sandbox_radial && !link_match.active) {
+                int next = p->weapon[p->cur] < NUM_W ? (p->weapon[p->cur] + 1) % NUM_W : W_PISTOL;
+                v = wdefs[next].name;
+            }
+            break;
         }
         lab[0] = 0;
         if (pt >= 0) {
-            const char *n = (pt == W_RRELOAD && pi >= 0) ? "PICK UP " : names_r[pt];
+            const char *n = (pt == W_RPAUSE && profile.sandbox_radial && !link_match.active) ? "NEXT: " :
+                (pt == W_RRELOAD && pi >= 0) ? "PICK UP " : names_r[pt];
             int k = 0; while (*n) lab[k++] = *n++;
             if (pt == W_RRELOAD && pi >= 0) { n = wdefs[pick[pi].kind].name; while (*n && k < 26) lab[k++] = *n++; }
             while (*v && k < 27) lab[k++] = *v++;
@@ -3697,6 +4278,12 @@ static void draw_hud(void) {
     // seat that 'allows weapons' (the Warthog passenger); restored on exit.
     h.vm_hidden = actor_veh[local_player] >= 0 && (!veh_fp_seat(local_player) ||
                   !(veh_info[veh[actor_veh[local_player]].type].weapon_seats >> actor_seat[local_player] & 1));
+    h.vm_overlay = radial_open;
+    h.mounted_reticle = -1;
+    if (actor_veh[local_player] >= 0) {
+        int type = veh[actor_veh[local_player]].type;
+        if (actor_seat[local_player] == veh_info[type].gun_seat) h.mounted_reticle = type;
+    }
     if (w != W_NONE) {
         h.mag = p->mag[p->cur];
         h.reserve = wdefs[w].energy ? -1 : p->reserve[p->cur];
@@ -3722,9 +4309,23 @@ static void draw_hud(void) {
     h.on_target = on_target;
     int fired = fire_visual(local_player, w);
     h.fire_frame = w == W_PPISTOL && p->charge >= PP_CHARGE_T ? 2 : (fired || (w == W_FLAME && p->flaming)) ? 1 : 0;
+    if (w == W_AR && fired && avis[local_player].seq % 5) h.fire_frame = 7 + avis[local_player].seq % 4;
+    if (w < NUM_W && avis[local_player].melee) {
+        const u8 *mt = &vm_melee_timing[w * 5];
+        int age = mt[0] - avis[local_player].melee, f = 0;
+        while (f < 3 && age >= mt[f + 2]) f++;
+        h.fire_frame = 3 + f;
+    }
+    if (w == W_SHOTGUN && avis[local_player].reload_phase && !fired && !avis[local_player].melee) {
+        const ActorVis *v = &avis[local_player];
+        const u8 *samples = &vm_shotgun_reload_frames[(v->reload_phase - 1) * 4];
+        int sample = 0;
+        while (sample < 3 && v->reload_age >= samples[sample + 1]) sample++;
+        h.fire_frame = VM_RELOAD_FIRST + (v->reload_phase - 1) * 4 + sample;
+    }
     s32 bob = p->walk_phase ? fsin((u16)(p->walk_phase * 24)) : 0;
     h.bob_x = (bob * 3) >> 14;
-    h.bob_y = ((bob < 0 ? -bob : bob) * 3 >> 14) + (p->reload ? 10 : 0) + (fired ? 2 : 0) + (avis[local_player].melee ? 5 : 0);
+    h.bob_y = ((bob < 0 ? -bob : bob) * 3 >> 14) + (p->reload && w != W_SHOTGUN ? 10 : 0) + (fired ? 2 : 0);
     h.ndots = 0;
     s32 sn = fsin(p->yaw), cs = fcos(p->yaw);
     for (int i = 0; i < nact && h.ndots < 4; i++) {
@@ -3749,7 +4350,58 @@ static void draw_hud(void) {
 int audio_loop(int event, s32 vol);
 void audio_loop_volume(int h, s32 vol);
 void audio_stop(int h);
-static int loop_h[2];
+void audio_engine(int slot, int start, int loop, int end, s32 vol, const short *mod, int scale);
+EWRAM_BSS static s8 engine_vehicle;
+EWRAM_BSS static u8 engine_air[VEH_MAX]; // presentation-only source airborne ticks, capped at the blend's saturation
+EWRAM_BSS static u32 engine_tick;
+static int engine_abs(int x) { return x < 0 ? -x : x; }
+static int engine_scale(const Vehicle *v, int input) {
+    const VehInfo *info = &veh_info[v->type];
+    int maximum = engine_abs(info->max_fwd), reverse = engine_abs(info->max_rev);
+    if (reverse > maximum) maximum = reverse;
+    if (!maximum || !info->max_fwd) return 0;
+    int desired = engine_abs(v->speed), limit = engine_abs(info->max_fwd);
+    if (desired > limit * 2) desired = limit * 2;
+    desired = (desired << 12) / limit;
+    if (input == 1) return desired > 4096 ? 4096 : desired;
+    if (input != 35) return 0; // source hover/boost state is not exported by this simulation
+    const s16 forward[3] = {0, 0, 256}; s32 x, y, z;
+    veh_local_pos(v, forward, &x, &y, &z);
+    int actual = engine_abs((v->vx * (x - (v->x >> 4)) + v->vy * (y - (v->y >> 4)) + v->vz * (z - (v->z >> 4))) >> 8);
+    if (actual > maximum * 2) actual = maximum * 2;
+    actual = (actual << 12) / maximum;
+    int air = engine_air[v - veh];
+    // Source blend = clamp((airborne_ticks * .2 + 1) * .5, 0, 1).
+    int scale = (actual * (5 - air) + desired * (5 + air)) / 10;
+    return scale > 4096 ? 4096 : scale;
+}
+static void engine_sounds(int live) {
+    if (!live || tick < engine_tick) for (int i = 0; i < VEH_MAX; i++) engine_air[i] = 0;
+    if (live && tick != engine_tick) for (int i = 0; i < nveh; i++) {
+        int delta = tick - engine_tick; if (delta < 0 || delta > 5) delta = 5;
+        int air = veh[i].on_ground ? 0 : engine_air[i] + delta;
+        engine_air[i] = air > 5 ? 5 : air;
+    }
+    engine_tick = tick;
+    int nearest = -1; s32 distance = 0x7FFFFFFF;
+    if (live) for (int i = 0; i < nveh; i++) {
+        const Vehicle *v = &veh[i];
+        if (!v->alive || v->seat[SEAT_DRIVER] < 0) continue;
+        s32 d = player_dist8(v->x >> 4, v->y >> 4, v->z >> 4);
+        if (d < distance) { distance = d; nearest = i; }
+    }
+    for (int slot = 0; slot < 2; slot++) {
+        int vi = nearest >= 0 ? nearest : engine_vehicle;
+        const short *track = vehicle_engine[vi >= 0 && vi < nveh ? veh[vi].type : 0][slot];
+        const short *mod = vehicle_engine_scale[vi >= 0 && vi < nveh ? veh[vi].type : 0][slot];
+        int vol = nearest >= 0 ? (64 - (distance >> 7)) : 0;
+        if (vol < 0) vol = 0;
+        int scale = nearest >= 0 ? engine_scale(&veh[nearest], mod[0]) : 0;
+        audio_engine(slot, track[0], track[1], track[2], vol * track[3] >> 6, mod, scale);
+    }
+    engine_vehicle = nearest;
+}
+static int loop_h[3];
 static void loop_set(int k, int ev, s32 vol) {
     if (vol <= 4) { if (loop_h[k]) { audio_stop(loop_h[k]); loop_h[k] = 0; } return; }
     if (!loop_h[k]) loop_h[k] = audio_loop(ev, vol);
@@ -3768,7 +4420,14 @@ static void loop_sounds(void) {
         if (d < best) best = d;
     }
     loop_set(1, EV_FLAME_LOOP, live && best != 0x7FFFFFFF ? 56 - (best >> 7) : 0);
+    best=0x7FFFFFFF;
+    for (int i=0;i<MAX_PROJ;i++) if (proj[i].type==P_MORTAR) {
+        s32 d=player_dist8(proj[i].x>>4,proj[i].y>>4,proj[i].z>>4);
+        if (d<best) best=d;
+    }
+    loop_set(2,EV_VEHICLE_WRAITH_PROJECTILE_LOOP,live && best!=0x7FFFFFFF ? 56-(best>>7) : 0);
     ambient_sounds(live);
+    engine_sounds(live);
 }
 // Ambience (audio/ambient.json): the forest background at its gain, and the
 // creek stream at the loudest emitter's gain x distance attenuation (full
@@ -3796,7 +4455,7 @@ static void ambient_sounds(int live) {
     audio_ambient(0, 0, bg);                              // slot 0: the forest background's permutations
     audio_ambient(1, 0, st);                              // slot 1: the stream's
 }
-static void loops_off(void) { loop_set(0, 0, 0); loop_set(1, 0, 0); audio_ambient(0, 0, 0); audio_ambient(1, 0, 0); }
+static void loops_off(void) { loop_set(0, 0, 0); loop_set(1, 0, 0); loop_set(2,0,0); audio_ambient(0, 0, 0); audio_ambient(1, 0, 0); engine_sounds(0); }
 
 static void results_screen(void);
 
@@ -3826,10 +4485,11 @@ static void rumble_tick(void) {
 }
 
 // Solo (and replay): ticks follow the VBlank clock, inputs apply at once.
+#define TICK_CATCHUP 16              // retain 30 Hz simulation through a slow rendered frame
 static int solo_ticks(u32 now, u32 *last) {
     extern volatile u16 dbg_autoplay;
     int n = 0;
-    while (now - *last >= 2 && n < 3) {
+    while (now - *last >= 2 && n < TICK_CATCHUP && !quit_to_menu) {
         input_frame();
         if (paused) { pause_input(); st_combo = 1; }       // the key that closes the pause is not a tap
         else if (pause_pressed() && !game_over) { paused = 1; pause_sel = 0; }
@@ -3855,7 +4515,7 @@ static int solo_ticks(u32 now, u32 *last) {
 static int lockstep_ticks(u32 now, u32 *last) {
     extern volatile u16 dbg_autoplay;
     int n = 0, d = link_match.delay;
-    while (now - *last >= 2 && n < 3 && !quit_to_menu) {
+    while (now - *last >= 2 && n < TICK_CATCHUP && !quit_to_menu) {
         u32 t = tick + 1;
         if (!net_ready(t)) break;
         input_frame();

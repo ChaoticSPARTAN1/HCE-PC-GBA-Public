@@ -61,6 +61,13 @@ def glyph(name, d):
     elif name == 'pause':
         d.rectangle([20, 18, 28, 46], fill=g)
         d.rectangle([36, 18, 44, 46], fill=g)
+    elif name == 'weapon':
+        # Original menu glyph: barrel, receiver, grip and next-arrow.
+        d.rectangle([12, 22, 46, 30], fill=g)
+        d.rectangle([38, 18, 50, 26], fill=g)
+        d.polygon([(18, 30), (28, 30), (24, 46), (16, 46)], fill=g)
+        d.line([(34, 44), (50, 44)], fill=g, width=4)
+        d.polygon([(46, 37), (55, 44), (46, 51)], fill=g)
 
 
 def reduce(img):
@@ -105,14 +112,19 @@ def main():
     # pointer dot (8x8, colour 3)
     dot = [0, 0, 0x00033000, 0x00333300, 0x00333300, 0x00033000, 0, 0]
     words += dot
+    alternative = Image.new('P', (S, S), 0)
+    alternative_draw = ImageDraw.Draw(alternative)
+    plate(alternative_draw); glyph('weapon', alternative_draw)
+    weapon_words = tiles(reduce(alternative))
     pals = []
     for key in ('normal', 'pointed', 'disabled'):
         pals += [0] + [bgr555(c) for c in PALETTES[key]] + [0] * 12
     c = ['#include "radial_data.h"',
          'const unsigned int radial_tiles[%d] __attribute__((aligned(4))) = {%s};' % (len(words), ','.join(str(w) for w in words)),
+         'const unsigned int radial_weapon_tiles[32] __attribute__((aligned(4))) = {%s};' % ','.join(map(str, weapon_words)),
          'const unsigned short radial_pals[48] = {%s};' % ','.join(map(str, pals))]
     (OUT / 'radial_data.c').write_text('\n'.join(c) + '\n')
-    (OUT / 'radial_data.h').write_text('#pragma once\nextern const unsigned int radial_tiles[%d];\nextern const unsigned short radial_pals[48];\n#define RADIAL_TILE_COUNT %d\n' % (len(words), len(words) // 8))
+    (OUT / 'radial_data.h').write_text('#pragma once\nextern const unsigned int radial_tiles[%d];\nextern const unsigned int radial_weapon_tiles[32];\nextern const unsigned short radial_pals[48];\n#define RADIAL_TILE_COUNT %d\n' % (len(words), len(words) // 8))
     # mock: ring of plates, pointed = first
     mock = Image.new('RGB', (240, 160), (40, 46, 40))
     for i, r in enumerate(small):

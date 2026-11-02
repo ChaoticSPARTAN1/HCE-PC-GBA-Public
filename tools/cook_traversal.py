@@ -165,6 +165,10 @@ def cook(key, nav_nodes, nav_start, nav_list, spawns, pickups, stats, log=print,
     for part in (collision_src.read_bytes(), json.dumps(flags).encode(), json.dumps([nav_nodes, nav_start, nav_list, pickups, spawns]).encode(),
                  _SELF):
         hsrc.update(part)
+    if stats.get('collision_vertices_out_of_range'):
+        # Source JSON is unchanged when the Q8 clipping recipe is corrected.
+        # Traversal must nevertheless see the restored in-range source faces.
+        hsrc.update((ROOT/'tools/collision_geometry.py').read_bytes())
     cache_key = hsrc.hexdigest()
     cache = GEN / 'maps' / key / 'traversal_cache.json'
     if cache.is_file():

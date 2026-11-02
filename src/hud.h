@@ -4,7 +4,7 @@ typedef struct {
     int mag, reserve;         // reserve -1: energy weapon, mag is the battery percent
     int shield, shield_max, health, health_max;
     int frags, plasmas;
-    int fire_frame, bob_x, bob_y;   // fire_frame: 0 idle, 1 fire, 2 charge (plasma pistol)
+    int fire_frame, bob_x, bob_y;   // 0 idle, 1 fire, 2 charge; source melee/flash/reload indices follow
     int ndots; int dot_x[4], dot_y[4], dot_pal[4];
     int on_target, zoom, nade_type;
     int heat, overheat;       // heat 0..100 (-1 = no heat bar), overheat flag
@@ -13,6 +13,8 @@ typedef struct {
     int overshield, shield_flash;   // overshield 0..2*shield_max (CE layers: red, then green); depleted-bar flash on
     int vm_alpha;             // active camo: viewmodel blend weight 1..15 of 16 (0 = opaque)
     int vm_hidden;            // riding a third-person or weaponless seat: no viewmodel / hands / FP flash
+    int vm_overlay;           // radial overlay borrows the otherwise unused viewmodel tiles
+    int mounted_reticle;      // vehicle type 0..7, -1 on foot / passenger
 } HudState;
 extern unsigned short dbg_vm_drawn;   // harness: 1 when the last HUD frame drew the viewmodel
 

@@ -7,10 +7,9 @@ permutation's file offset (Xbox caches keep sound samples inline).
 NOTICE: the Xbox IMA ADPCM step/index tables and the 36-byte-per-channel block
 walk are adapted from the earlier HCE+PC SNES project's
 tools/extract_presentation.py (same owner, private, no third-party code).
-Differences: every one of the 64 nibbles in a block is decoded (the 4-byte
-header is predictor/step state only, as the Xbox MCPX decoder treats it;
-the SNES project emitted the header as a sample and dropped the last nibble -
-both give exactly 64 samples per block, so timing is identical), channels are
+The header predictor is the first PCM sample; the next 63 nibbles produce the
+remaining samples. The final padding nibble is not decoded. Integer step
+rounding matches the independent FFmpeg adpcm_ima_xbox decoder. Channels are
 returned separately as floats, and nothing is written anywhere.
 """
 import struct
@@ -30,6 +29,7 @@ STEP = (7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41,
         29794, 32767)
 BLOCK = 36                 # bytes per channel per block
 SAMPLES_PER_BLOCK = 64
+DECODER_REVISION = 'xbox-ima-predictor63-mulround-v2'
 MAX_SAMPLE_BYTES = 24 << 20
 
 
@@ -38,7 +38,8 @@ def decode_adpcm(data, channels):
 
     Blocks are 36 bytes per channel: a 4-byte header per channel (int16
     predictor, uint8 step index, pad), then 8 interleaved 4-byte words per
-    channel, each holding 8 nibbles (low nibble first).
+    channel (low nibble first). Each channel outputs its predictor followed by
+    63 decoded nibbles; the final nibble is padding.
     """
     if channels not in (1, 2) or len(data) % (BLOCK * channels):
         raise ValueError('Xbox ADPCM payload is not whole 36-byte channel blocks')
@@ -49,14 +50,17 @@ def decode_adpcm(data, channels):
             if index > 88:
                 raise ValueError('Xbox ADPCM step index out of range')
             row = out[ch]
+            row.append(predictor / 32768.0)
             for group in range(8):
                 off = start + 4 * channels + (group * channels + ch) * 4
                 bits = int.from_bytes(data[off:off + 4], 'little')
-                for _ in range(8):
+                for nibble in range(8):
+                    if group == 7 and nibble == 7:
+                        break
                     n = bits & 15
                     bits >>= 4
                     s = STEP[index]
-                    d = (s >> 3) + (s >> 2 if n & 1 else 0) + (s >> 1 if n & 2 else 0) + (s if n & 4 else 0)
+                    d = ((2 * (n & 7) + 1) * s) >> 3
                     predictor += -d if n & 8 else d
                     if predictor > 32767:
                         predictor = 32767
@@ -110,14 +114,14 @@ class SoundTag:
                         raise ValueError('bad permutation chain in %s' % name)
                     seen.add(index)
                     p = rows[index]
-                    count, _flags, offset, _, _ = struct.unpack('<iIIII', cache.read(p + mf['samples'], 20))
+                    count, flags, offset, _, _ = struct.unpack('<iIIII', cache.read(p + mf['samples'], 20))
                     raw = cache.map.data
-                    if not (0 <= count and 0 <= offset <= offset + count <= len(raw)):
+                    if not hasattr(cache, 'read_sound_samples') and not (0 <= count and 0 <= offset <= offset + count <= len(raw)):
                         raise ValueError('sample data outside the cache file in %s' % name)
                     total += count
                     if total > MAX_SAMPLE_BYTES:
                         raise ValueError('sound data exceeds supported size in %s' % name)
-                    chunks.append((offset, count))
+                    chunks.append((offset, count, flags))
                     index = struct.unpack('<h', cache.read(p + mf['next permutation index'], 2))[0]
                 self.permutations.append(dict(name=pname, gain=gain, chunks=chunks, parts=len(seen), bytes=total))
 
@@ -127,7 +131,9 @@ class SoundTag:
 
     def raw(self, index):
         raw = self.cache.map.data
-        return b''.join(bytes(raw[o:o + n]) for o, n in self.permutations[index]['chunks'])
+        if hasattr(self.cache, 'read_sound_samples'):
+            return b''.join(self.cache.read_sound_samples(f, o, n) for o, n, f in self.permutations[index]['chunks'])
+        return b''.join(bytes(raw[o:o + n]) for o, n, _ in self.permutations[index]['chunks'])
 
     def decode(self, index=0):
         """Per-channel float samples of one permutation."""
@@ -141,7 +147,14 @@ _CACHES = {}
 
 def cache(name):
     if name not in _CACHES:
-        _CACHES[name] = halo.Cache(name)
+        if name.startswith('pc:'):
+            import pcmap, sources, re
+            map_name=name[3:]
+            folder=sources.PC_CAMPAIGN_MAPS if re.fullmatch(r'[abcd][0-9]{2}',map_name) else sources.PC_MAPS
+            _CACHES[name] = pcmap.PCCache(map_name, folder=folder)
+            _CACHES[name].name = name
+        else:
+            _CACHES[name] = halo.Cache(name)
     return _CACHES[name]
 
 

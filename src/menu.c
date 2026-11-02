@@ -2,6 +2,7 @@
 #include "engine.h"
 #include "hud.h"
 #include "art_data.h"
+#include "overhead_data.h"
 #include "sfx_data.h"
 #include "link.h"
 #include "net.h"
@@ -24,8 +25,10 @@ void music_stop(void);
 void sfx_event(int event, s32 dist_q8, int prio);
 
 // Baked animated background, ~10 fps; shares its palette with the text colours.
-static const u8 *anim_frame(void) {
-    return &menu_anim_bitmap[((vblank_count / 6) % MENU_ANIM_FRAMES) * 240 * 160];
+static void draw_anim(u16 *destination) {
+    register const void *source __asm__("r0") = menu_anim_lz + menu_anim_offsets[(vblank_count / 6) % MENU_ANIM_FRAMES];
+    register void *target __asm__("r1") = destination;
+    __asm__ volatile("swi 0x12" : "+r"(source), "+r"(target) : : "r2", "r3", "memory");
 }
 
 static u16 *menu_page(void) { return (u16 *)(page_sel ? VRAM_PAGE1 : VRAM); }
@@ -51,7 +54,7 @@ static void title_screen(void) {
     music_play();
     for (int t = 0;; t++) {
         u16 *pg = menu_page();
-        dma3_copy32(pg, anim_frame(), 240 * 160 / 4);
+        draw_anim(pg);
         if ((t / 15) & 1) text_draw_center(pg, 128, "PRESS START", C_WHITE);
         menu_show();
         wait_tick();
@@ -66,7 +69,7 @@ static int list_menu(const char *title, const char *const *items, int n, const u
     (void)title;
     for (;;) {
         u16 *pg = menu_page();
-        dma3_copy32(pg, anim_frame(), 240 * 160 / 4);
+        draw_anim(pg);
         for (int i = 0; i < n; i++) {
             int y = MENU_ITEM_Y + i * MENU_ITEM_DY;
             int w = text_width(items[i]) + 6;
@@ -133,26 +136,58 @@ static void veh_summary(char *out, const VehSettings *v) {     // "DEF/DEF"
 }
 // SIDE (red/blue team), its VEHICLE SET, the CUSTOM counts (0..4 each) and
 // VEHICLE RESPAWN TIME. poll runs once a frame (the lobby keeps its link alive).
-static void vehicle_options(VehSettings *vs, void (*poll)(void)) {
+static void vehicle_options(VehSettings *vs, int map, void (*poll)(void)) {
     int sel = 0, side = 0;
+    int enabled = 0;
+    for (int type = 0; type < VEH_TYPES; type++) enabled += veh_custom_capacity(map, 0, type);
+    if (!enabled) {
+        // Keep the chosen outdoor settings while showing why they are inactive.
+        for (;;) {
+            u16 *pg = menu_page(); dma3_copy32(pg, menu_bitmap, 240 * 160 / 4);
+            text_draw(pg, 16, 12, "VEHICLE OPTIONS", C_YELLOW);
+            text_draw_center(pg, 62, "NO VEHICLES ON THIS MAP", C_GREY);
+            text_draw_center(pg, 80, "INDOOR / SMALL MAP", C_GREY);
+            text_draw_center(pg, 102, "OUTDOOR SETTINGS RETAINED", C_CYAN);
+            text_draw(pg, 10, 146, "A/B BACK", C_GREY);
+            menu_show(); wait_tick(); if (poll) poll();
+            if (key_hit & (KEY_A | KEY_B)) { sfx(SFX_MENU_OK, 0); return; }
+        }
+    }
     for (;;) {
-        int custom = vs->vset[side] == VSET_CUSTOM, rows = 3 + (custom ? VCUSTOM_TYPES : 0);
+        int custom = vs->vset[side] == VSET_CUSTOM, rows = 3 + (custom ? VCUSTOM_TYPES + 1 : 0);
+        int wanted = 0;
+        for (int team = 0; team < 2; team++) if (vs->vset[team] == VSET_CUSTOM) {
+            wanted += vs->wraith[team];
+            for (int k = 0; k < VCUSTOM_TYPES; k++) wanted += vs->vcount[team][k];
+        }
+        u8 counted[2][VEH_TYPES] = { { 0 } };
+        for (int i = 0; i < veh_nplaces[map]; i++) if (!(veh_places[map][i].flags & VEH_PLACE_CUSTOM))
+            wanted += veh_spawn_allowed(map, i, vs, GT_SLAYER, counted);
         if (sel >= rows) sel = rows - 1;
         u16 *pg = menu_page();
         dma3_copy32(pg, menu_bitmap, 240 * 160 / 4);
         text_draw(pg, 16, 12, "VEHICLE OPTIONS", C_YELLOW);
         fill_rect(pg, 16, 23, 208, 1, C_CYAN);
-        char cb[4];
+        char cb[12];
         for (int i = 0; i < rows; i++) {
-            int y = 30 + i * 12;
+            int y = 28 + i * 10;
             const char *l, *v;
             if (i == 0) { l = "SIDE:"; v = side ? "BLUE TEAM" : "RED TEAM"; }
             else if (i == 1) { l = "VEHICLE SET:"; v = vset_names[vs->vset[side] % VSET_COUNT]; }
             else if (i == rows - 1) { l = "VEHICLE RESPAWN TIME:"; v = vresp_names[vs->vresp % VRESPAWN_OPTS]; }
-            else { l = vtype_names[i - 2]; fmt_int(cb, vs->vcount[side][i - 2]); v = cb; }
+            else {
+                int extra = i == 2 + VCUSTOM_TYPES;
+                int type = extra ? VT_WRAITH : vset_type[i - 2];
+                int count = extra ? vs->wraith[side] : vs->vcount[side][i - 2];
+                l = extra ? "WRAITH:" : vtype_names[i - 2];
+                fmt_int(cb, count); cb[1] = '/'; cb[2] = '0' + veh_custom_capacity(map, side, type); cb[3] = 0; v = cb;
+            }
             if (i == sel) fill_rect(pg, 6, y - 2, 228, 11, C_DARK);
             text_draw(pg, 10, y, l, i == sel ? C_WHITE : C_GREY);
             text_draw(pg, 140, y, v, C_CYAN);
+        }
+        if (custom) {
+            text_draw(pg, 10, 133, wanted > VEH_MAX ? "32 TOTAL LIMIT - RED/BLUE FAIR" : "COUNT / MAP LIMIT - 32 TOTAL", wanted > VEH_MAX ? C_YELLOW : C_GREY);
         }
         text_draw(pg, 10, 146, "<> CHANGE  A/B DONE", C_GREY);
         menu_show();
@@ -165,7 +200,8 @@ static void vehicle_options(VehSettings *vs, void (*poll)(void)) {
             if (sel == 0) side ^= 1;
             else if (sel == 1) vs->vset[side] = (vs->vset[side] + d + VSET_COUNT) % VSET_COUNT;
             else if (sel == rows - 1) vs->vresp = (vs->vresp + d + VRESPAWN_OPTS) % VRESPAWN_OPTS;
-            else { int v = vs->vcount[side][sel - 2] + d; if (v >= 0 && v <= VCUSTOM_MAX) vs->vcount[side][sel - 2] = v; }
+            else if (custom && sel == 2 + VCUSTOM_TYPES) { int v = vs->wraith[side] + d; if ((d < 0 || wanted < VEH_MAX) && v >= 0 && v <= veh_custom_capacity(map, side, VT_WRAITH)) vs->wraith[side] = v; }
+            else { int v = vs->vcount[side][sel - 2] + d; if ((d < 0 || wanted < VEH_MAX) && v >= 0 && v <= veh_custom_capacity(map, side, vset_type[sel - 2])) vs->vcount[side][sel - 2] = v; }
             sfx(SFX_MENU_MOVE, 0);
         }
         if (key_hit & (KEY_A | KEY_B)) { sfx(SFX_MENU_OK, 0); return; }
@@ -175,7 +211,7 @@ static void vehicle_options(VehSettings *vs, void (*poll)(void)) {
 __attribute__((noinline)) static int quick_battle(void) {
     static const char *const diffs[4] = { "EASY", "NORMAL", "HEROIC", "LEGENDARY" };
     static const u8 limits[5] = { 5, 10, 15, 25, 50 };
-    enum { ROWS = 10, R_START = 10 };
+    enum { ROWS = 11, R_START = 11 };
     int sel = R_START;
     int li = 2;
     for (int i = 0; i < 5; i++) if (limits[i] == setup.score_limit) li = i;
@@ -195,7 +231,7 @@ __attribute__((noinline)) static int quick_battle(void) {
         // VEHICLES: Halo PC's game-variant vehicle options (A or <> opens VEHICLE OPTIONS)
         // SUICIDE: the suicide penalty (CE Slayer: a suicide or fall costs a kill), saved in the profile
         // LADDERS: LIFT (Halo 2 style lift, the user's design) or CLASSIC (CE climbing), saved in the profile
-        const char *labels[ROWS] = { "MAP", "GAME", "BOTS", "SKILL", "SCORE", "GUN 1", "GUN 2", "VEHICLES", "SUICIDE", "LADDERS" };
+        const char *labels[ROWS] = { "MAP", "GAME", "BOTS", "SKILL", "SCORE", "GUN 1", "GUN 2", "VEHICLES", "SUICIDE", "LADDERS", "PISTOL" };
         const char *vals[ROWS];
         char mb[12]; fmt_int(mb, setup.map + 1);
         { int k = 0; while (mb[k]) k++; const char *of = " OF "; for (int j = 0; of[j]; j++) mb[k++] = of[j]; fmt_int(mb + k, MAP_COUNT); }
@@ -208,8 +244,9 @@ __attribute__((noinline)) static int quick_battle(void) {
         char vsb[16]; veh_summary(vsb, &setup.veh); vals[7] = vsb;
         vals[8] = setup.suicide_penalty ? "ON" : "OFF";
         vals[9] = setup.ladders == LADDERS_CLASSIC ? "CLASSIC" : "LIFT";
+        vals[10] = setup.pistol_auto ? "AUTO" : "SEMI";
         for (int i = 0; i < ROWS; i++) {
-            int y = 27 + i * 9;
+            int y = 25 + i * 8;
             if (i == sel) fill_rect(pg, 6, y - 2, 118, 11, C_DARK);
             text_draw(pg, 10, y, labels[i], i == sel ? C_WHITE : C_GREY);
             text_draw(pg, i >= 7 ? 74 : i >= 5 ? 58 : 56, y, vals[i], i == 1 ? C_GREY : C_CYAN);
@@ -228,7 +265,7 @@ __attribute__((noinline)) static int quick_battle(void) {
         int d = (key_hit & KEY_RIGHT) ? 1 : (key_hit & KEY_LEFT) ? -1 : 0;
         if (d) {
             if (sel == 0) setup.map = (setup.map + d + MAP_COUNT) % MAP_COUNT;
-            if (sel == 7) { vehicle_options(&setup.veh, 0); menu_video(menu_pal); }
+            if (sel == 7) { vehicle_options(&setup.veh, setup.map, 0); menu_video(menu_pal); }
             if (sel == 2) { int v = setup.bots + d; if (v >= 1 && v <= 3) setup.bots = v; }
             if (sel == 3) { int v = setup.difficulty + d; if (v >= 0 && v <= 3) setup.difficulty = v; }
             if (sel == 4) { int v = li + d; if (v >= 0 && v <= 4) li = v; }
@@ -244,16 +281,17 @@ __attribute__((noinline)) static int quick_battle(void) {
             }
             if (sel == 8) setup.suicide_penalty ^= 1;
             if (sel == 9) setup.ladders ^= 1;
+            if (sel == 10) setup.pistol_auto ^= 1;
             setup.score_limit = limits[li];
             sfx(SFX_MENU_MOVE, 0);
         }
         if ((key_hit & (KEY_B | KEY_START)) || ((key_hit & KEY_A) && sel == R_START)) {
-            if (profile.suicide_penalty != setup.suicide_penalty || profile.ladders != setup.ladders) {
-                profile.suicide_penalty = setup.suicide_penalty; profile.ladders = setup.ladders; profile_save();
+            if (profile.suicide_penalty != setup.suicide_penalty || profile.ladders != setup.ladders || profile.pistol_auto != setup.pistol_auto) {
+                profile.suicide_penalty = setup.suicide_penalty; profile.ladders = setup.ladders; profile.pistol_auto = setup.pistol_auto; profile_save();
             }
         }
         if (key_hit & KEY_B) { sfx_event(EV_MENU_BACK, 0, 3); return 0; }
-        if ((key_hit & KEY_A) && sel == 7) { vehicle_options(&setup.veh, 0); menu_video(menu_pal); continue; }
+        if ((key_hit & KEY_A) && sel == 7) { vehicle_options(&setup.veh, setup.map, 0); menu_video(menu_pal); continue; }
         if ((key_hit & KEY_START) || ((key_hit & KEY_A) && sel == R_START)) { sfx(SFX_MENU_OK, 0); return 1; }
     }
 }
@@ -272,7 +310,7 @@ __attribute__((noinline)) static void name_keyboard(char *name) {
     while (name[len]) len++;
     for (;;) {
         u16 *pg = menu_page();
-        dma3_copy32(pg, anim_frame(), 240 * 160 / 4);
+        draw_anim(pg);
         text_draw(pg, 96, 62, "NAME", C_YELLOW);
         fill_rect(pg, 134, 60, 96, 12, C_DARK);
         text_draw(pg, 136, 62, name, C_WHITE);
@@ -318,7 +356,7 @@ __attribute__((noinline)) static void profile_page(void) {
         OAM[4] = 126 | (1 << 14); OAM[5] = 16 | (3 << 14); OAM[6] = 576;        // 64x32 legs (wide)
         for (int i = 2; i < 128; i++) OAM[i * 4] = 0x0200;
         u16 *pg = menu_page();
-        dma3_copy32(pg, anim_frame(), 240 * 160 / 4);
+        draw_anim(pg);
         text_draw(pg, 96, 64, "PLAYER PROFILE", C_YELLOW);
         static const char *const rows[3] = { "NAME", "COLOR", "SAVE" };
         for (int r = 0; r < 3; r++) {
@@ -397,6 +435,60 @@ __attribute__((noinline)) static void credits_page(void) {
     }
 }
 
+__attribute__((noinline)) static void performance_page(void) {
+    static const char *const tiers[4] = { "CINEMATIC", "HIGH", "MEDIUM", "LOW" };
+    static const char *const sizes[3] = { "120 X 80", "108 X 72", "96 X 64" };
+    int dirty = 0, row = 0;
+    menu_video(menu_pal);
+    for (;;) {
+        u16 *pg = menu_page();
+        dma3_copy32(pg, menu_bitmap, 240 * 160 / 4);
+        text_draw(pg, 16, 6, "PERFORMANCE", C_YELLOW);
+        text_draw(pg, 16, 38, "VEHICLES", C_WHITE);
+        text_draw(pg, 130, 38, tiers[profile.vehicle_detail], C_YELLOW);
+        text_draw(pg, 16, 56, "SURFACE DETAIL", C_WHITE);
+        text_draw(pg, 180, 56, profile.ground_detail ? "ON" : "OFF", C_YELLOW);
+        text_draw(pg, 16, 74, "WORLD VIEW", C_WHITE);
+        text_draw(pg, 146, 74, sizes[profile.view_scale], C_YELLOW);
+        text_draw(pg, 6, 38 + row * 18, ">", C_CYAN);
+        text_draw_center(pg, 98, "UP / DOWN: SELECT", C_WHITE);
+        text_draw_center(pg, 110, "LEFT / RIGHT: CHANGE", C_WHITE);
+        text_draw_center(pg, 120, "LOW USES VEHICLE SPRITES", C_GREY);
+        text_draw_center(pg, 144, "B: SAVE AND BACK", C_WHITE);
+        menu_show(); wait_tick();
+        if (key_hit & (KEY_UP | KEY_DOWN)) { row = (row + ((key_hit & KEY_UP) ? 2 : 1)) % 3; sfx(SFX_MENU_MOVE, 0); }
+        if (key_hit & (KEY_LEFT | KEY_RIGHT | KEY_A)) {
+            if (row == 2) profile.view_scale = (profile.view_scale + ((key_hit & KEY_LEFT) ? 2 : 1)) % 3;
+            else if (row == 1) profile.ground_detail ^= 1;
+            else profile.vehicle_detail = (profile.vehicle_detail + ((key_hit & KEY_LEFT) ? 3 : 1)) & 3;
+            dirty = 1; sfx(SFX_MENU_MOVE, 0);
+        }
+        if (key_hit & (KEY_B | KEY_START)) { if (dirty) profile_save(); return; }
+    }
+}
+
+__attribute__((noinline)) static void sandbox_page(void) {
+    int dirty = 0;
+    menu_video(menu_pal);
+    for (;;) {
+        u16 *pg = menu_page();
+        dma3_copy32(pg, menu_bitmap, 240 * 160 / 4);
+        text_draw(pg, 16, 6, "SANDBOX", C_YELLOW);
+        text_draw(pg, 16, 38, "RADIAL WEAPON CYCLE", C_WHITE);
+        text_draw(pg, 188, 38, profile.sandbox_radial ? "ON" : "OFF", C_YELLOW);
+        text_draw_center(pg, 62, "SOLO TESTING ONLY", C_CYAN);
+        text_draw_center(pg, 78, "HOLD SELECT + UP-LEFT", C_WHITE);
+        text_draw_center(pg, 88, "RELEASE: NEXT WEAPON", C_WHITE);
+        text_draw_center(pg, 104, "FILLS MAG AND STARTING AMMO", C_GREY);
+        text_draw_center(pg, 114, "REPLACES THE PAUSE WEDGE", C_GREY);
+        text_draw_center(pg, 124, "START IN RADIAL: PAUSE", C_GREY);
+        text_draw_center(pg, 144, "<> CHANGE  B SAVE AND BACK", C_WHITE);
+        menu_show(); wait_tick();
+        if (key_hit & (KEY_LEFT | KEY_RIGHT | KEY_A)) { profile.sandbox_radial ^= 1; dirty = 1; sfx(SFX_MENU_MOVE, 0); }
+        if (key_hit & (KEY_B | KEY_START)) { if (dirty) profile_save(); return; }
+    }
+}
+
 // Settings -> CONTROLS: live options (applied as they change, saved on B),
 // sensor detection, CALIBRATE (hold START) and the button guide.
 __attribute__((noinline)) static void controls_page(void) {
@@ -453,19 +545,22 @@ __attribute__((noinline)) static void controls_page(void) {
     }
 }
 
+EWRAM_BSS volatile u16 dbg_loading_hold, dbg_loading_map;
 static void loading_screen(void) {
     music_stop();                     // the original stops the title cue at launch
-    menu_video(menu_pal);
-    u16 *pg = menu_page();
-    for (int k = 0; k < 8; k++) dma3_copy32(pg + k * 2400, menu_bitmap + k * 4800, 1200);   // link IRQs stay timely
     int m = link_match.active ? link_match.map : setup.map;
     if (m >= MAP_COUNT) m = 0;
-    draw_map_card(pg, 72, 40, m);
-    text_draw_center(pg, 20, map_table[m]->name, C_YELLOW);
-    text_draw_center(pg, 112, "SLAYER", C_WHITE);
-    text_draw_center(pg, 132, "LOADING...", C_CYAN);
+    menu_video(&loading_map_palettes[m * 256]);
+    u16 *pg = menu_page();
+    register const void *source __asm__("r0") = loading_maps_lz + loading_map_offsets[m];
+    register void *target __asm__("r1") = pg;
+    __asm__ volatile("swi 0x12" : "+r"(source), "+r"(target) : : "r2", "r3", "memory");
+    text_draw_center(pg, 6, map_table[m]->name, C_YELLOW);
+    text_draw_center(pg, 146, "SLAYER  -  LOADING...", C_CYAN);
     menu_show();
-    for (int i = 0; i < 40; i++) { video_wait_vblank(); if (link_transport()) link_poll(); }
+    dbg_loading_map = m + 1;
+    for (int i = 0; i < 40 || dbg_loading_hold; i++) { video_wait_vblank(); if (link_transport()) link_poll(); }
+    dbg_loading_map = 0;
 }
 
 // ---------------------------------------------------------------- System Link lobby
@@ -486,10 +581,7 @@ static void note(const char *s) { lobby_note = s; lobby_note_vb = vblank_count; 
 
 // Team swatches need four palette entries the animated background never uses.
 __attribute__((noinline)) static void find_swatches(void) {
-    static u16 count[256] EWRAM_BSS;                 // pixel counts, saturating (EWRAM: off the lobby's stack)
-    for (int c = 0; c < 256; c++) count[c] = 0;
-    const u8 *p = menu_anim_bitmap;
-    for (u32 i = 0; i < MENU_ANIM_FRAMES * 240 * 160; i++) { u16 *k = &count[p[i]]; if (*k != 0xFFFF) (*k)++; }
+    const unsigned short *count = menu_anim_counts;
     int n = 0;
     for (int c = MENU_TEXT_BASE + 5; c < 256 && n < 4; c++) swatch[n++] = c;      // free entries after the text colours
     for (int c = 1; c < MENU_TEXT_BASE && n < 4; c++) if (!count[c]) swatch[n++] = c;
@@ -525,7 +617,7 @@ static void lobby_header(u16 *pg, const char *mode) {
 
 int system_link(void) {
     if (!swatch_ok) find_swatches();
-    if (!link_match.resume) { solo_setup = setup; link_open(); lcfg.suicide = setup.suicide_penalty; lcfg.ladders = setup.ladders; }
+    if (!link_match.resume) { solo_setup = setup; link_open(); lcfg.suicide = setup.suicide_penalty; lcfg.ladders = setup.ladders; lcfg.pistol_auto = setup.pistol_auto; }
     link_match.resume = 0;
     if (link_match.end_msg) note(link_match.end_msg);
     link_match.end_msg = 0;
@@ -557,7 +649,7 @@ int system_link(void) {
 
         // ---- draw
         u16 *pg = menu_page();
-        copy_bg(pg, anim_frame());
+        draw_anim(pg);
         const char *mode = T == LT_WIRELESS ? (link_wl_state() == LW_HOSTING ? "WIRELESS HOST" : "WIRELESS")
                          : conn ? "CABLE" : "NOT CONNECTED";
         lobby_header(pg, mode);
@@ -622,10 +714,10 @@ int system_link(void) {
             if (lcfg.map >= MAP_COUNT) lcfg.map = 0;
             text_draw(pg, 232 - text_width("SLAYER"), 102, "SLAYER", C_GREY);
             char vb[20] = "VEH "; veh_summary(vb + 4, &lcfg.veh);
-            const char *fld[7] = { map_table[lcfg.map]->name, sb, bb, kb, lcfg.suicide ? "SUICIDE -1" : "SUICIDE OFF",
-                                   lcfg.ladders == LADDERS_CLASSIC ? "CLASSIC" : "LIFT", vb };
-            static const u8 fx[7] = { 12, 12, 120, 12, 144, 180, 12 }, fy[7] = { 102, 112, 112, 122, 122, 112, 132 };
-            for (int i = 0; i < 7; i++) {
+            const char *fld[8] = { map_table[lcfg.map]->name, sb, bb, kb, lcfg.suicide ? "SUICIDE -1" : "SUICIDE OFF",
+                                   lcfg.ladders == LADDERS_CLASSIC ? "CLASSIC" : "LIFT", vb, lcfg.pistol_auto ? "PISTOL AUTO" : "PISTOL SEMI" };
+            static const u8 fx[8] = { 12, 12, 120, 12, 144, 180, 12, 136 }, fy[8] = { 102, 112, 112, 122, 122, 112, 132, 132 };
+            for (int i = 0; i < 8; i++) {
                 if (is_host && i == sel) fill_rect(pg, fx[i] - 2, fy[i] - 2, text_width(fld[i]) + 4, 11, C_DARK);
                 text_draw(pg, fx[i], fy[i], fld[i], !is_host ? C_GREY : i == sel ? C_WHITE : C_CYAN);
             }
@@ -657,7 +749,7 @@ int system_link(void) {
                 int nh = 0; for (int i = 0; i < 5; i++) nh += (net_start_mask >> i) & 1;
                 setup.bots = lcfg.bots + nh > 4 ? 4 - nh : lcfg.bots;
                 setup.difficulty = lcfg.difficulty; setup.score_limit = score_limits[lcfg.score_idx];
-                setup.suicide_penalty = lcfg.suicide; setup.ladders = lcfg.ladders; setup.veh = lcfg.veh;
+                setup.suicide_penalty = lcfg.suicide; setup.ladders = lcfg.ladders; setup.pistol_auto = lcfg.pistol_auto; setup.veh = lcfg.veh;
                 return 1;
             }
             note("MATCH STARTED WITHOUT YOU");
@@ -727,8 +819,8 @@ int system_link(void) {
                 else { ready ^= 1; sfx(SFX_MENU_OK, 0); }
             }
             if (is_host) {
-                if (key_hit & KEY_UP) { sel = (sel + 6) % 7; sfx(SFX_MENU_MOVE, 0); }
-                if (key_hit & KEY_DOWN) { sel = (sel + 1) % 7; sfx(SFX_MENU_MOVE, 0); }
+                if (key_hit & KEY_UP) { sel = (sel + 7) % 8; sfx(SFX_MENU_MOVE, 0); }
+                if (key_hit & KEY_DOWN) { sel = (sel + 1) % 8; sfx(SFX_MENU_MOVE, 0); }
                 int d = (key_hit & KEY_RIGHT) ? 1 : (key_hit & KEY_LEFT) ? -1 : 0;
                 if (d) {
                     if (sel == 0) lcfg.map = (lcfg.map + d + MAP_COUNT) % MAP_COUNT;
@@ -737,7 +829,8 @@ int system_link(void) {
                     if (sel == 3) { int v = lcfg.difficulty + d; if (v >= 0 && v <= 3) lcfg.difficulty = v; }
                     if (sel == 4) lcfg.suicide ^= 1;
                     if (sel == 5) lcfg.ladders ^= 1;
-                    if (sel == 6) { vehicle_options(&lcfg.veh, lobby_poll); menu_video(menu_pal); }
+                    if (sel == 7) lcfg.pistol_auto ^= 1;
+                    if (sel == 6) { vehicle_options(&lcfg.veh, lcfg.map, lobby_poll); menu_video(menu_pal); }
                     sfx(SFX_MENU_MOVE, 0);
                 }
                 if (key_hit & KEY_A) {
@@ -748,7 +841,7 @@ int system_link(void) {
                         net_lobby_launch(&lcfg, mask, dl, seed);
                         link_match = (LinkMatch){ 1, mask, self, dl, 0, 0, lcfg.map, net_start_seed, 0 };
                         setup.bots = bots; setup.difficulty = lcfg.difficulty; setup.score_limit = score_limits[lcfg.score_idx];
-                        setup.suicide_penalty = lcfg.suicide; setup.ladders = lcfg.ladders; setup.veh = lcfg.veh;
+                        setup.suicide_penalty = lcfg.suicide; setup.ladders = lcfg.ladders; setup.pistol_auto = lcfg.pistol_auto; setup.veh = lcfg.veh;
                         return 1;
                     }
                     sfx_event(EV_MENU_ERROR, 0, 3);
@@ -778,14 +871,15 @@ void menu_run(void) {
         if (r == 1) { if (quick_battle()) { loading_screen(); return; } }
         if (r == 2) { if (system_link()) { loading_screen(); return; } }
         if (r == 3) {
-            static const char *const st[3] = { "PLAYER PROFILE", "CONTROLS", "CREDITS" };
+            static const char *const st[4] = { "PLAYER PROFILE", "CONTROLS", "PERFORMANCE", "SANDBOX" };
             static int ss = 0;
             for (;;) {
-                int k = list_menu("SETTINGS", st, 3, 0, &ss);
+                int k = list_menu("SETTINGS", st, 4, 0, &ss);
                 if (k < 0) break;
                 if (k == 0) profile_page();
                 if (k == 1) controls_page();
-                if (k == 2) credits_page();
+                if (k == 2) performance_page();
+                if (k == 3) sandbox_page();
             }
         }
     }

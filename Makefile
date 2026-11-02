@@ -1,4 +1,5 @@
 # HCE+PC GBA - Quick Battle slice. Run from MSYS2 or Git Bash with devkitARM.
+.DEFAULT_GOAL := all
 # Maps: all 19 by default, or make MAPS="beavercreek hangemhigh ..." (each needs its package + world bake).
 DEVKITPRO ?= C:/msys64/opt/devkitpro
 DEVKITARM ?= $(DEVKITPRO)/devkitARM
@@ -43,12 +44,13 @@ ifeq ($(LINK_WL_IWRAM),1)
 CXXFLAGS += -DLINK_WIRELESS_PUT_ISR_IN_IWRAM
 LINK_IWRAM_OBJ := $(OBJ)/link_wl_iwram.o
 endif
-LDFLAGS := -specs=gba.specs $(ARCH) -Wl,-Map,$(TARGET).map
+LDFLAGS := -specs=gba.specs $(ARCH) -Wl,-Map,$(TARGET).map -Wl,--gc-sections
 
-THUMB_SRC := src/sys.c src/map.c src/game.c src/menu.c src/hud.c src/text_sound.c src/audio.c src/radial.c src/profile.c src/motion.c src/controls.c src/net.c src/vehicle.c
+THUMB_SRC := src/sys.c src/map.c src/game.c src/menu.c src/hud.c src/text_sound.c src/audio.c src/radial.c src/profile.c src/motion.c src/controls.c src/net.c src/vehicle.c src/ground.c
 ARM_SRC   := src/render.arm.c src/collide.arm.c
-DATA_SRC  := $(MAP_SRC) $(GEN)/map_table.c $(GEN)/art_data.c $(GEN)/radial_data.c $(GEN)/vehicle_data.c
+DATA_SRC  := $(MAP_SRC) $(GEN)/map_table.c $(GEN)/art_data.c $(GEN)/radial_data.c $(GEN)/vehicle_data.c $(GEN)/vehicle_sprite_data.c $(GEN)/overhead_data.c $(GEN)/ground_data.c
 OBJS := $(patsubst src/%.c,$(OBJ)/%.o,$(THUMB_SRC) $(ARM_SRC)) $(patsubst $(GEN)/%.c,$(OBJ)/%.o,$(DATA_SRC)) $(OBJ)/music.o $(OBJ)/sfx.o $(OBJ)/link.o $(LINK_IWRAM_OBJ)
+$(OBJS): Makefile
 
 all: $(TARGET).gba
 
@@ -58,8 +60,8 @@ all: $(TARGET).gba
 # the world sprites are cooked into (tools/cook_art.py).
 # Sprite sheets that are not world palette inputs (cook_art.py world_sprite_images): a new one
 # must not re-cook every world.
-NOT_PALETTE := assets-local/baked/sprites/soldier_seated.png
-COOK_DEPS := tools/cook_map.py tools/cook_battle_creek.py tools/cook_art.py tools/pvs_battle_creek.py
+NOT_PALETTE := assets-local/baked/sprites/soldier_seated.png assets-local/baked/sprites/mortar_core.png
+COOK_DEPS := tools/cook_map.py tools/cook_battle_creek.py tools/collision_geometry.py tools/cook_art.py tools/pvs_battle_creek.py tools/fx_palette.py
 world_dir = $(if $(filter beavercreek,$(1)),assets-local/baked/world,assets-local/baked/maps/$(1)/world)
 
 .SECONDEXPANSION:
@@ -71,21 +73,35 @@ $(GEN)/world_palette.json: $(GEN)/maps/$(REF_MAP)/world_palette.json
 
 # pack_maps also cooks each map's traversal data (tools/cook_traversal.py: teleporters, ladders,
 # jump/drop/teleport/ladder nav links, teleporter shield fields, reach report).
-$(GEN)/map_table.c $(GEN)/map_table.h $(MAP_SRC) &: tools/pack_maps.py tools/cook_traversal.py $(wildcard assets-local/traversal/*) $(foreach m,$(MAPS),$(GEN)/maps/$(m)/world_data.c) $(GEN)/art_data.h
+$(GEN)/map_table.c $(GEN)/map_table.h $(MAP_SRC) &: tools/pack_maps.py tools/fx_palette.py tools/mortar_glow.py tools/pvs_words.py tools/sky_rows.py tools/cook_traversal.py $(wildcard assets-local/traversal/*) $(foreach m,$(MAPS),$(GEN)/maps/$(m)/world_data.c) $(GEN)/art_data.h $(wildcard assets-local/baked/sprites/mortar_core.*)
 	$(PY) -B tools/pack_maps.py $(MAPS)
 
-$(GEN)/art_data.c $(GEN)/art_data.h: tools/cook_art.py $(GEN)/world_palette.json $(wildcard art/*/*.png art/hud/*.json assets-local/baked/*/*.png assets-local/baked/*/*.json)
+$(GEN)/art_data.c $(GEN)/art_data.h &: tools/cook_art.py tools/fx_palette.py tools/mortar_glow.py tools/cook_vehicle_combat.py tools/gba_lz.py tools/sprite_rows.py $(GEN)/world_palette.json $(wildcard art/*/*.png art/hud/*.json assets-local/baked/*/*.png assets-local/baked/*/*.json assets-local/baked/vehicles/hud/*)
 	$(PY) -B -W ignore tools/cook_art.py
 
+$(GEN)/overhead_data.c $(GEN)/overhead_data.h &: tools/cook_overheads.py tools/bake/bake_overheads_gba.py tools/gba_lz.py $(foreach m,$(MAPS),$(GEN)/maps/$(m)/world_data.c) $(wildcard assets-local/baked/overheads/*.png assets-local/baked/overheads/*.json)
+	$(PY) -B -W ignore tools/cook_overheads.py $(MAPS)
+
+$(OBJ)/menu.o: $(GEN)/overhead_data.h
+
+$(GEN)/ground_data.c: tools/cook_ground.py $(foreach m,$(MAPS),$(GEN)/maps/$(m)/world_data.c) $(foreach m,$(MAPS),$(call world_dir,$(m))/materials.json)
+	$(PY) -B -W ignore tools/cook_ground.py $(MAPS)
+
 # Vehicle meshes (tools/bake/bake_vehicles.py) and placements, atlases in each map's palette.
-$(GEN)/vehicle_data.c: tools/cook_vehicles.py $(GEN)/map_table.h $(wildcard assets-local/baked/vehicles/* assets-local/baked/vehicles/placements/*.json) $(foreach m,$(MAPS),$(GEN)/maps/$(m)/world_palette.json)
+$(GEN)/vehicle_data.c: tools/cook_vehicles.py tools/vehicle_spawn_layout.py $(GEN)/map_table.h $(wildcard assets-local/baked/vehicles/* assets-local/baked/vehicles/placements/*.json assets-local/baked/vehicles/tiers/*.json assets-local/baked/vehicles/tiers/*/*) $(foreach m,$(MAPS),$(GEN)/maps/$(m)/world_palette.json $(GEN)/maps/$(m)/world_data.c)
 	$(PY) -B tools/cook_vehicles.py $(MAPS)
 
 $(OBJ)/vehicle_data.o: src/vehicle.h
+$(OBJ)/vehicle_sprite_data.o: src/vehicle.h
+$(GEN)/vehicle_sprite_data.c: tools/cook_vehicle_sprites.py tools/cook_vehicles.py $(GEN)/map_table.h $(wildcard assets-local/baked/vehicles/sprites/*) $(foreach m,$(MAPS),$(GEN)/maps/$(m)/world_palette.json)
+	$(PY) -B -W ignore tools/cook_vehicle_sprites.py $(MAPS)
 
 # Weapon tuning from the owned tags (assets-local/baked/weapons/tuning.json): integer constants for the sim.
 $(GEN)/tuning_data.h: tools/cook_tuning.py $(wildcard assets-local/baked/weapons/tuning.json)
 	$(PY) -B tools/cook_tuning.py
+
+$(GEN)/vehicle_combat_data.h: tools/cook_vehicle_combat.py assets-local/baked/vehicles/combat.json
+	$(PY) -B tools/cook_vehicle_combat.py
 
 $(GEN)/radial_data.c $(GEN)/radial_data.h: tools/cook_radial.py
 	$(PY) -B tools/cook_radial.py
@@ -101,7 +117,7 @@ $(OBJ)/audio.o: $(GEN)/music.h $(GEN)/sfx_data.h
 $(OBJ)/game.o $(OBJ)/text_sound.o $(OBJ)/menu.o: $(GEN)/sfx_data.h
 
 # Game sound effects baked from the owned disc (tools/bake/audio), mixed at runtime.
-$(GEN)/sfx.bin $(GEN)/sfx.s $(GEN)/sfx_data.h: tools/cook_sfx.py $(wildcard assets-local/baked/audio/*.wav assets-local/baked/audio/*.json)
+$(GEN)/sfx.bin $(GEN)/sfx.s $(GEN)/sfx_data.h &: tools/cook_sfx.py tools/bake/audio/engine_contract.py tools/bake/audio/xbox_sound.py $(wildcard assets-local/baked/audio/*.wav assets-local/baked/audio/*.json)
 	$(PY) -B tools/cook_sfx.py
 
 $(OBJ)/sfx.o: $(GEN)/sfx.s $(GEN)/sfx.bin | $(OBJ)
@@ -110,7 +126,7 @@ $(OBJ)/sfx.o: $(GEN)/sfx.s $(GEN)/sfx.bin | $(OBJ)
 $(GEN)/sin_lut.inc $(GEN)/atan_lut.inc $(GEN)/recip_lut.inc: tools/gen_tables.py
 	$(PY) -B tools/gen_tables.py
 
-HEADERS := src/gba.h src/engine.h src/map.h src/vehicle.h src/hud.h src/radial.h src/link.h src/net.h src/motion.h src/controls.h $(GEN)/tuning_data.h $(GEN)/radial_data.h $(GEN)/map_table.h $(GEN)/art_data.h $(GEN)/sin_lut.inc $(GEN)/atan_lut.inc $(GEN)/recip_lut.inc
+HEADERS := src/gba.h src/engine.h src/map.h src/vehicle.h src/ground.h src/hud.h src/radial.h src/link.h src/net.h src/motion.h src/controls.h $(GEN)/tuning_data.h $(GEN)/vehicle_combat_data.h $(GEN)/radial_data.h $(GEN)/map_table.h $(GEN)/art_data.h $(GEN)/sin_lut.inc $(GEN)/atan_lut.inc $(GEN)/recip_lut.inc
 
 $(OBJ)/%.arm.o: src/%.arm.c $(HEADERS) | $(OBJ)
 	$(CC) $(CFLAGS) -marm -O3 -c $< -o $@
@@ -125,7 +141,7 @@ $(OBJ)/%.o: src/%.c $(HEADERS) | $(OBJ)
 	$(CC) $(CFLAGS) -mthumb -c $< -o $@
 
 $(OBJ)/%.o: $(GEN)/%.c $(GEN)/map_table.h $(GEN)/art_data.h src/map.h | $(OBJ)
-	$(CC) $(CFLAGS) -mthumb -O0 -c $< -o $@
+	$(CC) $(CFLAGS) -mthumb -O0 -fdata-sections -c $< -o $@
 
 $(OBJ):
 	mkdir -p $(OBJ)

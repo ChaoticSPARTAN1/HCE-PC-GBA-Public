@@ -7,6 +7,8 @@ shield flash, blood) binarised to opaque pixel art, plus tiny renders of the
 rocket and frag grenade models and procedural plasma bolt / needle shards.
 """
 import math
+import json
+import hashlib
 import sys
 from pathlib import Path
 
@@ -277,6 +279,7 @@ NEEDLE_RIM = (255, 170, 250)
 def bake_pickups(cache):
     """384x24 sheet: 12 world weapons/grenades in 32x24 cells, 3/4 view, lit with the viewmodel rig."""
     cells = []
+    receipts = []
     rig = bake_viewmodels.RIG
     for stem in PICKUPS:
         # grenades live in the Battle Creek cache; weapons may come from another owned cache
@@ -287,21 +290,24 @@ def bake_pickups(cache):
             # self-illumination from the shader tag); nothing painted on
             im = render_cell(parts, (0.8, 1.0, 0.7), cell=PICKUP_CELL, fill=0.58, edge=0.25, rig=rig)
         elif stem in ('pistol', 'plasma pistol'):
-            im = render_cell(parts, (0.35, 1.0, 0.55), cell=PICKUP_CELL, fill=0.72, edge=0.25, rig=rig)
+            im = render_cell(parts, (0.25, 1.0, 0.4), cell=PICKUP_CELL, fill=0.88, edge=0.15, rig=rig)
         else:
             # long guns run along the cell diagonal (more length budget than the 32 px width),
             # seen 3/4 from the left side and above so the receiver/scope profile shows
-            thin = stem in ('sniper rifle', 'rocket launcher', 'shotgun', 'plasma_cannon', 'flamethrower')
-            im = render_cell(parts, (0.45, 1.0, 0.95), cell=PICKUP_CELL, fill=1.08 if thin else 0.98,
-                             roll=-0.42, edge=0.25, rig=rig)
-            if stem == 'sniper rifle':
-                im = pixel.grade(im, gamma=1.35, gain=1.3, lift=18)
-            elif stem in ('rocket launcher', 'shotgun', 'flamethrower'):
-                im = pixel.grade(im, gamma=1.15, gain=1.15, lift=8)
+            im = render_cell(parts, (0.2, 1.0, 0.45), cell=PICKUP_CELL, fill=0.92,
+                             roll=-0.22, edge=0.15, rig=rig)
+        # Quantize each weapon independently so one bright effect or grenade
+        # cannot consume the rifle's receiver/scope/stock colors.
+        (im,), _ = pixel.quantise([im], 24)
         cells.append(im)
-    (q,), pal = pixel.quantise([sheet(cells, len(cells), PICKUP_CELL)], 48)
+        receipts.append(dict(cell=len(cells)-1, source_cache=src.name,
+                             model='weapons\\%s\\%s' % (stem, stem),
+                             pixels_sha256=hashlib.sha256(im.tobytes()).hexdigest(),
+                             bounds_fit=0.58 if 'grenade' in stem else 0.88 if stem in ('pistol', 'plasma pistol') else 0.92))
+    q = sheet(cells, len(cells), PICKUP_CELL)
+    out_path('sprites/pickups.json').write_text(json.dumps(dict(cell=list(PICKUP_CELL), items=receipts), indent=2) + '\n')
     pixel.save(q, out_path('sprites/pickups.png'))
-    return len(pal)
+    return len(pixel.opaque_colours(q))
 
 
 def bake_powerups(cache):

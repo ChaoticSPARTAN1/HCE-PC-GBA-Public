@@ -82,6 +82,8 @@ typedef volatile u16 vu16; typedef volatile u32 vu32;
 #define KEY_DOWN   0x0080
 #define KEY_R      0x0100
 #define KEY_L      0x0200
+#define INPUT_CHORD_LR 1
+#define INPUT_CHORD_ST 2
 
 #define PAL_BG   ((vu16 *)0x05000000)
 #define PAL_OBJ  ((vu16 *)0x05000200)

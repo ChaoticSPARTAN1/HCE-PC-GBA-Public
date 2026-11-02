@@ -86,21 +86,22 @@ const char *net_peer_name(int id) {
 }
 
 // Vehicle options: field 0/1 red/blue set, 2 respawn time, 3..14 custom counts (red's 6, blue's 6).
-#define VEH_FIELDS 15
+#define VEH_FIELDS 16
 EWRAM_BSS static u8 veh_field_tx;
 static u16 veh_word(const NetSettings *c, int f) {
-    int v = f < 2 ? c->veh.vset[f] : f == 2 ? c->veh.vresp : c->veh.vcount[(f - 3) / 6][(f - 3) % 6];
+    int v = f < 2 ? c->veh.vset[f] : f == 2 ? c->veh.vresp : f == 15 ? c->veh.wraith[0] | (c->veh.wraith[1] << 3) : c->veh.vcount[(f - 3) / 6][(f - 3) % 6];
     return NET_MSG(M_VEH, (f << 7) | (v & 0x7F));
 }
 static void veh_word_rx(NetSettings *c, int v) {
     int f = v >> 7, x = v & 0x7F;
     if (f < 2) c->veh.vset[f] = x < 9 ? x : 0;
     else if (f == 2) c->veh.vresp = x < 7 ? x : 0;
-    else if (f < VEH_FIELDS) c->veh.vcount[(f - 3) / 6][(f - 3) % 6] = x <= 4 ? x : 4;
+    else if (f < 15) c->veh.vcount[(f - 3) / 6][(f - 3) % 6] = x <= 4 ? x : 4;
+    else if (f == 15) { c->veh.wraith[0] = (x & 7) <= 4 ? x & 7 : 4; c->veh.wraith[1] = (x >> 3) <= 4 ? x >> 3 : 4; }
 }
 
 static u16 settings_word(const NetSettings *c) {
-    return NET_MSG(M_SETTINGS, (c->bots & 3) | ((c->difficulty & 3) << 2) | ((c->score_idx & 7) << 4) | (c->suicide ? 0 : 128) | (c->ladders == LADDERS_CLASSIC ? 256 : 0));   // bit 7: no suicide penalty; bit 8: ladders CLASSIC
+    return NET_MSG(M_SETTINGS, (c->bots & 3) | ((c->difficulty & 3) << 2) | ((c->score_idx & 7) << 4) | (c->suicide ? 0 : 128) | (c->ladders == LADDERS_CLASSIC ? 256 : 0) | (c->pistol_auto ? 512 : 0));   // bit 7: no suicide penalty; bit 8: ladders CLASSIC
 }
 
 int net_lobby_frame(int ready, NetSettings *cfg, int is_host) {
@@ -127,7 +128,7 @@ int net_lobby_frame(int ready, NetSettings *cfg, int is_host) {
                 p->name[11] = 0;
             }
             else if (id == 0 && !is_host) {          // the host is link id 0 on cable and wireless
-                if (t == M_SETTINGS && cfg) { cfg->bots = v & 3; cfg->difficulty = (v >> 2) & 3; cfg->score_idx = (v >> 4) & 7; cfg->suicide = !((v >> 7) & 1); cfg->ladders = (v >> 8) & 1 ? LADDERS_CLASSIC : LADDERS_LIFT; }
+                if (t == M_SETTINGS && cfg) { cfg->bots = v & 3; cfg->difficulty = (v >> 2) & 3; cfg->score_idx = (v >> 4) & 7; cfg->suicide = !((v >> 7) & 1); cfg->ladders = (v >> 8) & 1 ? LADDERS_CLASSIC : LADDERS_LIFT; cfg->pistol_auto = (v >> 9) & 1; }
                 else if (t == M_MAP && cfg) cfg->map = v < MAP_COUNT ? v : 0;
                 else if (t == M_VEH && cfg) veh_word_rx(cfg, v);
                 else if (t == M_SEED_HI) { seed_hi = v; aim_seen = 0; seed_seen = 1; }

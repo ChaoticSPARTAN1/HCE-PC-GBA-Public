@@ -42,8 +42,9 @@ static inline const u16 *cell_list(s32 x, s32 z, int *count) {
     s32 cx = (x - COL_GRID_X0) >> 8, cz = (z - COL_GRID_Z0) >> 8;
     if (cx < 0 || cz < 0 || cx >= COL_GRID_W || cz >= COL_GRID_H) { *count = 0; return 0; }
     int c = cz * COL_GRID_W + cx;
-    *count = col_cell_start[c + 1] - col_cell_start[c];
-    return &col_cell_list[col_cell_start[c]];
+    const u16 *record = &col_cell_list[col_cell_start[c]];
+    *count = *record;
+    return record + 1;
 }
 
 static inline s32 plane_dist(const CTri *t, s32 x, s32 y, s32 z) {
@@ -220,7 +221,8 @@ IWRAM_CODE static int ray_cast_q(const V3 *a, const V3 *b, V3 *hit, V3 *normal, 
     for (;;) {
         if (cx >= 0 && cz >= 0 && cx < COL_GRID_W && cz < COL_GRID_H && ylo <= col_cell_top[cz * COL_GRID_W + cx]) {
             int c = cz * COL_GRID_W + cx;
-            const u16 *l = &col_cell_list[col_cell_start[c]], *le = &col_cell_list[col_cell_start[c + 1]];
+            const u16 *record = &col_cell_list[col_cell_start[c]];
+            const u16 *l = record + 1, *le = l + *record;
             for (; l < le; l++) {
                 int ti = *l;
                 u32 *sw = &tri_seen[ti >> 5], bit = 1u << (ti & 31), sv = *sw;

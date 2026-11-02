@@ -13,20 +13,30 @@
 #define REG_TM0CNT_H REG(0x04000102)
 #define FIFO_A       0x040000A0
 #define N            224
-#define VOICES       6                         // 0..3 effects, 4 music (in a match: the ambient background), 5 ambient stream
+#define VOICES       8                         // 0..3 effects, 4 background/music, 5 stream, 6..7 nearest vehicle
 
-typedef struct { const s8 *pos, *end, *loop; s32 vol; u8 prio; s32 cvol; } Voice;   // loop: restart point (0 = one shot); cvol: ramped volume (ambience)
-static Voice voice[VOICES];
+typedef struct { const s8 *pos, *end, *loop; s32 vol; u8 prio, owner; u16 event; s32 cvol; } Voice;   // owner/event use existing alignment padding
+_Static_assert(sizeof(Voice) == 24, "owner-tagged effects must not expand mixer RAM");
+EWRAM_BSS static Voice voice[VOICES];
 EWRAM_BSS static s8 mixbuf[2][N] ALIGN4;           // DMA1 feeds FIFO A from here (IWRAM is kept for the stack)
-static s16 acc[N] IWRAM_DATA ALIGN4;           // not on the stack: the IRQ stack is only 160 bytes
+EWRAM_BSS static s16 acc[N] ALIGN4;            // persistent scratch, not on the interrupt/user stack
 static int cur, ready;
 // Harness audio tap (tools/mgba_harness.py audiotap): when on, each mixed block
 // is copied into dbg_tapbuf; every TAP_BLOCKS blocks audiotap_full() is called,
 // where the harness breaks, reads the buffer and resumes (no gaps: emulation is
 // stopped meanwhile). dbg_audio_cyc: the slowest mixer run so far (cycles).
-#define TAP_BLOCKS 8                 // 1.8 KB of EWRAM (EWRAM is nearly full)
+#define TAP_BLOCKS 4
+const unsigned short dbg_tap_blocks = TAP_BLOCKS;
 volatile u16 dbg_audiotap, dbg_tap_n;
 volatile u32 dbg_audio_cyc;
+// Observer only, no FIFO or scheduling changes. dma_phase low15 is SAD-reset
+// entry-time drift modulo16 sample periods, relative to the first observation;
+// bits16..26 are Timer0 phase just after SAD reset. This is not a DMA cursor.
+// Flags:15 counter discontinuity,27 period drift>=16 samples,28 interval>=2
+// VBlanks,29 Timer0 stopped,30 mixer exceeded one frame,31 timer phase invalid.
+volatile u32 dbg_audio_calls, dbg_audio_period_min, dbg_audio_period_max;
+volatile u32 dbg_audio_overruns, dbg_audio_dma_phase;
+EWRAM_BSS static u32 audio_last_at;
 EWRAM_BSS s8 dbg_tapbuf[TAP_BLOCKS * N] ALIGN4;
 __attribute__((noinline)) void audiotap_full(void) { __asm__ volatile("" ::: "memory"); }
 __attribute__((noinline)) static void audiotap_copy(const s8 *out) {   // ROM; harness only
@@ -34,6 +44,33 @@ __attribute__((noinline)) static void audiotap_copy(const s8 *out) {   // ROM; h
     const u32 *sv = (const u32 *)out;
     for (int i = 0; i < N / 4; i++) d[i] = sv[i];
     if (++dbg_tap_n == TAP_BLOCKS) { audiotap_full(); dbg_tap_n = 0; }
+}
+
+__attribute__((noinline)) static void audio_observe_begin(u32 entry) {
+    const u32 frame = 280896, sample = 1254, block = 16 * 1254;
+    u32 timer0 = (u16)(REG_TM0CNT_L - (65536 - 1254));
+    u32 flags = dbg_audio_dma_phase & 0xF8008000u;
+    u32 phase = dbg_audio_dma_phase & 0x7FFFu;
+    if (dbg_audio_calls) {
+        u32 period = entry - audio_last_at;
+        if (!dbg_audio_period_min || period < dbg_audio_period_min) dbg_audio_period_min = period;
+        if (period > dbg_audio_period_max) dbg_audio_period_max = period;
+        if (period < frame / 2 || period > frame * 8) { flags |= 1u << 15; phase = 0; }
+        else phase = (phase + period) % block;
+        if (period >= frame * 2) flags |= 1u << 28;
+        if (period > frame + block || period + block < frame) flags |= 1u << 27;
+    } else phase = 0;
+    if (timer0 >= sample) flags |= 1u << 31;
+    if (!(REG_TM0CNT_H & 0x80)) flags |= 1u << 29;
+    dbg_audio_dma_phase = flags | ((timer0 & 0x7FF) << 16) | phase;
+    audio_last_at = entry;
+    dbg_audio_calls++;
+}
+
+__attribute__((noinline)) static void audio_observe_end(u32 entry) {
+    u32 duration = timer_cycles() - entry;
+    if (duration > dbg_audio_cyc) dbg_audio_cyc = duration; // never suppress a real long IRQ
+    if (duration >= 280896) { dbg_audio_overruns++; dbg_audio_dma_phase |= 1u << 30; }
 }
 static const u8 order[] = { 2, 3, 1 };         // loop sequence after the intro
 static int music_on, seq;
@@ -67,8 +104,18 @@ void music_stop(void) { music_on = 0; voice[4].pos = 0; voice[4].loop = 0; }
 void music_update(void) {}                     // the mixer advances pieces itself
 
 // Play a baked sample; returns 0 if the event has no sample (caller falls back).
-int audio_play(int event, s32 vol, u8 prio) {
+int audio_play_owner(int event, s32 vol, u8 prio, u8 owner) {
     if (event < 0 || event >= SFX_EVENTS || !sfx_len[event]) return 0;
+    int base_event = event;
+    static u32 sample_rng = 0xA17D3E59;
+    static u16 last_base = 0xFFFF, last_perm;
+    if (sfx_perm_count[event] > 1) {
+        sample_rng = sample_rng * 1664525u + 1013904223u;
+        int n = sfx_perm_count[event], pick = (sample_rng >> 16) % n;
+        if (last_base == event && pick == last_perm) pick = (pick + 1) % n;
+        last_base = event; last_perm = pick;
+        event = sfx_perm_events[sfx_perm_first[event] + pick];
+    }
     audio_init();
     int best = -1;
     for (int i = 0; i < 4; i++) if (!voice[i].pos) { best = i; break; }
@@ -82,10 +129,22 @@ int audio_play(int event, s32 vol, u8 prio) {
     v->pos = 0;                                // the IRQ ignores the voice while we rewrite it
     __asm__ volatile("" ::: "memory");         // keep this store (voice[] is not volatile) and its order
     v->end = &sfx_pcm[sfx_start[event] + sfx_len[event]];
-    v->vol = vol; v->prio = prio; v->loop = 0;
+    v->vol = vol; v->prio = prio; v->loop = 0; v->owner = owner; v->event = base_event;
     __asm__ volatile("" ::: "memory");
     v->pos = &sfx_pcm[sfx_start[event]];
     return 1;
+}
+
+int audio_play(int event, s32 vol, u8 prio) { return audio_play_owner(event, vol, prio, 0); }
+
+// Only the named actor's named one-shot is cancelled. Other players, weapon
+// reports and persistent loops keep playing when a reload is interrupted.
+void audio_stop_owner_event(u8 owner, int event) {
+    if (!owner || event < 0) return;
+    for (int i = 0; i < 4; i++) {
+        Voice *v = &voice[i];
+        if (v->pos && !v->loop && v->owner == owner && v->event == event) v->pos = 0;
+    }
 }
 
 // Seamless loop on its own voice until audio_stop(). Returns a handle
@@ -189,6 +248,69 @@ void audio_stop(int h) {
     voice[h - 1].pos = 0; voice[h - 1].loop = 0;
 }
 
+// Dedicated mounted-engine tracks. A source start sample leads into its
+// complete source loop; stopping plays the source end. Presentation only.
+EWRAM_BSS static s16 engine_event[2];
+EWRAM_BSS static u8 engine_on[2];
+EWRAM_BSS static u16 engine_pitch[2][3];  // source start/loop/end playback step Q12
+void audio_engine(int slot, int start, int loop, int end, s32 vol, const short *mod, int scale) {
+    if ((unsigned)slot >= 2) return;
+    Voice *v = &voice[6 + slot];
+    if (vol <= 0 || loop < 0 || loop >= SFX_EVENTS || !sfx_len[loop]) {
+        if (!engine_on[slot]) return;
+        engine_on[slot] = 0; v->pos = 0;
+        __asm__ volatile("" ::: "memory");
+        v->loop = 0;
+        if (end >= 0 && end < SFX_EVENTS && sfx_len[end]) {
+            v->end = &sfx_pcm[sfx_start[end] + sfx_len[end]];
+            v->prio = 2; v->event = end; v->cvol = 0;
+            __asm__ volatile("" ::: "memory");
+            v->pos = &sfx_pcm[sfx_start[end]];
+        }
+        return;
+    }
+    if (scale < 0) scale = 0;
+    if (scale > 4096) scale = 4096;
+    for (int phase = 0; phase < 3; phase++)
+        engine_pitch[slot][phase] = mod[1 + phase * 2] + (((mod[2 + phase * 2] - mod[1 + phase * 2]) * scale) >> 12);
+    audio_init();
+    if (!engine_on[slot] || engine_event[slot] != loop) {
+        v->pos = 0;
+        __asm__ volatile("" ::: "memory");
+        int first = start >= 0 && start < SFX_EVENTS && sfx_len[start] ? start : loop;
+        v->loop = &sfx_pcm[sfx_start[loop]];
+        v->end = &sfx_pcm[sfx_start[first] + sfx_len[first]];
+        // Once the start has ended, the mixer changes end to the loop end.
+        engine_event[slot] = loop; engine_on[slot] = 1;
+        v->vol = vol;
+        v->prio = first == loop ? 1 : 0; v->event = first; v->cvol = 0;
+        __asm__ volatile("" ::: "memory");
+        v->pos = &sfx_pcm[sfx_start[first]];
+    } else v->vol = vol;
+}
+
+// ROM ARM, leaving the reserved IWRAM stack unchanged. Engine-only cvol is a
+// fractional source-sample cursor (ambience uses its own cvol as a gain ramp).
+// Linear interpolation preserves full start/loop/end samples at source pitch.
+__attribute__((noinline, target("arm"))) static void mix_engine(Voice *v, int slot) {
+    const s8 *p = v->pos;
+    unsigned fraction = v->cvol;
+    unsigned step = engine_pitch[slot][v->prio];
+    for (int i = 0; i < N; i++) {
+        if (p >= v->end) {
+            if (!v->loop) { v->pos = 0; return; }
+            p = v->loop + (p - v->end);
+            v->end = v->loop + sfx_len[engine_event[slot]];
+            v->prio = 1; v->event = engine_event[slot];
+            step = engine_pitch[slot][1];
+        }
+        int a = *p, b = p + 1 < v->end ? p[1] : v->loop ? *v->loop : a;
+        acc[i] += ((a + (((b - a) * (int)fraction) >> 12)) * v->vol) >> 6;
+        fraction += step; p += fraction >> 12; fraction &= 4095;
+    }
+    v->pos = p; v->cvol = fraction;
+}
+
 IWRAM_CODE void audio_vblank(void) {
     if (!ready) return;
     u32 t_in = timer_cycles();
@@ -197,11 +319,13 @@ IWRAM_CODE void audio_vblank(void) {
     REG_DMA1DAD = FIFO_A;
     REG_DMA1CNT = 0xB6400000;                  // enable, FIFO timing, repeat, 32-bit, fixed dest
     cur ^= 1;
+    audio_observe_begin(t_in);
     for (int i = 0; i < N; i++) acc[i] = 0;
     for (int k = 0; k < VOICES; k++) {
         Voice *v = &voice[k];
         const s8 *p = v->pos;
         if (!p) continue;
+        if (k >= 6) { mix_engine(v, k - 6); continue; }
         if (k == 5 || (k == 4 && !music_on)) { mix_ambient(v, k - 4); continue; }
         int n = v->end - p;
         if (n > N) n = N;
@@ -234,7 +358,6 @@ IWRAM_CODE void audio_vblank(void) {
         else if (a < -96) a = -96 + ((a + 96) >> 2);
         out[i] = a > 127 ? 127 : a < -128 ? -128 : a;
     }
-    u32 dt = timer_cycles() - t_in;
-    if (dt > dbg_audio_cyc && dt < 1000000) dbg_audio_cyc = dt;
+    audio_observe_end(t_in);
     if (dbg_audiotap) audiotap_copy(out);
 }

@@ -1,9 +1,10 @@
 """First-person melee frames: 4 frames of each weapon's fp 'first-person melee' clip
 (a base clip in all ten graphs) rendered at the game's 240x160 framing with the
-original fp hands; no muzzle flash. Writes weapons/<name>_melee_<k>.png and
+owned first-person hands; no muzzle flash. Writes weapons/<name>_melee_<k>.png and
 weapons/melee.json.
 """
 import json
+import hashlib
 import sys
 from pathlib import Path
 
@@ -19,11 +20,11 @@ KEYS = [(255, 0, 255), (192, 0, 192), (128, 0, 128)]
 
 
 def hands_have_keys():
-    return 'key=' in Path(fp_hands.__file__).read_text()
+    return True  # Source shader change-color mask supplies the armor keys.
 
 
 def posed(cache, mt, graph, parts, clip, index):
-    """Source weapon posed by the clip + original hands (local copy of bake_viewmodels.posed_frame)."""
+    """Source weapon and source hands driven by the same animation graph."""
     out = halo.skin_parts(parts, halo.posed_matrices(cache, mt, graph, clip, index))
     out += fp_hands.build_hands(cache, graph, clip, index)
     return out
@@ -42,7 +43,7 @@ def bake_weapon(asset, stem):
     for k, index in enumerate(frames):
         if kind == 'overlay':
             scene = halo.skin_parts(parts, halo.posed_matrices(cache, mt, graph, idle, 0, overlays=[(clip, index)]))
-            scene += fp_hands.build_hands(cache, graph, idle, 0)
+            scene += fp_hands.build_hands(cache, graph, idle, 0, overlays=[(clip, index)])
         else:
             scene = posed(cache, mt, graph, parts, clip, index)
         bv.set_view_stem(stem)
@@ -59,12 +60,19 @@ def bake_weapon(asset, stem):
         quantised, pal = pixel.quantise(images, 15)
     for im, name in zip(quantised, names):
         pixel.save(im, out_path(name))
+    mask_receipts={}
+    for im,source_image,keys,name in zip(quantised,images,key_maps,names):
+        source_mask=bytes(bool(k and p[3]) for k,p in zip(keys,source_image.getdata()))
+        output_mask=bytes(bool(p[3] and p[:3] in KEYS) for p in im.getdata())
+        if source_mask!=output_mask:raise ValueError('Melee armor mask changed: '+name)
+        mask_receipts[Path(name).name]=hashlib.sha256(source_mask).hexdigest()
     union = set()
     for im in quantised:
         union |= pixel.opaque_colours(im)
     return dict(clip='first-person melee', kind=kind, frame_count=clip.count, frames_used=frames,
                 view_offset=bv.VIEW_OFFSET.get(stem), files=[n.split('/')[-1] for n in names], ticks_per_frame=[max(1, round((b - a))) for a, b in zip([0] + frames[:-1], frames)],
-                clip_ticks=clip.count, colours=len(union), team_keys=keyed, source=cache.name)
+                clip_ticks=clip.count, colours=len(union), team_keys=keyed, source=cache.name,
+                hands=fp_hands.receipt(cache),armor_mask_exact=True,source_armor_masks_sha256=mask_receipts)
 
 
 def main(only=None):

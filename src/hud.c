@@ -6,16 +6,21 @@
 #include "radial_data.h"
 
 // OBJ tile map (bitmap modes: tiles 512..1023).
-#define VM_CELLS VM_MAX_CELLS                // 32x32 viewmodel cells of the largest single frame
+#define VM_CELLS (VM_MAX_TILES / 16)
 #define T_VM    512                          // one viewmodel frame resident at a time
-#define T_HUD   (T_VM + VM_CELLS * 16)       // common HUD tiles (digits, bars, grenades, tracker)
+#define T_HUD   (T_VM + VM_MAX_TILES)        // source pixels packed as sparse legal OBJ rectangles
 #define T_WPN   (T_HUD + sizeof(obj_hud_tiles) / 32)   // current weapon: icon 2, reticle 4, on-target reticle 4
 #define T_DOT   (T_WPN + HUD_WPN_TILES)
 #define T_BAR   (T_DOT + 1)                  // heat bar segment: full, empty
 #define T_ARS   (T_BAR + 2)
 const int HUD_T_BAR_FULL = T_BAR;                  // assault rifle screen: 2 digit cells + arrow cell (up to 4 tiles each)
-#define T_RADIAL (T_ARS + 12)                // 8 plates x 4 tiles, then the pointer dot
-#define T_TXT   (T_RADIAL + RADIAL_TILE_COUNT)   // small-font text: TXT_LINES strips of 128x8 (16 tiles)
+#define T_RADIAL T_VM                       // radial and viewmodel are mutually exclusive
+#if AR_SCREEN
+#define AR_TILES (2 * AR_DIGIT_TILES + AR_ARROW_TILES)
+#else
+#define AR_TILES 0
+#endif
+#define T_TXT   (T_ARS + AR_TILES)
 #define TXT_LINES ((1024 - T_TXT) / 16)
 _Static_assert(TXT_LINES >= 6, "OBJ tiles overflow: no room for the HUD text lines");
 _Static_assert(T_TXT + TXT_LINES * 16 <= 1024, "OBJ tiles overflow: shrink the viewmodel cells or the HUD sheet");
@@ -45,6 +50,29 @@ static const short *const vm_cells[VM_WEAPONS] = { vm_pistol_cells, vm_assault_r
     vm_rocket_launcher_cells, vm_needler_cells, vm_plasma_rifle_cells, vm_shotgun_cells, vm_plasma_pistol_cells,
     vm_fuel_rod_cells, vm_flamethrower_cells };
 static int loaded_weapon = -1, loaded_frame = -1;
+EWRAM_BSS static s8 mounted_reticle;
+EWRAM_BSS static u16 vm_palette[16];
+EWRAM_BSS static const unsigned int *vm_pending;
+EWRAM_BSS static u16 vm_pending_words;
+EWRAM_BSS static u8 weapon_pending, overlay_pending, radial_loaded;
+EWRAM_BSS volatile u16 dbg_vm_uploads, dbg_vm_unsafe_uploads;
+EWRAM_BSS volatile u16 dbg_oam_dropped;
+EWRAM_BSS volatile u32 dbg_vm_last_src;
+EWRAM_BSS volatile u16 dbg_vm_last_words;
+// Snapshot alongside sys.c's queued OAM. The next frame may already be
+// preparing a different weapon when VBlank displays this one.
+EWRAM_BSS static struct {
+    const unsigned int *tiles;
+    u16 words, pal[16];
+    s8 weapon, ars[3], mounted;
+    u8 overlay, weapon_dirty;
+} queued;
+
+static void obj_copy(void *dst, const void *src, u32 words) {
+    REG32(0x040000C8) = (u32)src;
+    REG32(0x040000CC) = (u32)dst;
+    REG32(0x040000D0) = DMA_ENABLE | DMA_32 | words;
+}
 
 void hud_init(void) {
     dma3_copy32((void *)&OBJ_TILES[(T_HUD - 512) * 8], obj_hud_tiles, sizeof(obj_hud_tiles) / 4);
@@ -66,6 +94,7 @@ void hud_init(void) {
     // Shield bar layers (tools/cook_art.py): banks 13 overshield layer 1 (red), 14 layer 2 (green), 15 depleted flash.
     for (int i = 0; i < 48; i++) PAL_OBJ[13 * 16 + i] = hud_shield_layer_pal[i];
     loaded_weapon = -1;
+    mounted_reticle = -1;
     ars_shown[0] = ars_shown[1] = ars_shown[2] = -1;
 #if AR_SCREEN
     for (int i = 0; i < 16; i++) PAL_OBJ[PAL_ARS * 16 + i] = ar_screen_pal[i];
@@ -76,8 +105,10 @@ void hud_init(void) {
 void hud_set_weapon(int w) {
     if (w == loaded_weapon || w < 0 || w >= VM_WEAPONS) return;
     loaded_weapon = w; loaded_frame = -1;
-    for (int i = 0; i < 16; i++) PAL_OBJ[32 + i] = vm_pals[w][i];
-    dma3_copy32((void *)&OBJ_TILES[(T_WPN - 512) * 8], &obj_hud_wpn_tiles[w * HUD_WPN_TILES * 8], HUD_WPN_TILES * 8);
+    for (int i = 0; i < 16; i++) vm_palette[i] = vm_pals[w][i];
+    u16 armour[4]; armor_ramp(profile.armor, armour);
+    for (int i = 0; i < 3; i++) vm_palette[1 + i] = armour[i];
+    weapon_pending = 1;
 }
 
 // Baked viewmodel meter (weapons/<name>[_fire|_charge]_meter.png + json):
@@ -92,7 +123,7 @@ static void vm_meter_update(const HudState *h) {
     blink++;
     int v = m[0] == 1 ? h->meter_heat : m[0] == 2 ? h->meter_battery : h->meter_charge;
     int off = h->overheat && (m[1] & 1) && (blink & 8);
-    for (int b = 1; b <= 4; b++) PAL_OBJ[32 + 11 + b] = !off && v * 4 >= b * 100 ? m[2 + b] : m[2];
+    for (int b = 1; b <= 4; b++) vm_palette[11 + b] = !off && v * 4 >= b * 100 ? m[2 + b] : m[2];
 }
 
 // Assault rifle ammo counter and compass (CE's AR screen), drawn over the
@@ -107,46 +138,53 @@ static void ar_screen_draw(const HudState *h) {
     int rot = ((u32)(u16)(-h->yaw + 32768 / AR_ARROW_ROTS) * AR_ARROW_ROTS) >> 16;
     s8 want[3] = { (s8)(m / 10), (s8)(m % 10), (s8)rot };
     for (int i = 0; i < 3; i++) if (want[i] != shown[i]) {
-        const unsigned int *src = i < 2 ? &ar_digit_tiles[want[i] * AR_DIGIT_TILES * 8] : &ar_arrow_tiles[want[i] * AR_ARROW_TILES * 8];
-        dma3_copy32((void *)&OBJ_TILES[(T_ARS + i * 4 - 512) * 8], src, (i < 2 ? AR_DIGIT_TILES : AR_ARROW_TILES) * 8);
         shown[i] = want[i];
     }
     const short *p = &ar_screen_pos[h->fire_frame ? 6 : 0];
     for (int i = 0; i < 3; i++)
         obj_add(p[i * 2] + h->bob_x, p[i * 2 + 1] + h->bob_y, i < 2 ? AR_DIGIT_SHAPE : AR_ARROW_SHAPE,
-                i < 2 ? AR_DIGIT_SIZE : AR_ARROW_SIZE, T_ARS + i * 4, PAL_ARS, 1);   // priority 1: over the gun (2)
+                i < 2 ? AR_DIGIT_SIZE : AR_ARROW_SIZE, T_ARS + (i < 2 ? i * AR_DIGIT_TILES : 2 * AR_DIGIT_TILES), PAL_ARS, 1);
 #else
     (void)h;
 #endif
 }
 
-// The shown frame's first cell and cell count: idle / fire / charge, or for the
-// needler its magazine state (crystals deplete with the rounds loaded).
+// The shown source pose's first cell and count: idle/fire/charge, melee, flash
+// variants or shotgun reload phases. Needler magazine states deplete crystals.
 static void vm_frame_cells(const HudState *h, int *first, int *count, int *id) {
     int f = h->fire_frame;
 #if VM_STATE_ROUNDS
-    if (h->weapon == VM_STATE_WEAPON) {
+    if (h->weapon == VM_STATE_WEAPON && f < 3) {
         int r = h->mag < 0 ? 0 : h->mag >= VM_STATE_ROUNDS ? VM_STATE_ROUNDS - 1 : h->mag;
         int k = vm_state_of_rounds[r] * 2 + (f ? 1 : 0);
         *first = vm_state_first[k]; *count = vm_state_count[k]; *id = 16 + k;
         return;
     }
 #endif
-    int k = h->weapon * 3 + f;
+    if (f < 0 || f >= VM_ANIM_FRAMES) f = 0;
+    int k = h->weapon * VM_ANIM_FRAMES + f;
     *first = vm_frame_first[k]; *count = vm_frame_count[k]; *id = f;
 }
 
 // Keep only the shown frame's cells in OBJ VRAM; swap when the frame changes.
 static void vm_frame(int id, int first, int count) {
     if (loaded_weapon < 0 || id == loaded_frame) return;
-    dma3_copy32((void *)&OBJ_TILES[(T_VM - 512) * 8], vm_tiles[loaded_weapon] + first * 128, count * 128);
+    if (!count) { vm_pending = 0; loaded_frame = id; return; }
+    const short *cells = vm_cells[loaded_weapon];
+    int begin = cells[first * 6 + 4], end = begin;
+    for (int i = first; i < first + count; i++) {
+        int finish = cells[i * 6 + 4] + cells[i * 6 + 5];
+        if (finish > end) end = finish;
+    }
+    vm_pending = vm_tiles[loaded_weapon] + begin * 8;
+    vm_pending_words = (end - begin) * 8;
     loaded_frame = id;
 }
 
 void oam_begin(void) { nobj = 0; oam_ready = 0; if (++txt_frame == 0) txt_frame = 1; }
 
 void obj_add(int x, int y, int shape, int size, int tile, int pal, int prio) {
-    if (nobj >= 128) return;
+    if (nobj >= 128) { dbg_oam_dropped++; return; }
     u16 *o = &oam_shadow[nobj++ * 4];
     o[0] = (y & 0xFF) | (shape << 14);
     o[1] = (x & 0x1FF) | (size << 14);
@@ -176,7 +214,7 @@ static int txt_render(const char *s) {               // returns the width in pix
         if (ch >= 1 && ch <= 15) { col = ch; continue; }
         if (ch >= TXT_ICON && ch < TXT_ICON + 17) {   // 16x8 icon from the HUD sheet
             int n = ch - TXT_ICON;
-            const unsigned int *t = n < 10 ? &obj_hud_wpn_tiles[n * HUD_WPN_TILES * 8] : &obj_hud_kill_tiles[(n - 10) * 16];
+            const unsigned int *t = n < 10 ? &obj_hud_feed_tiles[n * 16] : &obj_hud_kill_tiles[(n - 10) * 16];
             for (int tx = 0; tx < 2; tx++)
                 for (int y = 0; y < 8; y++) {
                     u32 r = t[tx * 8 + y];
@@ -274,12 +312,16 @@ static void digits(int x, int y, int v, int width) {
 
 EWRAM_BSS unsigned short dbg_vm_drawn;
 void hud_draw(const HudState *h) {
+    if (mounted_reticle != h->mounted_reticle) { mounted_reticle = h->mounted_reticle; weapon_pending = 1; }
     // Reticle centre (screen 120,80).
-    if (h->weapon >= 0) obj_add(112, 72, 0, 1, T_WPN + (h->on_target ? 6 : 2), 0, 0);
-    if (h->zoom > 1) { char z[4] = { '0' + h->zoom, 'X', 0 }; obj_text(126, 90, z, PAL_CYAN); }
+    if (mounted_reticle >= 0) obj_add(112, 72, 0, 1, T_WPN + HUD_ICON_TILES, 0, 0);
+    else if (h->weapon >= 0 && !h->vm_hidden) obj_add(112, 72, 0, 1, T_WPN + HUD_ICON_TILES + (h->on_target ? 4 : 0), 0, 0);
+    if (h->zoom > 1 && !h->vm_hidden) { char z[4] = { '0' + h->zoom, 'X', 0 }; obj_text(126, 90, z, PAL_CYAN); }
     // Shield bar top-right: caps + 6 segments; health bar below.
     int sx = 240 - 8 * 8 - 4;
-    obj_add(sx, 4, 0, 0, T_HUD + HUD_T_SHIELD_L, 0, 0);
+    int cap_l = h->overshield > h->shield_max ? 14 : h->overshield > 0 ? 13 : h->shield_flash ? 15 : 0;
+    int cap_r = h->overshield * 6 > 11 * h->shield_max ? 14 : h->overshield * 6 > 5 * h->shield_max ? 13 : h->shield_flash ? 15 : 0;
+    obj_add(sx, 4, 0, 0, T_HUD + HUD_T_SHIELD_L, cap_l, 0);
     for (int i = 0; i < 6; i++) {
         // CE hud_unit: overshield layer k draws (vitality - k) of the bar over the shield in a fixed colour.
         int mid = i * h->shield_max + h->shield_max / 2;
@@ -287,7 +329,7 @@ void hud_draw(const HudState *h) {
         int bank = h->overshield * 6 > mid + 6 * h->shield_max ? 14 : h->overshield * 6 > mid ? 13 : !full && h->shield_flash ? 15 : 0;
         obj_add(sx + 8 + i * 8, 4, 0, 0, T_HUD + (full || bank == 13 || bank == 14 ? HUD_T_SHIELD_FULL : HUD_T_SHIELD_EMPTY), bank, 0);
     }
-    obj_add(sx + 56, 4, 0, 0, T_HUD + HUD_T_SHIELD_R, 0, 0);
+    obj_add(sx + 56, 4, 0, 0, T_HUD + HUD_T_SHIELD_R, cap_r, 0);
     {   // health is always shown under the shield, as on Xbox
         obj_add(sx, 13, 0, 0, T_HUD + HUD_T_HEALTH_L, 0, 0);
         for (int i = 0; i < 6; i++) {
@@ -297,12 +339,12 @@ void hud_draw(const HudState *h) {
         obj_add(sx + 56, 13, 0, 0, T_HUD + HUD_T_HEALTH_R, 0, 0);
     }
     // Ammo top-left: icon, loaded / reserve (energy weapons: battery %), heat bar, grenades.
-    if (h->weapon >= 0) {
-        obj_add(4, 4, 1, 0, T_WPN, 0, 0);
-        if (h->mag >= 0) digits(22, 4, h->mag, 3);          // -1: no counter (the fuel rod: unlimited, heat only)
+    if (h->weapon >= 0 && !h->vm_hidden) {
+        obj_add(4, 4, 1, 1, T_WPN, 0, 0);
+        if (h->mag >= 0) digits(40, 4, h->mag, 3);
         if (h->reserve >= 0) {
-            obj_add(46, 4, 0, 0, T_HUD + HUD_T_SLASH, 0, 0);
-            digits(54, 4, h->reserve, 0);
+            obj_add(68, 4, 0, 0, T_HUD + HUD_T_SLASH, 0, 0);
+            digits(76, 4, h->reserve, 0);
         }
         if (h->heat >= 0) {                  // heat: 6 segments, red when overheated
             int n = (h->heat * 6 + 99) / 100;
@@ -321,30 +363,73 @@ void hud_draw(const HudState *h) {
         obj_add(4 + 16 + h->dot_x[i] - 4, 160 - 36 + 16 + h->dot_y[i] - 4, 0, 0, T_DOT, h->dot_pal[i], 0);
     obj_add(4, 160 - 36, 0, 2, T_HUD + HUD_T_RADAR, 0, 1);
     // Viewmodel last so it sits under the HUD: 32x32 cells at the source framing.
-    dbg_vm_drawn = h->weapon >= 0 && h->zoom <= 1 && !h->vm_hidden;
+    overlay_pending = h->vm_overlay;
+    dbg_vm_drawn = h->weapon >= 0 && h->zoom <= 1 && !h->vm_hidden && !h->vm_overlay;
+    if (h->vm_overlay) { vm_pending = 0; loaded_frame = -1; }
     if (dbg_vm_drawn) {
         int first, n, id;
         vm_frame_cells(h, &first, &n, &id);
         vm_frame(id, first, n);
         vm_meter_update(h);
-        if (h->weapon == 1) ar_screen_draw(h);         // assault rifle
-        const short *c = vm_cells[h->weapon] + first * 2;
+        if (h->weapon == 1 && (h->fire_frame < 3 || h->fire_frame >= 7)) ar_screen_draw(h);
+        const short *c = vm_cells[h->weapon] + first * 6;
+        int base_tile = n ? c[4] : 0;
         for (int i = 0; i < n; i++) {
-            obj_add(c[i * 2] + h->bob_x, c[i * 2 + 1] + h->bob_y, 0, 2, T_VM + i * 16, 2, 2);
-            if (h->vm_alpha && nobj <= 128) oam_shadow[(nobj - 1) * 4] |= 0x0400;   // semi-transparent (hud_world_blend)
+            const short *cell = c + i * 6;
+            int previous = nobj;
+            obj_add(cell[0] + h->bob_x, cell[1] + h->bob_y, cell[2], cell[3], T_VM + cell[4] - base_tile, 2, 2);
+            if (h->vm_alpha && nobj > previous) oam_shadow[(nobj - 1) * 4] |= 0x0400;
         }
     }
 }
 
 void oam_end(void) {
     for (int i = nobj; i < 128; i++) oam_shadow[i * 4] = 0x0200;   // hidden
+    __asm__ volatile("" ::: "memory");
     oam_ready = 1;
 }
 
+void hud_queue(void) {
+    queued.tiles = vm_pending; queued.words = vm_pending_words;
+    vm_pending = 0;
+    queued.weapon = loaded_weapon;
+    queued.mounted = mounted_reticle;
+    queued.weapon_dirty = weapon_pending; weapon_pending = 0;
+    queued.overlay = overlay_pending;
+    for (int i = 0; i < 16; i++) queued.pal[i] = vm_palette[i];
+    for (int i = 0; i < 3; i++) queued.ars[i] = ars_shown[i];
+}
+
 void oam_commit(void) {
-    if (!oam_ready) return;
-    dma3_copy32((void *)OAM, oam_shadow, 128 * 2);
-    oam_ready = 0;
+    // DMA2 can read cartridge ROM (DMA0 cannot). DMA0 remains reserved for
+    // EWRAM -> OAM, DMA1 feeds audio, and main-thread rendering owns DMA3.
+    if (REG_VCOUNT < 160) dbg_vm_unsafe_uploads++;
+    if (queued.overlay) {
+        int mode = profile.sandbox_radial && !link_match.active ? 2 : 1;
+        if (radial_loaded != mode) {
+            obj_copy((void *)&OBJ_TILES[(T_RADIAL - 512) * 8], radial_tiles, RADIAL_TILE_COUNT * 8);
+            if (mode == 2) obj_copy((void *)&OBJ_TILES[(T_RADIAL + W_RPAUSE * 4 - 512) * 8], radial_weapon_tiles, 32);
+        }
+        radial_loaded = mode;
+    } else if (queued.tiles) {
+        obj_copy((void *)&OBJ_TILES[(T_VM - 512) * 8], queued.tiles, queued.words);
+        dbg_vm_last_src = (u32)queued.tiles; dbg_vm_last_words = queued.words;
+        radial_loaded = 0; dbg_vm_uploads++;
+    }
+    if (queued.weapon >= 0) {
+        for (int i = 0; i < 16; i++) PAL_OBJ[32 + i] = queued.pal[i];
+        if (queued.weapon_dirty) {
+            obj_copy((void *)&OBJ_TILES[(T_WPN - 512) * 8], &obj_hud_wpn_tiles[queued.weapon * HUD_WPN_TILES * 8], HUD_WPN_TILES * 8);
+            if (queued.mounted >= 0) obj_copy((void *)&OBJ_TILES[(T_WPN + HUD_ICON_TILES - 512) * 8], &obj_vehicle_reticle_tiles[queued.mounted * 32], 32);
+        }
+    }
+#if AR_SCREEN
+    for (int i = 0; i < 3; i++) if (queued.ars[i] >= 0) {
+        const unsigned int *src = i < 2 ? &ar_digit_tiles[queued.ars[i] * AR_DIGIT_TILES * 8] : &ar_arrow_tiles[queued.ars[i] * AR_ARROW_TILES * 8];
+        int tile = T_ARS + (i < 2 ? i * AR_DIGIT_TILES : 2 * AR_DIGIT_TILES);
+        obj_copy((void *)&OBJ_TILES[(tile - 512) * 8], src, (i < 2 ? AR_DIGIT_TILES : AR_ARROW_TILES) * 8);
+    }
+#endif
 }
 
 void oam_hide_all(void) {

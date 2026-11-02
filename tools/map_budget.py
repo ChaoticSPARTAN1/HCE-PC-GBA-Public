@@ -54,7 +54,7 @@ def main(argv):
             bad.append(k)
     print('map_budget: maps total %d KB; ROM %d KB of %d KB' % (sum(per.values()) // 1024, rom_size // 1024, ROM_MAX // 1024))
     if rom_size > ROM_MAX:
-        bad.append('ROM')
+        raise SystemExit('map_budget: ROM exceeds the 32 MiB hardware address window')
     if bad and os.environ.get('MAP_BUDGET') != 'warn':
         raise SystemExit('map_budget: over budget: %s (MAP_BUDGET=warn to report only)' % ', '.join(bad))
 

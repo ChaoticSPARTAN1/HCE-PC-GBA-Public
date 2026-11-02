@@ -26,8 +26,9 @@ typedef struct {
     const s16 *cverts; u16 n_col_verts;
     const s16 *ctris; u16 n_col_tris;
     const unsigned int *pvs; const u16 *pvs_index; s16 pvs_x0, pvs_z0; u16 pvs_w, pvs_h, pvs_words; u8 pvs_shift;   // view cell = 1 << pvs_shift (Q8)
+    const u16 *pvs_codes;                // optional word dictionary IDs; pvs then holds the dictionary
     s16 col_x0, col_z0; u16 col_w, col_h;
-    const unsigned int *cell_start; const s16 *cell_top;   // cell_start: u32 (Blood Gulch has > 65535 refs)
+    const unsigned int *cell_start; const s16 *cell_top;   // offset of a shared [u16 count, triangle IDs...] record
     const u16 *cell_list; u32 n_col_cell_list;
     const s16 *spawns; u16 n_spawns;
     const s16 *pickups; u16 n_pickups;
@@ -41,6 +42,8 @@ typedef struct {
     const s16 *ladders; u16 n_ladders;    // cx, cz, nx, nz (Q14, out of the face), half width, y0, climb top, landing x, y, z, exit dir x, z (Q14)
     const s16 *glow; u16 n_glow;          // teleporter shield field tris: 3 x (x, y, z) Q8, 3 x (u, v) Q4 texels of the 64x64 maps
     const u8 *glow_lut;                   // 3 x 256: palette index -> index with the shield colour added (levels 1..3)
+    const u16 *sky_rows;                  // optional full-row dictionary IDs; sky rows stay contiguous for DMA
+    const u8 *mortar_glow_lut;            // 32 x 256: owned source emitted RGB added to the finished background
 } MapDesc;
 
 extern const MapDesc *const map_table[MAP_COUNT];
@@ -55,6 +58,7 @@ void collide_map_load(void);              // collide.arm.c
 #define world_palette      (map_cur.palette)
 #define world_colormap     (map_cur.colormap)
 #define world_sky          (map_cur.sky)
+#define world_sky_rows     (map_cur.sky_rows)
 #define WORLD_SKY_W        (map_cur.sky_w)
 #define WORLD_SKY_H        (map_cur.sky_h)
 #define WORLD_SKY_HORIZON  (map_cur.sky_horizon)
@@ -88,7 +92,7 @@ void collide_map_load(void);              // collide.arm.c
 #define COL_VERTS          (map_cur.n_col_verts)
 #define col_tris           (map_cur.ctris)
 #define COL_TRIS           (map_cur.n_col_tris)
-#define world_pvs          (map_cur.pvs)          // unique rows, PVS_WORDS each
+#define world_pvs          (map_cur.pvs)          // raw unique rows or the word dictionary
 #define world_pvs_index    (map_cur.pvs_index)    // row per view cell
 #define PVS_X0             (map_cur.pvs_x0)
 #define PVS_Z0             (map_cur.pvs_z0)

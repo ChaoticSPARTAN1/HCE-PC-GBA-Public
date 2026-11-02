@@ -89,7 +89,7 @@ def contact_sheet():
              ('menu/main_anim_00.png', 1), ('menu/main_anim_08.png', 1),
              ('menu/map_battle_creek.png', 2), ('menu/font8.png', 2), ('hud/hud.png', 3),
              ('sprites/pickups.png', 2), ('sprites/powerups.png', 3), ('sprites/powerups_glow.png', 2),
-             ('sprites/effects.png', 3), ('sprites/effects2.png', 3), ('sprites/soldier.png', 1)]
+             ('sprites/effects.png', 3), ('sprites/effects2.png', 3)]
     for asset, _ in WEAPONS:
         items.append(('sprites/soldier_%s.png' % asset, 1))
     for asset, _ in WEAPONS:
@@ -103,6 +103,13 @@ def contact_sheet():
         im, baked = load(rel)
         if im is None:
             continue
+        if rel.startswith('sprites/soldier_'):
+            # Representative source cycles, without making a 3,072px-tall
+            # contact sheet for every weapon.
+            summary = Image.new('RGBA', (6 * 96, 96), (0,0,0,0))
+            for column,row in enumerate((0,5,11,16,20,29)):
+                summary.paste(im.crop((7*96,row*96,8*96,(row+1)*96)),(column*96,0))
+            im = summary
         tiles.append((rel + ('' if baked else '  [art/ fallback]'), scale(im, k)))
     strip = world_strip()
     if strip:

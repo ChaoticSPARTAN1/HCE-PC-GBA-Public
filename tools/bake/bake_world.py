@@ -26,13 +26,14 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from PIL import Image  # noqa: E402
+from PIL import Image, ImageStat  # noqa: E402
 
 import halo, pixel, materials, raster  # noqa: E402
 from common import out_path, write_json, Timer  # noqa: E402
 import bake_pickups  # noqa: E402
 
 MAX_TEX = 64
+NATIVE_DETAIL = True  # fine primary/secondary layers sampled near the camera by the GBA
 DETAIL_FOLD = 4.0      # max repeats of a primary/secondary detail across the baked texture
 MICRO_FOLD = 8.0       # max repeats of the micro detail across the baked texture
 FUNCTIONS = {0: 'double biased multiply', 1: 'multiply', 2: 'double biased add'}
@@ -117,6 +118,19 @@ def bake_senv(cache, tag):
     ps_eff, ss_eff, ms_eff = fold(ps or 1.0, DETAIL_FOLD), fold(ss or 1.0, DETAIL_FOLD), fold(ms or 1.0, MICRO_FOLD)
     sp = sampler(cache, prim, ps_eff, size) if prim else None
     ssamp = sampler(cache, sec, ss_eff, size) if sec else None
+    native = bool(NATIVE_DETAIL and base and (prim or sec) and dfn in (0,1)
+                  and all(not tag or 0 < scale <= 4095 and abs(scale-round(scale)) < .00001
+                          for tag,scale in ((prim,ps or 1.0),(sec,ss or 1.0))))
+    if native:
+        # The far bake contains the actual detail-map mean. Sampling the
+        # normalized source texture nearby restores detail without applying
+        # the old, artificially low-frequency composite a second time.
+        if prim:
+            mean=tuple(ImageStat.Stat(cache.image(prim,0).convert('RGB')).mean)+(255,)
+            sp=lambda u,v,color=mean:color
+        if sec:
+            mean=tuple(ImageStat.Stat(cache.image(sec,0).convert('RGB')).mean)+(255,)
+            ssamp=lambda u,v,color=mean:color
     mp = sampler(cache, micro, ms_eff, size) if micro else None
     alpha_test = bool(flags & 1)
     out = Image.new('RGBA', size, (0, 0, 0, 0))
@@ -151,6 +165,11 @@ def bake_senv(cache, tag):
                             secondary=sec.name if sec else None, secondary_scale=ss, secondary_scale_baked=ss_eff,
                             micro=micro.name if micro else None, micro_function=FUNCTIONS.get(mfn, mfn), micro_scale=ms, micro_scale_baked=ms_eff,
                             self_illumination_map=illum_map.name if illum_map else None))
+    if native:
+        info['near_detail']=dict(primary=prim.name if prim else None,secondary=sec.name if sec else None,
+            primary_scale=int(round(ps or 1)),secondary_scale=int(round(ss or 1)),function=dfn,kind=kind,
+            base=base.name,far='source primary/secondary texture means',
+            near='source detail UV scales; normalized luminance in the GBA palette')
     return out, info
 
 

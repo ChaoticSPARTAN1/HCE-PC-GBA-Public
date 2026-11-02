@@ -14,7 +14,8 @@ manifest 'note' says how. Missing events are listed with the reason.
 Caches: 'beavercreek' and 'ui' are the owned Xbox caches; 'dangercanyon' is the
 user's Invader-normalized v5 copy of that PC map (sources.PC_V5_MAPS), which
 carries the fuel rod gun tags with their sample data internal (the retail v7
-PC maps keep samples in sounds.map, which is not staged).
+PC maps keep samples in sounds.map). 'pc:dangercanyon' reads the actual retail
+PC flamethrower sounds, whose firing loop differs from the unused Xbox stub.
 """
 BC, UI, DC = 'beavercreek', 'ui', 'dangercanyon'
 
@@ -61,7 +62,7 @@ EVENTS = [
     ('reload_needler', BC, W + 'weapon_anims\\needle_reload', 0, 'reload', None, 'fp animation graph reload sound (2.32 s source, cut)'),
     ('reload_shotgun', BC, W + 'weapon_anims\\shotgun_reload2_1', 0, 'reload', 0.5, 'fp animation graph "reload-empty" slots 7/8: one shell inserted (0.46 s, complete)'),
     ('pump_shotgun', BC, W + 'weapon_anims\\shotgun_reload4', 0, 'foley', 0.7, 'fp animation graph "exit-empty" slot 24: pump after reloading (1.44 s source, cut); "exit-full" is shotgun_reload3'),
-    ('reload_flamethrower', BC, W + 'weapon_anims\\flamethrower_reload', 0, 'reload', None, 'fp animation graph reload-empty slots 7/8 (3.94 s source, cut)'),
+    ('reload_flamethrower', 'pc:dangercanyon', W + 'weapon_anims\\flamethrower_reload', 0, 'reload', None, 'PC fp animation graph reload-empty slots 7/8'),
 
     ('empty', BC, W + 'pistol\\dryfire', 0, 'foley', 0.3, 'weap pistol trigger 0 empty effect'),
     ('overheat', BC, W + 'plasma rifle\\overheat', 0, 'foley', 0.6, 'weap plasma rifle overheated / trigger-while-overheated vent'),
@@ -75,10 +76,10 @@ EVENTS = [
     ('plasma_pistol_charge', BC, W + 'plasma rifle\\charge', 0, 'foley', None,
      'weap plasma pistol attachment lsnd plasma rifle\\charging: loop track = plasma rifle\\charge (2.6 s hum; start track plasma rifle\\startcharge not baked). Seamless 0.7 s loop cut from 0.6 s in, 40 ms crossfade; loop the whole file',
      {'loop': dict(offset=0.6, seconds=0.7, crossfade=0.04)}),
-    ('flame_start', BC, W + 'flamethrower\\light', 0, 'foley', 0.6, 'weap flamethrower attachment lsnd flamethrower\\light_ft start track (pilot ignition, 2.98 s source, cut)'),
-    ('flame_loop', BC, W + 'flamethrower\\fire', 0, 'fire', None,
-     'weap flamethrower attachment lsnd flamethrower\\fire_ft loop track (4.99 s jet). Seamless 0.6 s loop cut from 1.0 s in, 50 ms crossfade; loop the whole file',
-     {'loop': dict(offset=1.0, seconds=0.6, crossfade=0.05)}),
+    ('flame_start', 'pc:dangercanyon', W + 'flamethrower\\light', 0, 'foley', 0.6, 'PC weap flamethrower attachment lsnd flamethrower\\light_ft start track (pilot ignition)'),
+    ('flame_loop', 'pc:dangercanyon', W + 'flamethrower\\fire', 0, 'fire', None,
+     'PC weap flamethrower attachment lsnd flamethrower\\fire_ft loop track (9.98 s source), complete native loop; no invented start/end cue',
+     {'native_loop': True}),
 
     ('frag_throw', BC, W + 'frag grenade\\throwgren', 0, 'foley', 0.4, 'globals grenade 0 throwing effect'),
     ('frag_bounce', BC, W + 'frag grenade\\bouncedirt', 0, 'impact', 0.4, 'proj frag grenade material response 0 (dirt) default effect'),
@@ -102,7 +103,7 @@ EVENTS = [
      'lsnd sound\\sfx\\ui\\shield_low loop track (3.62 s steady warning hum, source peak -14.5 dBFS). One autocorrelation period (0.5043 s) cut from 0.6 s in, 30 ms crossfade; loop the whole file',
      {'loop': dict(offset=0.6, seconds=0.5043, crossfade=0.03)}),
     ('hit_flesh', BC, I + 'impacts\\fleshhit', 0, 'impact', 0.3, 'proj bullet material response 11 (flesh) default effect'),
-    # (no player death voice line: the player is an original soldier; the game plays a PSG cue)
+    ('death', BC, '', 0, 'feedback', None, 'Resolved from multiplayer unit dialogue by bindings.resolve'),
 
     ('pickup_weapon', BC, W + 'weapon_pickup_ammo\\ar_ammo', 0, 'ui', None, 'weap assault rifle "pickup sound" field (CE has no separate weapon-pickup cue)'),
     ('pickup_ammo', BC, W + 'weapon_pickup_ammo\\pistol_ammo', 0, 'ui', None, 'eqip pistol ammo "pickup sound"'),

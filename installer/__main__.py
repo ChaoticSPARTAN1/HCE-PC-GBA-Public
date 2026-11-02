@@ -22,9 +22,10 @@ from installer import core  # noqa: E402
 
 def apply_args(s, a):
     for key, value in (('xbox_maps', a.xbox_maps), ('pc_v5_maps', a.pc_v5_maps), ('pc_maps', a.pc_maps),
-                       ('pc_hek_tags', a.pc_hek_tags), ('invader_definitions', a.definitions), ('make', a.make)):
+                       ('pc_hek_tags', a.pc_hek_tags), ('pc_campaign_maps',a.pc_campaign_maps),
+                       ('invader_definitions', a.definitions), ('invader_tools',a.invader_tools), ('ffmpeg',a.ffmpeg), ('make', a.make), ('blender',a.blender)):
         if value is not None:
-            s[key] = str(Path(value))
+            s[key] = str(Path(value)) if value else ''
     if a.maps:
         s['maps'] = [n for n, _, _ in core.mapcache.MULTIPLAYER] if a.maps == 'all' else [m.strip() for m in a.maps.split(',') if m.strip()]
     if a.rom_map:
@@ -40,8 +41,6 @@ def apply_args(s, a):
 
 def cli(a):
     s = apply_args(core.load_settings(), a)
-    if a.maps == 'all':
-        s['maps'] = [m for m in s['maps'] if m in core.validate(dict(s, maps=s['maps']))['available']]
     report = core.validate(s)
     for name, m in report['maps'].items():
         line = '  %-15s %-6s %s' % (name, m['origin'], m['status'])
@@ -80,15 +79,18 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog='python -m installer', description='Build the HCE+PC GBA ROM from your own backups.')
     ap.add_argument('--xbox-maps')
     ap.add_argument('--pc-v5-maps')
-    ap.add_argument('--pc-maps', help='retail PC v7 maps folder (optional): fuel rod gun sounds and, from ui.map + '
-                    'bitmaps.map, the six PC map previews')
+    ap.add_argument('--pc-campaign-maps',help='a50.map and shared resources, when separate from the retail PC maps folder')
+    ap.add_argument('--pc-maps', help='retail PC v7 maps and shared resources for multiplayer audio and map previews')
     ap.add_argument('--pc-hek-tags', help='extracted PC HEK tags folder (optional fallback for the six PC map previews)')
     ap.add_argument('--definitions', help='Invader tag definition folder')
+    ap.add_argument('--invader-tools',help='folder containing Invader executables for automatic retail PC conversion')
+    ap.add_argument('--ffmpeg',help='FFmpeg executable for retail PC converter audio')
     ap.add_argument('--make', help='MSYS make.exe')
+    ap.add_argument('--blender',help='Blender executable for vehicle bakes')
     ap.add_argument('--maps', help='comma list or "all"')
     ap.add_argument('--rom-map')
     ap.add_argument('--skip', help='stages to skip: extract,bake,audio,cook,make')
-    ap.add_argument('--sd-folder', help='opt-in: copy the ROM here (older builds move to "HCE-PC-GBA Backups")')
+    ap.add_argument('--sd-folder', help='opt-in: copy to a new verified filename here; preserve existing builds')
     g = ap.add_mutually_exclusive_group()
     g.add_argument('--validate', action='store_true')
     g.add_argument('--plan', action='store_true', help='print the commands without running them')

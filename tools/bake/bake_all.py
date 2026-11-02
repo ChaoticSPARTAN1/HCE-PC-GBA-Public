@@ -1,11 +1,12 @@
 """Regenerate every baked asset into assets-local/baked/ and check it.
 
     python -B tools/bake/bake_all.py            # everything
-    python -B tools/bake/bake_all.py hud menu   # a subset: viewmodels soldier pickups hud menu sky world preview
+    python -B tools/bake/bake_all.py hud menu   # a subset: viewmodels soldier_weapons pickups hud menu sky world preview
 
 Sources: the user's own Xbox caches (ui.map, beavercreek.map) read in place and
 Invader's tag layouts; see sources.py. Nothing retail-derived leaves
-assets-local/ (git-ignored). The world soldier is an original model (soldier.py).
+assets-local/ (git-ignored). Player sheets use the owned multiplayer model and
+weapon-class animation graph; the profile changes only source armor-mask pixels.
 """
 import sys
 import time
@@ -17,7 +18,7 @@ sys.dont_write_bytecode = True
 
 import sources  # noqa: E402
 
-STAGES = ['viewmodels', 'melee', 'soldier', 'soldier_weapons', 'pickups', 'effects2', 'streaks', 'flame', 'powerfx', 'impacts', 'supercombine', 'decals', 'tuning', 'hud', 'font_small', 'menu', 'map_cards', 'sky', 'world', 'water', 'scenery']
+STAGES = ['viewmodels', 'melee', 'soldier_weapons', 'soldier_seated', 'player_palette', 'pickups', 'effects2', 'vehicle_fx', 'streaks', 'flame', 'powerfx', 'impacts', 'supercombine', 'decals', 'tuning', 'hud', 'vehicle_hud', 'font_small', 'menu', 'map_cards', 'sky', 'world', 'water', 'scenery']
 
 
 def main(argv):
@@ -39,14 +40,16 @@ def main(argv):
         print('== melee (first-person melee frames from the fp melee clips)')
         import bake_melee
         bake_melee.main()
-    if 'soldier' in wanted:
-        print('== soldier (original low-poly model, soldier.py)')
-        import bake_soldier
-        print('  ', bake_soldier.main())
     if 'soldier_weapons' in wanted:
-        print('== soldier sheets per weapon (original rig driven by the MP biped clips)')
+        print('== player sheets per weapon (owned MP model and animation clips)')
         import bake_soldier_weapons
         bake_soldier_weapons.main([])
+    if 'soldier_seated' in wanted:
+        import bake_soldier_seated
+        bake_soldier_seated.main()
+    if 'player_palette' in wanted:
+        import player_palette
+        player_palette.main()
     if 'pickups' in wanted:
         print('== pickups / powerups / effects (world models + particle plates)')
         import bake_pickups
@@ -55,6 +58,10 @@ def main(argv):
         print('== effects2 (plasma pistol / fuel rod / flame / pellet effects)')
         import bake_effects2
         bake_effects2.main()
+    if 'vehicle_fx' in wanted:
+        print('== mounted particles (source Ghost flash and Wraith mortar plates)')
+        import bake_vehicle_fx
+        bake_vehicle_fx.main()
     if 'streaks' in wanted:
         print('== streaks (projectile / tracer streak art from the projectile tags)')
         import bake_streaks
@@ -87,6 +94,10 @@ def main(argv):
         print('== hud (unit/weapon/grenade HUD bitmaps)')
         import bake_hud
         bake_hud.main()
+    if 'vehicle_hud' in wanted:
+        print('== vehicle HUD (owned mounted-weapon reticles)')
+        import bake_vehicle_hud
+        bake_vehicle_hud.main()
     if 'font_small' in wanted:
         print('== font_small (original 5 px proportional HUD font)')
         import bake_font_small

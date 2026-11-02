@@ -22,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from PIL import Image  # noqa: E402
 
-import halo, pixel, soldier  # noqa: E402
+import halo, pixel, soldier, player_body  # noqa: E402
 import bake_soldier_weapons as BSW  # noqa: E402
 from common import weapon_cache, out_path, Timer  # noqa: E402
 
@@ -48,17 +48,18 @@ def lowest(parts):
 def main():
     seat_cache = halo.Cache('bloodgulch')          # the MP biped graph with the seat animations
     driver = soldier.Driver(seat_cache)
+    body = player_body.Body(seat_cache)
     weapons = {}
     cells, keys, meta = [], [], []
     with Timer('seated soldier sheet (64 cells)'):
         for label, clip, stem in ROWS:
             world = driver.pose(clip, 0, ground=False)   # origin = the seat marker
-            parts = soldier.build_from_rig(world)
+            parts = body.posed(world)
             if stem:
                 if stem not in weapons:
                     weapons[stem] = BSW.weapon_parts(weapon_cache(stem), stem)
                 wparts, _trigger = weapons[stem]
-                hm = BSW.hand_matrix(world, BSW.GRIP[stem])
+                hm = body.hand_matrix(world)
                 parts += [soldier.transform_part4(p, hm) for p in wparts]
             lift = -lowest(parts)
             parts = [soldier.transform_part4(p, soldier.translate4((0.0, 0.0, lift))) for p in parts]
@@ -77,8 +78,14 @@ def main():
     for i, im in enumerate(quant):
         sheet.paste(im, ((i % COLS) * CELL[0], (i // COLS) * CELL[1]))
     pixel.save(sheet, out_path('sprites/soldier_seated.png'))
+    raw = Image.new('RGBA', sheet.size, (0, 0, 0, 0))
+    for i, (im, km) in enumerate(zip(cells, keys)):
+        keyed = im.copy()
+        keyed.putdata([pixel.TEAM_KEYS[k] + (p[3],) if k and p[3] else p for p,k in zip(im.getdata(),km)])
+        raw.paste(keyed, ((i % COLS) * CELL[0], (i // COLS) * CELL[1]))
+    pixel.save(raw, out_path('preview/source_soldier_seated.png'))
     out_path('sprites/soldier_seated.json').write_text(json.dumps(dict(
-        source='characters\\cyborg\\cyborg (bloodgulch cache) seat clips, frame 0, on the original soldier rig',
+        source=body.receipt(),
         cell=list(CELL), rows=meta), indent=1))
     cols = pixel.opaque_colours(sheet)
     print('soldier_seated.png %dx%d, %d colours, keys %s' % (sheet.size[0], sheet.size[1], len(cols), all(k in cols for k in BSW.KEYS)))

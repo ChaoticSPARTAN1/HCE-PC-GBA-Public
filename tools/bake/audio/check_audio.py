@@ -5,7 +5,9 @@
 Exit status 0 when every check passes; each failure is printed.
 """
 import argparse
+import hashlib
 import json
+import struct
 import sys
 import wave
 from pathlib import Path
@@ -13,10 +15,12 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import events  # noqa: E402
+import bindings
+import xbox_sound as xs
+from bake_audio import BUDGET
 
 ROOT = HERE.parents[2]
 RATE = 13379
-BUDGET = 1400 * 1024
 LOOP_LIMIT = {}                    # loopable cues stay <= 0.8 s
 LOOP_LIMIT_DEFAULT = 0.8
 CHAIN_EDGE_LSB = 2                 # chained ambience: head/tail samples are ramped to (near) zero
@@ -33,6 +37,8 @@ def check(folder):
     if not manifest_path.is_file():
         return ['manifest.json missing']
     manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    if manifest.get('decoder_revision') != xs.DECODER_REVISION:
+        problems.append('stale Xbox ADPCM decoder; rebuild the complete audio set')
     if manifest.get('rate') != RATE or manifest.get('bits') != 8 or manifest.get('channels') != 1:
         problems.append('manifest format is not 13379 Hz / 8-bit / mono')
     entries = manifest.get('events', {})
@@ -43,7 +49,19 @@ def check(folder):
     for name in missing:
         if name in entries:
             problems.append('%s is both baked and listed missing' % name)
+    # Re-resolve required bindings from the owned tags, rather than accepting a
+    # manifest that silently omitted a source cue or changed its provenance.
+    resolved, expected_bindings = bindings.resolve(events.EVENTS)
+    binding_path = folder / 'bindings.json'
+    if not binding_path.is_file() or json.loads(binding_path.read_text()) != expected_bindings:
+        problems.append('source attachment/phase/engine-scale binding receipt differs from owned tags')
+    contracts = {r[0]: r for r in resolved}
+    for name in contracts:
+        if name not in entries:
+            problems.append('%s: required source binding missing' % name)
     total = 0
+    payloads = set()
+    source_tags = {}
     for name, r in entries.items():
         path = folder / r['file']
         if not path.is_file():
@@ -56,7 +74,42 @@ def check(folder):
                 problems.append('%s: alias of %s does not resolve to a baked file' % (name, alias))
             continue       # the file is checked and counted under its own event
         size = path.stat().st_size
-        total += size
+        row = contracts.get(name)
+        if row and (r.get('source_cache'), r.get('source_tag'), r.get('permutation')) != (row[1], row[2], row[3]):
+            problems.append('%s: binding differs from owned tag' % name)
+        try:
+            key = (r['source_cache'], r['source_tag'])
+            if key not in source_tags:
+                source_tags[key] = xs.SoundTag(xs.cache(key[0]), key[1])
+            tag = source_tags[key]
+            raw_source = tag.raw(r['permutation'])
+            if hashlib.sha256(raw_source).hexdigest() != r.get('source_sha256'):
+                problems.append('%s: source hash differs' % name)
+            expected_source = len(raw_source) // (xs.BLOCK * tag.channels) * xs.SAMPLES_PER_BLOCK
+            if r.get('source_samples') != expected_source:
+                problems.append('%s: source sample count differs' % name)
+            required_mix=(row[7] if row and len(row)>7 else {}).get('mix_sources')
+            if required_mix:
+                layers=r.get('source_mix',[])
+                actual=[{field:item.get(field) for field in ('cache','tag','permutation','delay_seconds')} for item in layers]
+                if actual!=required_mix:raise ValueError('simultaneous source-layer contract differs')
+                combined=[0.0]*expected_source
+                for source in layers:
+                    layer=xs.SoundTag(xs.cache(source['cache']),source['tag']);index=source['permutation']
+                    raw=layer.raw(index);samples=xs.fold_mono(layer.decode(index));gain=layer.permutations[index]['gain']
+                    if layer.rate!=tag.rate or len(samples)>len(combined) or source['delay_seconds']:
+                        raise ValueError('source-layer timing/rate differs')
+                    if (hashlib.sha256(raw).hexdigest()!=source.get('source_sha256') or
+                        source.get('source_samples')!=len(samples) or source.get('permutation_gain')!=gain):
+                        raise ValueError('source-layer receipt differs')
+                    for i,value in enumerate(samples):combined[i]+=value*gain
+                digest=hashlib.sha256(b''.join(struct.pack('<i',round(value*32768)) for value in combined)).hexdigest()
+                if digest!=r.get('native_mix_pcm_sha256'):raise ValueError('source-layer PCM sum differs')
+        except (KeyError, ValueError, OSError) as e:
+            problems.append('%s: cannot verify source (%s)' % (name, e))
+            expected_source = None
+        if hashlib.sha256(path.read_bytes()).hexdigest() != r.get('file_sha256'):
+            problems.append('%s: baked file hash differs' % name)
         if r.get('chain'):
             if abs(r.get('head_lsb', 99)) > CHAIN_EDGE_LSB or abs(r.get('tail_lsb', 99)) > CHAIN_EDGE_LSB:
                 problems.append('%s: chain edges not ramped (head %.1f, tail %.1f LSB)' % (name, r.get('head_lsb', 99), r.get('tail_lsb', 99)))
@@ -64,12 +117,12 @@ def check(folder):
                 problems.append('%s: chained permutation was trimmed or cut' % name)
         if r.get('loop'):
             loop_limit = LOOP_LIMIT.get(r.get('loudness_class'), LOOP_LIMIT_DEFAULT)
-            if r['seconds'] > loop_limit + 0.5 / RATE:
+            if not r.get('native_loop') and r['seconds'] > loop_limit + 0.5 / RATE:
                 problems.append('%s: loop %.3f s exceeds %.2f s' % (name, r['seconds'], loop_limit))
             if r.get('loop_start_sample') != 0 or r.get('loop_end_sample') != r['samples']:
                 problems.append('%s: loop points are not the whole file' % name)
             seam, step = r.get('loop_seam_lsb', 999), r.get('loop_mean_step_lsb', 0)
-            if seam > max(8, 2 * step):       # a seam no bigger than the loop's own slope is not a click
+            if not r.get('native_loop') and seam > max(8, 2 * step):
                 problems.append('%s: loop seam step %.1f LSB (mean step %.1f)' % (name, seam, step))
         if size != r['bytes']:
             problems.append('%s: size %d != manifest %d' % (name, size, r['bytes']))
@@ -90,6 +143,16 @@ def check(folder):
                 if frames == 0:
                     problems.append('%s: empty' % name)
                 raw = w.readframes(frames)
+                digest = hashlib.sha256(raw).digest()
+                if digest not in payloads:
+                    payloads.add(digest)
+                    total += size
+                if r.get('preserve_full') and expected_source is not None:
+                    expected_frames = (expected_source * RATE + r['source_rate'] - 1) // r['source_rate']
+                    if frames != expected_frames:
+                        problems.append('%s: full source truncated (%d != %d frames)' % (name, frames, expected_frames))
+                if r.get('preserve_full') and (r.get('cut_at_seconds') or r.get('trimmed_lead_seconds') or r.get('trimmed_tail_seconds')):
+                    problems.append('%s: full source was marked trimmed/cut' % name)
                 if raw and max(raw) == min(raw):
                     problems.append('%s: silent' % name)
         except wave.Error as e:
@@ -99,7 +162,7 @@ def check(folder):
         limit = LIMITS.get(klass)
         if limit is None:
             problems.append('%s: unknown class %r' % (name, klass))
-        elif seconds > limit + 0.5 / RATE:
+        elif not r.get('preserve_full') and seconds > limit + 0.5 / RATE:
             problems.append('%s: %.3f s exceeds %s limit %.2f s' % (name, seconds, klass, limit))
         if r.get('clipped_samples', 0) > 0:
             problems.append('%s: %d clipped samples' % (name, r['clipped_samples']))

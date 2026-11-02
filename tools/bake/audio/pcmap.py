@@ -3,10 +3,10 @@ the Xbox caches do not carry (the fuel rod gun's audio lives only in the PC
 multiplayer maps). Same method surface as halo.Cache so xbox_sound.SoundTag
 works unchanged; tag layouts still come from the Invader definitions.
 
-Retail PC caches are uncompressed: a 2 KB header, then the file with the tag
-data at (tag data offset, size) loading at PC_TAG_BASE. Tag instances are the
-same 32-byte records as Xbox. Sound sample data is inline (retail build; no
-sounds.map), addressed by file offset from each permutation's 'samples' field.
+Retail PC caches are uncompressed. Tag data loads at PC_TAG_BASE. Sound
+permutation sample flag 1 selects external sounds.map resources; clear flags
+select inline cache bytes. Each external range is checked against that
+resource map's type-2 directory before reading it.
 """
 import os
 import re
@@ -97,6 +97,67 @@ class PCCache:
         self.map = _Map(self.path)
         self.by_name = {(t.group_name, t.name): t for t in self.map.tags}
         self._fields = {}
+        self._sound_resources = None
+        self._images = {}
+        self._bitmap_resources = None
+
+    value = halo.Cache.value
+    sprites = halo.Cache.sprites
+
+    def image(self, tag, index=0, target=2048):
+        from types import SimpleNamespace
+        from cc0 import bitmaps
+        import pc_bitmap
+        key = (tag.datum & 0xffffffff, index, target)
+        if key not in self._images:
+            rows = self.block(tag.address + self.fields('Bitmap')['bitmap data'], 'BitmapData', 512)
+            if not 0 <= index < len(rows): raise IndexError('PC bitmap index outside the tag')
+            image = bitmaps.BitmapImage(self.read(rows[index], self.size('BitmapData')))
+            if not (0 < image.width <= 4096 and 0 < image.height <= 4096 and image.depth == 1 and 0 < image.size <= 16 << 20):
+                raise ValueError('Unsupported PC bitmap dimensions/size')
+            if image.flags & pc_bitmap.FLAG_EXTERNAL:
+                path = self.path.parent / 'bitmaps.map'
+                if self._bitmap_resources is None: self._bitmap_resources = pc_bitmap._resources(path)
+                if not any(at <= image.offset and image.offset + image.size <= at + n for at, n, _ in self._bitmap_resources):
+                    raise ValueError('PC bitmap pixels outside the resource directory')
+                with path.open('rb') as stream:
+                    stream.seek(image.offset); pixels = stream.read(image.size)
+            else:
+                pixels = self.map.data[image.offset:image.offset + image.size]
+            if len(pixels) != image.size: raise ValueError('Truncated PC bitmap pixels')
+            image.offset = 0
+            self._images[key] = bitmaps.decode(SimpleNamespace(data=pixels), image, target).convert('RGBA')
+        return self._images[key].copy()
+
+    def read_sound_samples(self, flags, offset, count):
+        if not 0 <= count <= 24 << 20:
+            raise ValueError('PC sample size exceeds supported bounds')
+        if not flags & 1:
+            if not 0 <= offset <= offset + count <= len(self.map.data):
+                raise ValueError('PC sound payload outside the cache')
+            return bytes(self.map.data[offset:offset + count])
+        resource = self.path.parent / 'sounds.map'
+        if self._sound_resources is None:
+            size = resource.stat().st_size
+            with resource.open('rb') as stream:
+                head = stream.read(16)
+                if len(head) != 16: raise ValueError('Truncated sounds.map header')
+                kind, names_at, table_at, n = struct.unpack('<4I', head)
+                if kind != 2 or not 0 < n <= 65536 or table_at + n * 12 > size or names_at >= size:
+                    raise ValueError('Invalid sounds.map resource table')
+                stream.seek(table_at); table = stream.read(n * 12)
+            resources = []
+            for i in range(n):
+                _, length, at = struct.unpack_from('<3I', table, i * 12)
+                if at + length > size: raise ValueError('Sound resource outside sounds.map')
+                resources.append((at, length))
+            self._sound_resources = resources
+        if not any(at <= offset and offset + count <= at + length for at, length in self._sound_resources):
+            raise ValueError('PC sample is not contained in a sounds.map resource')
+        with resource.open('rb') as stream:
+            stream.seek(offset); payload = stream.read(count)
+        if len(payload) != count: raise ValueError('Truncated sounds.map sample')
+        return payload
 
     def read(self, address, size):
         return self.map.read(address, size)

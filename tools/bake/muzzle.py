@@ -163,7 +163,8 @@ def _stamp(dst_px, w, h, im, cx, cy, tint, alpha_blend=False, gain=1.0):
                 dst_px[tx, ty] = (min(255, int(r + fr * k)), min(255, int(g + fg * k)), min(255, int(b + fb * k)), 255)
 
 
-def composite(image, cache, stem, pos, direction, cam, ss, max_px=240, visual=VISUAL_SCALE, min_px=3):
+def composite(image, cache, stem, pos, direction, cam, ss, max_px=240, visual=VISUAL_SCALE, min_px=3,
+              first_person=False, variant=0, marker_matrix=None):
     """Draw the weapon's muzzle flash layers onto `image` (1x) at the projected marker.
 
     pos/direction: 'primary trigger' marker position and its local +x (barrel) in world space.
@@ -171,7 +172,21 @@ def composite(image, cache, stem, pos, direction, cam, ss, max_px=240, visual=VI
     spec = MUZZLE.get(stem)
     if spec is None or pos is None:
         return image
+    if stem=='pistol' and first_person:
+        if marker_matrix is None:raise ValueError('First-person pistol flash requires its full source marker transform')
+        import pistol_flash
+        return pistol_flash.composite(image,cache,marker_matrix,cam,ss,variant)
     d = raster.normalize(direction)
+    if stem in ('assault rifle', 'pistol'):
+        import ar_flash
+        layers = ar_flash.source_layers(cache, first_person, variant, stem=stem)
+    else:
+        layers = spec['layers']
+    if marker_matrix is not None:
+        basis = tuple(tuple(marker_matrix[i][j] for i in range(3)) for j in range(3))
+    else:
+        side = raster.normalize(raster.cross((0.0,0.0,1.0),d))
+        basis = (d,side,raster.normalize(raster.cross(d,side)))
     out = image.copy()
     px = out.load()
     w, h = out.size
@@ -184,8 +199,11 @@ def composite(image, cache, stem, pos, direction, cam, ss, max_px=240, visual=VI
         x, y = cam.project(c)
         return x / ss, y / ss, c[2]
 
-    for layer in spec['layers']:
-        p = tuple(pos[i] + d[i] * layer.get('along', 0.0) for i in range(3))
+    for layer in layers:
+        offset = layer.get('offset',(layer.get('along',0.0),0.0,0.0))
+        p = tuple(pos[i] + sum(basis[j][i]*offset[j] for j in range(3)) for i in range(3))
+        relative = layer.get('direction',(1.0,0.0,0.0))
+        d = raster.normalize(tuple(sum(basis[j][i]*relative[j] for j in range(3)) for i in range(3)))
         pr = proj(p)
         if pr is None:
             continue
@@ -226,30 +244,3 @@ def describe():
     for stem, spec in MUZZLE.items():
         out[stem] = dict(effect=spec['effect'], layers=['%s#%d %s r=%.3f tint=%s' % (l['part'], l['seq'], l['orient'], l['r'], l['tint']) for l in spec['layers']])
     return out
-
-
-def ar_star_variants(cache, pos, direction, cam, ss, screen, count=4):
-    """CE's AR centre-star flash as separate layers, straight from the source: the firing
-    effect's 'flash h ar center' particle (bitmap 'flash h ar fp', first sequence 6, initial
-    sequence count 3 -> the game picks sequence 6, 7 or 8 at random), screen-facing, radius
-    0.05-0.08 (midpoint baked), tint white; the effect flags the particle 'random initial
-    angle', so the four variants are the three source frames at 0 deg plus frame 6 at 90 deg.
-    No mask, recolouring or synthetic shaping."""
-    layers = []
-    c = cam.to_camera(pos)
-    if c[2] <= raster.NEAR:
-        return layers
-    x, y = cam.project(c)
-    cx, cy = x / ss, y / ss
-    focal = cam.focal / ss
-    diameter = int(max(3, min(240, 2 * 0.065 * focal / c[2])))
-    picks = [(6, 0), (7, 0), (8, 0), (6, 90)][:count]
-    for seq, rot in picks:
-        plate = sprite(cache, 'flash h ar center', seq)
-        st = plate.resize((diameter, diameter), Image.Resampling.BOX)
-        if rot:
-            st = st.rotate(rot, expand=False)
-        out = Image.new('RGBA', screen, (0, 0, 0, 0))
-        _stamp(out.load(), screen[0], screen[1], st, cx, cy, (1, 1, 1))
-        layers.append(out)
-    return layers

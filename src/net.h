@@ -4,7 +4,7 @@
 #include "gba.h"
 #include "engine.h"
 
-#define NET_PROTO   6              // bump on any wire-format or sim change that breaks lockstep (6: Build 1 + vehicles)
+#define NET_PROTO   7              // held mounted secondary trigger; simulation corrections
                                    // 2: two command words per tick (analog turn + pitch), profiles, aim settings
                                    // 3: M_MAP; 4: SETTINGS bit 7 = suicide penalty off
                                    // 5: SETTINGS bit 8 = ladders CLASSIC; teleporters, ladders, CE jump/gravity/air control in the sim
@@ -22,7 +22,7 @@ enum { M_HELLO = 1, M_BUILD, M_SETTINGS, M_SEED_HI, M_SEED_LO, M_START, M_LEAVE,
 #define NETP_NAME_BITS 0x07FF
 typedef struct { u8 present, ready, proto, in_lobby, has_build; u16 build; u32 seen;
                  char name[12]; u8 armor, aimcfg; u16 prof_bits; } NetPeer;
-typedef struct { u8 bots, difficulty, score_idx, map, suicide, ladders; VehSettings veh; } NetSettings;   // suicide: 1 = suicide costs a kill; ladders: LADDERS_*
+typedef struct { u8 bots, difficulty, score_idx, map, suicide, ladders; VehSettings veh; u8 pistol_auto; } NetSettings;
 extern NetPeer net_peer[5];
 extern u8 net_start_mask, net_start_delay;
 extern u8 net_aim[5];                      // per link id for the match (assist | auto vertical << 3), agreed in START

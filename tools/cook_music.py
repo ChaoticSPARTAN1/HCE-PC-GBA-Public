@@ -10,6 +10,7 @@ Output is signed 8-bit at 13379 Hz, which is exactly 224 samples per GBA frame.
 Retail-derived; stays in build/ (ignored).
 """
 import argparse
+import hashlib
 import json
 import os
 import struct
@@ -29,6 +30,7 @@ PER_FRAME = 224
 CACHE_PIECES = [(r'sound\music\title1\in', 0), (r'sound\music\title1\loops', 0),
                 (r'sound\music\title1\loops', 1), (r'sound\music\title1\loops', 2)]
 CACHE_GAIN = 0.6          # the SNES extraction's fixed gain, so both sources sound alike
+CACHE_RECEIPTS = []
 
 
 def resample(samples, in_rate=IN_RATE):
@@ -65,6 +67,8 @@ def cache_pieces():
     out = []
     for tag, perm in CACHE_PIECES:
         t = xs.SoundTag(ui, tag)
+        CACHE_RECEIPTS.append(dict(cache='ui',tag=tag,permutation=perm,format='Xbox IMA ADPCM',
+                                  channels=t.channels,rate=t.rate,source_sha256=hashlib.sha256(t.raw(perm)).hexdigest()))
         mono = np.asarray(xs.fold_mono(t.decode(perm)), dtype=np.float64)
         # windowed-sinc low-pass at 6 kHz before the linear resampler (anti-alias)
         taps = 127
@@ -113,6 +117,12 @@ def main(argv=None):
     h.append('static const unsigned int music_piece_start[%d] = {%s};' % (len(PIECES), ','.join(str(o) for o, _ in offsets)))
     h.append('static const unsigned int music_piece_len[%d] = {%s};' % (len(PIECES), ','.join(str(n) for _, n in offsets)))
     (OUT / 'music.h').write_text('\n'.join(h) + '\n')
+    report=dict(source=source,bytes=len(blob),seconds=round(len(blob)/OUT_RATE,1),pieces=offsets,
+                file_sha256=hashlib.sha256(blob).hexdigest(),source_receipts=CACHE_RECEIPTS)
+    if source=='cache':
+        import xbox_sound as xs
+        report['decoder_revision']=xs.DECODER_REVISION
+    (OUT/'music_report.json').write_text(json.dumps(report,indent=2)+'\n')
     print(json.dumps(dict(source=source, bytes=len(blob), seconds=round(len(blob) / OUT_RATE, 1), pieces=offsets)))
 
 

@@ -87,6 +87,23 @@ def clip_box(poly, lim):
     return poly
 
 
+def clip_water_bounds(poly, bounds):
+    """Trim only the render-water surface, interpolating every source attribute."""
+    for axis, lower, upper in ((0,bounds[0],bounds[1]),(2,bounds[2],bounds[3])):
+        for sign,edge in ((1,upper),(-1,-lower)):
+            result=[]
+            for i,a in enumerate(poly):
+                b=poly[(i+1)%len(poly)]
+                da,db=edge-sign*a[axis],edge-sign*b[axis]
+                if da>=0:result.append(a)
+                if (da>=0)!=(db>=0):
+                    t=da/(da-db)
+                    result.append(tuple(x+(y-x)*t for x,y in zip(a,b)))
+            poly=result
+            if len(poly)<3:return []
+    return poly
+
+
 def compat_inputs(name, src, true_pickups=False, log=print, max_tris=None, vlight_out=None):
     """Write the input shapes cook_battle_creek reads (render-mesh.bin, collision
     tables, spawns, pickups, material lists) from the neutral package into src/.
@@ -123,7 +140,28 @@ def compat_inputs(name, src, true_pickups=False, log=print, max_tris=None, vligh
         lum = min(1.0, (0.3 * raw_l[i * 3] + 0.59 * raw_l[i * 3 + 1] + 0.11 * raw_l[i * 3 + 2]) / 255.0) if raw_l else -1.0
         out_v.append(p + (v[3], v[5], v[4], v[6], v[7], v[10], v[11], v[12], lum))
     keep, clipped, split = [], 0, 0
+    water_ids={i for i,m in enumerate(mats) if m['group']=='swat'} if name=='deathisland' else set()
+    water_bounds=None;water_trimmed=0;water_kept=0
+    if water_ids:
+        pts=[h2r(*p) for p in play]
+        # Keep a full renderer far distance beyond every source player/item
+        # placement. Coastal water remains visible; distant ocean geometry is
+        # discarded before tessellation/PVS, without touching collision or land.
+        water_bounds=[max(-LIMIT,min(p[0] for p in pts)-56),min(LIMIT,max(p[0] for p in pts)+56),
+                      max(-LIMIT,min(p[2] for p in pts)-56),min(LIMIT,max(p[2] for p in pts)+56)]
     for t in tris:
+        if t[3] in water_ids:
+            original=[out_v[i] for i in t[:3]]
+            poly=clip_water_bounds(original,water_bounds)
+            if poly != original:
+                water_trimmed+=1
+                if len(poly)<3:continue
+                base=len(out_v);out_v.extend(poly)
+                for k in range(1,len(poly)-1):keep.append((base,base+k,base+k+1,t[3]))
+                water_kept+=len(poly)-2
+                split+=1
+                continue
+            water_kept+=1
         if any(abs(c) > LIMIT for i in t[:3] for c in out_v[i][:3]):
             poly = clip_box([out_v[i] for i in t[:3]], LIMIT)    # trim at the range box, attributes interpolated
             if len(poly) < 3:
@@ -195,6 +233,10 @@ def compat_inputs(name, src, true_pickups=False, log=print, max_tris=None, vligh
     range_safe = all(abs(c) <= LIMIT - 1 for p in pb for c in p)
     info = dict(map_offset=off, clipped_render_tris=clipped, split_render_tris=split, collision_vertices_out_of_range=col_out, pickups=len(placements),
                 pickup_scale=scale, range_safe=range_safe)
+    if water_ids:
+        if not water_kept:raise ValueError('Water trim removed all coastal water')
+        info['water_trim']=dict(bounds=water_bounds,margin_units=56,trimmed_source_triangles=water_trimmed,
+                                kept_triangles=water_kept,trim_affects_only_water=True,collision_changed=False)
     if simp:
         info['simplify'] = simp
     if vlight_out:
@@ -231,26 +273,32 @@ def veh_key_groups(name):
     return groups
 
 
-def cook(name, out=None, true_pickups=False, log=print, pvs_cell=None, cluster=None, nav_step=None):
+def cook(name, out=None, true_pickups=False, log=print, pvs_cell=None, cluster=None, nav_step=None, textures_only=False):
     prof = PROFILES.get(name, {})
     pvs_cell = pvs_cell or prof.get('pvs_cell', 1)
     cluster = cluster or prof.get('cluster', 2.0)
     nav_step = nav_step or prof.get('nav_step', 2.5)
     out = Path(out) if out else GEN / 'maps' / name
-    src = GEN / 'maps' / name / 'src'
+    src = out / 'src'
     if not (PACKAGES / name / 'map.json').is_file():
         raise FileNotFoundError('no extracted package for %s; run tools/extract/extract_map.py %s' % (name, name))
     world = bake_map_world.world_dir(name)
     if not (world / 'materials.json').is_file():
         raise FileNotFoundError('no baked world materials for %s (%s); run tools/extract/bake_map_world.py %s' % (name, world, name))
     vlight = []
-    info = compat_inputs(name, src, true_pickups, log, max_tris=prof.get('max_tris'), vlight_out=vlight)
+    if textures_only:
+        if not (src/'render-mesh.bin').is_file() or not (out/'world_data.c').is_file():
+            raise FileNotFoundError('Texture refresh requires an existing full world cook')
+        info = json.loads((out/'world_stats.json').read_text())
+    else:
+        info = compat_inputs(name, src, true_pickups, log, max_tris=prof.get('max_tris'), vlight_out=vlight)
     import cook_battle_creek as cbc
     cbc.SRC = src
     cbc.PICKUPS = src / 'pickups.json'
     cbc.TEX_EWRAM_CAP = None if name == 'beavercreek' else TEX_EWRAM_CAP
     cbc.MAX_EDGE = prof.get('max_edge', 8.0)   # cook-time edge split (affine warp); the renderer splits near tris anyway
     cbc.OUT = out
+    cbc.TEXTURES_ONLY = textures_only
     cbc.BAKED_WORLD = world
     cbc.SKY_PNG = ROOT / 'assets-local' / 'baked' / 'sky' / ('%s_sky.png' % name)
     cbc.SCENERY_MESH = world / 'scenery_mesh.bin'
@@ -272,13 +320,17 @@ def cook(name, out=None, true_pickups=False, log=print, pvs_cell=None, cluster=N
     cbc.CLUSTER, cbc.NAV_STEP = float(cluster), float(nav_step)
     if nav_step != 2.5:
         cbc.NAV_EDGE = nav_step * 1.68
-    cbc.COL_RANGE = LIMIT if info['collision_vertices_out_of_range'] else None   # unreachable far geometry
+    cbc.COL_RANGE = LIMIT if info['collision_vertices_out_of_range'] else None   # preserve clipped in-range source faces
     import pvs_battle_creek
     pvs_battle_creek.CELL = float(pvs_cell)      # view cell (units); the runtime shift comes from world_stats
     cbc.main()
+    if textures_only:
+        return json.loads((out/'texture_refresh.json').read_text())
     stats_path = out / 'world_stats.json'
     stats = json.loads(stats_path.read_text())
     info['collision_tris_dropped'] = cbc.COL_DROPPED
+    if cbc.COL_RANGE_REPORT:
+        info['collision_range_clip'] = cbc.COL_RANGE_REPORT
     stats.update(info, map=name, cooker='tools/cook_map.py', pvs_cell=pvs_cell, cluster=cluster, nav_step=nav_step)
     stats_path.write_text(json.dumps(stats, indent=2))
     return stats
@@ -289,6 +341,7 @@ def main(argv=None):
     ap.add_argument('map')
     ap.add_argument('--out', type=Path, help='output folder (default build/gen/maps/<map>; the Makefile uses build/gen)')
     ap.add_argument('--true-pickup-scale', action='store_true', help='place pickups at their true source positions')
+    ap.add_argument('--textures-only', action='store_true', help='refresh rendering tables; preserve existing geometry, collision, navigation and visibility')
     ap.add_argument('--workers', type=int, help='PVS worker processes (default: all cores, at most 32)')
     ap.add_argument('--pvs-cell', type=int, choices=(1, 2, 4),
                     help='PVS view cell in units (large outdoor maps: 2 or 4; 16x fewer eye samples at 4)')
@@ -302,7 +355,7 @@ def main(argv=None):
     if a.low_priority and sys.platform == 'win32':
         import ctypes
         ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)  # BELOW_NORMAL
-    cook(a.map, a.out, a.true_pickup_scale, pvs_cell=a.pvs_cell, cluster=a.cluster, nav_step=a.nav_step)
+    cook(a.map, a.out, a.true_pickup_scale, pvs_cell=a.pvs_cell, cluster=a.cluster, nav_step=a.nav_step, textures_only=a.textures_only)
     return 0
 
 

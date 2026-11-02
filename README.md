@@ -74,11 +74,14 @@ builds or charge for anything made with this project.
   which you back up yourself. The tools only read your own files, locally, on
   your own computer; nothing is uploaded or shared.
 
-Halo: Combat Evolved © Microsoft Corporation. HCE+PC GBA was created under
-Microsoft's "Game Content Usage Rules" to be built with assets from Halo: Combat
-Evolved that each user supplies from their own legally acquired copies, and it
-is not endorsed by or affiliated with Microsoft.
+Microsoft owns the original game content. Microsoft's
 [Game Content Usage Rules](https://www.xbox.com/en-US/developers/rules)
+restrict reverse engineering used to access game assets. This project does not
+claim permission under those rules. Ownership of a game copy does not establish
+permission to extract, adapt or redistribute its content. Authorization for this
+installer and its derived local builds remains unresolved; publication is on
+hold pending owner review of these legal findings. Qualified legal review is
+recommended. The project is not endorsed by or affiliated with Microsoft.
 <!-- legal-notice:end -->
 
 No game files are distributed with this project. The source-code licence

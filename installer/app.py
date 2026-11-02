@@ -4,6 +4,7 @@ The worker thread runs installer.core.build and posts events to a queue; the Tk
 loop drains it every 80 ms (Tk is only touched from the main thread).
 """
 import threading
+import queue
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -25,15 +26,30 @@ class App:
         self.result = None
         self.page = 0
         root.title('HCE+PC GBA - Build from your own backups')
-        root.geometry('760x620')
-        root.minsize(680, 500)
+        root.geometry('820x720')
+        root.minsize(760, 660)
         style = ttk.Style(root)
-        if 'vista' in style.theme_names():
-            style.theme_use('vista')
+        style.theme_use('clam')
+        navy='#0a182b';panel='#132840';field='#091321';text='#e0edf9';muted='#9eb8d3';accent='#77ccff'
+        root.configure(background=navy)
+        style.configure('.',background=navy,foreground=text,font=('Segoe UI',9))
+        style.configure('TEntry',fieldbackground=field,foreground=text,insertcolor=text)
+        style.configure('TCombobox',fieldbackground=field,foreground=text,arrowcolor=accent)
+        style.map('TCombobox',fieldbackground=[('readonly',field)],foreground=[('readonly',text)])
+        style.configure('TButton',background=panel,foreground=text,padding=(10,5))
+        style.map('TButton',background=[('active','#21466b')],foreground=[('disabled','#6c8298')])
+        style.configure('TCheckbutton',background=navy,foreground=text)
+        style.map('TCheckbutton',background=[('active',panel)],foreground=[('disabled','#6c8298')])
+        style.configure('TNotebook',background=navy)
+        style.configure('TNotebook.Tab',background=panel,foreground=muted,padding=(12,7))
+        style.map('TNotebook.Tab',background=[('selected','#204568')],foreground=[('selected',text)])
+        style.configure('Horizontal.TProgressbar',background=accent,troughcolor=field)
         style.configure('Head.TLabel', font=('Segoe UI', 14, 'bold'))
-        style.configure('Sub.TLabel', foreground='#555')
-        style.configure('Ok.TLabel', foreground='#1a7f37')
-        style.configure('Bad.TLabel', foreground='#b42318')
+        style.configure('Sub.TLabel', foreground=muted)
+        style.configure('Ok.TLabel', foreground='#80dfb5')
+        style.configure('Bad.TLabel', foreground='#ffa598')
+        root.option_add('*TCombobox*Listbox.background',field)
+        root.option_add('*TCombobox*Listbox.foreground',text)
 
         self.crumbs = ttk.Label(root, style='Sub.TLabel')
         self.crumbs.pack(fill='x', padx=PAD, pady=(PAD, 0))
@@ -41,7 +57,7 @@ class App:
         self.body.pack(fill='both', expand=True, padx=PAD, pady=PAD)
         foot = ttk.Frame(root)
         foot.pack(fill='x', padx=PAD, pady=(0, PAD))
-        self.status = ttk.Label(foot, style='Sub.TLabel')
+        self.status = ttk.Label(foot, style='Sub.TLabel',wraplength=420)
         self.status.pack(side='left')
         self.next_btn = ttk.Button(foot, text='Next', command=self.next)
         self.next_btn.pack(side='right')
@@ -51,7 +67,7 @@ class App:
         self.cancel_btn.pack(side='right', padx=(0, 18))
 
         self.vars = {k: tk.StringVar(value=self.s.get(k, '')) for k in
-                     ('xbox_maps', 'pc_v5_maps', 'pc_maps', 'pc_hek_tags', 'invader_definitions', 'make', 'sd_folder', 'rom_map')}
+                     ('xbox_maps', 'pc_v5_maps', 'pc_maps', 'pc_campaign_maps', 'pc_hek_tags', 'invader_definitions', 'invader_tools', 'ffmpeg', 'make', 'blender', 'sd_folder', 'rom_map')}
         self.sd_copy = tk.BooleanVar(value=bool(self.s.get('sd_copy')))
         self.stage_vars = {k: tk.BooleanVar(value=self.s.get('stages', {}).get(k, True)) for k, _ in STAGE_LABELS}
         self.map_vars = {}
@@ -88,7 +104,7 @@ class App:
             if p:
                 self.vars[key].set(str(Path(p)))
         ttk.Button(f, text='Browse...', command=browse).pack(side='left', padx=(6, 0))
-        ttk.Label(parent, text=hint, style='Sub.TLabel', wraplength=700).pack(anchor='w', padx=(170, 0))
+        ttk.Label(parent, text=hint, style='Sub.TLabel', wraplength=530).pack(anchor='w', padx=(170, 0))
 
     # ------------------------------------------------------------ pages
     def show(self):
@@ -101,16 +117,25 @@ class App:
     def page_sources(self):
         self.heading('Your backups', 'Point at the map folders of your own game copies. They are only read, never written. '
                      'Nothing derived from them leaves this computer\'s assets-local/ and build/ folders.')
-        self.folder_row(self.body, 'xbox_maps', 'Xbox maps folder', 'Required: ui.map, beavercreek.map and the other Xbox multiplayer maps (cache v5).')
-        self.folder_row(self.body, 'pc_v5_maps', 'PC maps (v5 copies)', 'Optional: Invader-normalized v5 copies of the six PC maps (also fuel rod / flamethrower art).')
-        self.folder_row(self.body, 'pc_maps', 'PC retail maps (v7)', 'Optional: your retail PC maps folder. Used for the fuel rod gun '
-                        'sounds and, from ui.map + bitmaps.map, the menu previews of the six PC maps.')
-        self.folder_row(self.body, 'invader_definitions', 'Invader definitions', 'Required: invader/src/tag/hek/definition from an Invader source checkout (tag layouts, read only).')
-        self.folder_row(self.body, 'make', 'MSYS make', 'Required to build: C:\\msys64\\usr\\bin\\make.exe (devkitARM must be installed).', file=True)
-        ttk.Label(self.body, text='Advanced', style='Sub.TLabel').pack(anchor='w', pady=(6, 0))
-        self.folder_row(self.body, 'pc_hek_tags', 'PC HEK tags folder (optional fallback)',
+        notebook=ttk.Notebook(self.body);notebook.pack(fill='both',expand=True)
+        games=ttk.Frame(notebook,padding=8);tools=ttk.Frame(notebook,padding=8);conversion=ttk.Frame(notebook,padding=8)
+        notebook.add(games,text='Game files');notebook.add(tools,text='Build tools and optional files')
+        notebook.add(conversion,text='PC conversion tools')
+        self.folder_row(games, 'xbox_maps', 'Xbox maps folder', 'ui.map, beavercreek.map and the other Xbox multiplayer maps (cache v5).')
+        self.folder_row(games, 'pc_v5_maps', 'Prepared PC v5 (optional)', 'Leave empty to derive local converter inputs from your retail PC folder. Prepared copies remain an advanced fallback.')
+        self.folder_row(games, 'pc_maps', 'PC retail files (v7)', 'Your PC install folder or its maps folder, including sounds.map, bitmaps.map and ui.map. Supplies conversion, audio and menu previews.')
+        self.folder_row(games, 'pc_campaign_maps', 'Separate campaign folder', 'Leave empty when a50.map and the shared resources are in the PC folder above. Used for the Wraith source assets and audio.')
+        ttk.Label(games,text='MCC sources: coming later.',style='Sub.TLabel').pack(anchor='w',pady=(12,0))
+        self.folder_row(tools, 'invader_definitions', 'Invader definitions', 'invader/src/tag/hek/definition from an Invader source checkout (tag layouts, read only).')
+        self.folder_row(tools, 'make', 'MSYS make', 'make.exe from MSYS; devkitARM must also be installed.', file=True)
+        self.folder_row(tools, 'blender', 'Blender', 'blender.exe for reproducible vehicle meshes and sprite rendering. The installer leaves open Blender files alone.', file=True)
+        self.folder_row(tools, 'pc_hek_tags', 'PC HEK tags fallback',
                         'Only needed if the PC retail folder lacks ui.map + bitmaps.map: extracted PC HEK tags holding '
                         'ui\\shell\\bitmaps\\mp_map_grafix.bitmap (the six PC map previews).')
+        self.folder_row(conversion,'invader_tools','Invader tools folder','External Invader tools: extract, convert, refactor, bludgeon, edit, sound and build. Required when prepared PC v5 copies are omitted.')
+        self.folder_row(conversion,'ffmpeg','FFmpeg','ffmpeg.exe decodes retail PC converter audio into private intermediate files.',file=True)
+        ttk.Label(conversion,text='Disc/ISO sources: install or extract your owned disc first, then select its maps folder. Direct ISO/XISO reading is not supported yet.',
+                  style='Sub.TLabel',wraplength=530).pack(anchor='w',pady=(12,0))
         self.result_box = ttk.Frame(self.body)
         self.result_box.pack(fill='both', expand=True, pady=(PAD, 0))
         self.status.config(text='Next validates the folders.')
@@ -127,13 +152,13 @@ class App:
             ok = m.get('status') == 'ok'
             v = tk.BooleanVar(value=ok and name in chosen)
             self.map_vars[name] = v
-            cb = ttk.Checkbutton(grid, text='%s  (%s)' % (display, name), variable=v)
+            cb = ttk.Checkbutton(grid, text=display, variable=v, width=19)
             cb.grid(row=i % 10, column=(i // 10) * 2, sticky='w', padx=(0, 8), pady=1)
             if not ok:
                 cb.state(['disabled'])
             preview = 'preview: %s' % m.get('preview', 'missing')
             ttk.Label(grid, text=('ok' if ok else m.get('status', 'missing')) + ' / ' + preview,
-                      style='Ok.TLabel' if ok else 'Bad.TLabel', wraplength=200).grid(row=i % 10, column=(i // 10) * 2 + 1, sticky='w', padx=(0, 24))
+                      style='Ok.TLabel' if ok else 'Bad.TLabel', wraplength=145).grid(row=i % 10, column=(i // 10) * 2 + 1, sticky='w', padx=(0, 16))
         f = ttk.Frame(self.body)
         f.pack(fill='x', pady=PAD)
         ttk.Label(f, text='Default map', width=24).pack(side='left')
@@ -155,8 +180,7 @@ class App:
         ttk.Checkbutton(self.body, text='Copy the finished ROM to an SD card folder (off by default)', variable=self.sd_copy).pack(anchor='w')
         f = ttk.Frame(self.body)
         f.pack(fill='x', padx=(20, 0))
-        self.folder_row(f, 'sd_folder', 'SD folder', 'Older HCE-PC-GBA-*.gba builds there move into "%s" first; '
-                        'the copy is read back and hash-checked.' % core.BACKUP_DIR)
+        self.folder_row(f, 'sd_folder', 'SD folder', 'Each build gets a new filename. Existing files stay in place; the copy is read back and hash-checked.')
         self.status.config(text='Build starts the pipeline.')
 
     def page_build(self):
@@ -166,7 +190,11 @@ class App:
         self.step_labels = {}
         sf = ttk.Frame(self.body)
         sf.pack(fill='x', pady=6)
-        for k, label in STAGE_LABELS + [('sd', 'Copy to SD')]:
+        extra=[('prepare','Prepare retail PC converter inputs')] if self.report and self.report.get('normalization') else []
+        for k, label in extra + STAGE_LABELS + [('sd', 'Copy to SD')]:
+            if k=='prepare':
+                lbl=ttk.Label(sf,text='   '+label,style='Sub.TLabel');lbl.pack(anchor='w');self.step_labels[k]=(lbl,label)
+                continue
             if (k == 'sd' and not self.s.get('sd_copy')) or (k != 'sd' and not self.s['stages'].get(k)):
                 continue
             lbl = ttk.Label(sf, text='   ' + label, style='Sub.TLabel')
@@ -174,7 +202,7 @@ class App:
             self.step_labels[k] = (lbl, label)
         lf = ttk.Frame(self.body)
         lf.pack(fill='both', expand=True)
-        self.log = tk.Text(lf, height=12, wrap='none', font=('Consolas', 9), state='disabled')
+        self.log = tk.Text(lf, height=12, wrap='none', font=('Consolas', 9), state='disabled',background='#091321',foreground='#e0edf9',insertbackground='#e0edf9')
         sb = ttk.Scrollbar(lf, command=self.log.yview)
         self.log.config(yscrollcommand=sb.set)
         sb.pack(side='right', fill='y')
@@ -191,9 +219,9 @@ class App:
             self.heading('Done', 'Your ROM is built.')
             for line in ('ROM: %s' % r['rom'], 'Size: %d bytes' % r['bytes'], 'SHA-256: %s' % r['sha256'],
                          'Time: %d s' % r['seconds']):
-                ttk.Label(self.body, text=line).pack(anchor='w')
+                ttk.Label(self.body, text=line,wraplength=700).pack(anchor='w')
             if r.get('sd'):
-                ttk.Label(self.body, text='Copied to %s (read back OK)' % r['sd']['path'], style='Ok.TLabel').pack(anchor='w', pady=(6, 0))
+                ttk.Label(self.body, text='Copied to %s (read back OK)' % r['sd']['path'], style='Ok.TLabel',wraplength=700).pack(anchor='w', pady=(6, 0))
                 for m in r['sd']['moved']:
                     ttk.Label(self.body, text='Moved older build to %s' % m, style='Sub.TLabel').pack(anchor='w')
             ttk.Button(self.body, text='Open the ROM folder', command=lambda: core.open_folder(r['rom'])).pack(anchor='w', pady=PAD)
@@ -241,7 +269,7 @@ class App:
                         self.next_btn.config(text='Build')
                         self.next_btn.state(['!disabled'])
                     return
-        except Exception:
+        except queue.Empty:
             pass
         self.root.after(80, self.pump)
 
@@ -249,7 +277,7 @@ class App:
     def next(self):
         if self.page == 0:
             self.collect()
-            self.report = core.validate(dict(self.s, sd_copy=False))
+            self.report = core.validate(dict(self.s, sd_copy=False),selection=False)
             later = ('Choose at least one available map.', 'The default map must be one of the chosen maps.')
             blocking = [e for e in self.report['errors'] if e not in later]
             if blocking:

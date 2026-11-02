@@ -27,13 +27,19 @@ u32 rng_peek(void);
 static inline s32 rng_range(s32 n) { return (s32)((rng() >> 8) % (u32)n); }
 
 // ---- input (sampled every VBlank; edges latched until consumed)
-extern u16 key_held, key_hit;
+extern u16 key_held, key_hit, key_chords;
+extern u16 key_start_age, key_select_age; // VBlanks since the latest physical press/release
 void input_frame(void);              // call once per simulation tick
 extern volatile u32 vblank_count;
 
 // ---- video
 #define VIEW_W 120
 #define VIEW_H 80
+#define FB_STRIDE 120
+#define VIEW_MAX_W 120
+#define VIEW_MAX_H 80
+extern int render_width, render_height;
+void render_resize(int mode);         // 120x80 / 108x72 / 96x64; local presentation only
 void video_init_mode4(void);
 void video_init_menu(const u16 *pal);   // 1:1 Mode 4 page for menus; drops any queued match frame
 u16 *video_backbuffer(void);
@@ -49,11 +55,11 @@ void render_world(void);
 // Billboard: world feet position Q8, size Q8, sprite sheet frame.
 typedef struct {
     const u8 *sheet; u16 sheet_w; u8 fw, fh; u8 frame_x, frame_y;
-    s32 x, y, z; s16 w, h; u8 team; u8 bright;
+    s32 x, y, z; s16 w, h; u8 team; u8 bright; // bright bit4: surface centre; frame_x/frame_y/team carry signed Q7 normal XYZ
     u8 refract;                      // 1..4 active camo: the sprite keeps refract-1 of every 4 opaque texels (2x2 ordered
                                      // dither), the rest show the scene refracted and tinted (1 = full camo);
-                                     // 5 overlay: one sprite pixel in 4 (ordered), the rest left to whatever is behind
-    const u8 *rows;                  // optional per-row [first, end) opaque columns of the frame (impostors)
+                                     // 5..7 overlay: one to three pixels in four, the rest remain available to the scene
+    const u8 *rows;                  // impostor spans; bright bit 5: u32 trimmed player row offsets
     u8 zbias;                        // draw-order bias toward the camera, 1/8 units (surface decals beat their own surface)
 } Billboard;
 void render_billboard(const Billboard *b);
@@ -109,8 +115,8 @@ void menu_run(void);                 // returns when a match should start
 void match_run(void);                // returns when match ends
 // Halo PC game-variant vehicle options (vehicle.h VSET_*): red's and blue's vehicle set, the
 // custom counts per team (warthog, ghost, scorpion, rocket warthog, banshee, gun turret), respawn time.
-typedef struct { u8 vset[2]; u8 vcount[2][6]; u8 vresp; } VehSettings;
-typedef struct { u8 bots; u8 difficulty; u8 score_limit; u8 time_limit_min; u8 loadout[2]; u8 map; u8 suicide_penalty; u8 ladders; VehSettings veh; } MatchSetup;   // loadout: starting weapons (game.c W_*, 255 none); suicide_penalty 1: a suicide or fall costs a kill (CE Slayer); veh at offset 9
+typedef struct { u8 vset[2]; u8 vcount[2][6]; u8 vresp; u8 wraith[2]; } VehSettings;
+typedef struct { u8 bots; u8 difficulty; u8 score_limit; u8 time_limit_min; u8 loadout[2]; u8 map; u8 suicide_penalty; u8 ladders; VehSettings veh; u8 pistol_auto; } MatchSetup;
 
 // ---- player profile (profile.c): armour colour, saved in SRAM
 #define ARMOR_COLOURS 18
@@ -126,6 +132,11 @@ typedef struct {
     u8 layout;                          // LAYOUT_*: button layout (local mapping only; the command word is the same)
     u8 suicide_penalty;                 // Quick Battle default: 1 = suicide -1 kill (CE), 0 = off
     u8 ladders;                         // Quick Battle LADDERS: LADDERS_LIFT (default, user design) / LADDERS_CLASSIC (CE)
+    u8 pistol_auto;                     // tag default: held trigger repeats; optional SEMI variant
+    u8 vehicle_detail;                  // local render tier: cinematic / high / medium / sprites
+    u8 ground_detail;                   // local source texture detail; mip-filtered nearby
+    u8 view_scale;                      // quality / balanced / performance world resolution
+    u8 sandbox_radial;                  // solo-only testing: radial pause wedge cycles weapon with source starting ammo
 } PlayerProfile;
 enum { LADDERS_LIFT, LADDERS_CLASSIC };
 enum { LAYOUT_HCE, LAYOUT_CLASSIC, LAYOUTS };

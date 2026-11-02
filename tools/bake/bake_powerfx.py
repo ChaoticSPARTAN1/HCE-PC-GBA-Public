@@ -5,9 +5,9 @@ Source facts (beavercreek.map + the opence/matching decomp snapshots):
 - Overshield has no body shader of its own: the unit keeps its normal 'light shield'
   look; the HUD draws extra meter layers (hud_unit.c: static colour table red /
   green / yellow / violet above the tag's blue meter) and the pickup fires a screen
-  flash (players.c player_over_shield_screen_effect). The in-world "glow" the user
-  sees is the shield-impact/depletion particle family, so the overlay here is an
-  original orange edge glow aligned to the soldier's idle silhouette.
+  flash (players.c player_over_shield_screen_effect). The modifier overlay below
+  samples the owned multiplayer body in its source idle pose. It is still a
+  two-frame billboard approximation, pending the full animated-body shader pass.
 - Shield hit: 'weapons\\<x>\\effects\\impact cyborg shield' -> particles 'shield jackal
   sparks' (+ 'flash c generic'), plates 'shield jackal spark' / 'flash h shield impact'
   / 'shield c generic' (additive, radius 0.10-0.16).
@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from PIL import Image  # noqa: E402
 
 import halo, raster, pixel  # noqa: E402
-import soldier  # noqa: E402
+import soldier, player_body  # noqa: E402
 import bake_soldier_weapons as bsw  # noqa: E402
 from common import out_path, Timer, weapon_cache  # noqa: E402
 
@@ -66,21 +66,6 @@ SOUNDS = dict(
 def bayer(x, y):
     m = ((0, 8, 2, 10), (12, 4, 14, 6), (3, 11, 1, 9), (15, 7, 13, 5))
     return m[y & 3][x & 3] / 16.0
-
-
-def soldier_masks(cache):
-    """Opaque mask per facing of the soldier idle pose (assault rifle class), same framing as the sheets."""
-    driver = soldier.Driver(cache)
-    rows = bsw.Rows(driver, bsw.CLASS['assault rifle'])
-    world = driver.pose(rows.idle, 0)
-    wparts, _ = bsw.weapon_parts(cache, 'assault rifle')
-    hm = bsw.hand_matrix(world, bsw.GRIP['assault rifle'])
-    parts = soldier.build_from_rig(world) + [soldier.transform_part4(p, hm) for p in wparts]
-    masks = []
-    for facing in range(COLS):
-        im, _ = bsw.render_cell(parts, facing, 'idle')
-        masks.append(im)
-    return masks
 
 
 def read_shield_shader(cache):
@@ -172,10 +157,9 @@ def soldier_frames(cache):
     """Supersampled raster Frames (normals, depth, coverage) of the soldier idle pose per facing."""
     driver = soldier.Driver(cache)
     rows = bsw.Rows(driver, bsw.CLASS['assault rifle'])
-    world = driver.pose(rows.idle, 0)
-    wparts, _ = bsw.weapon_parts(cache, 'assault rifle')
-    hm = bsw.hand_matrix(world, bsw.GRIP['assault rifle'])
-    parts = soldier.build_from_rig(world) + [soldier.transform_part4(p, hm) for p in wparts]
+    body=player_body.Body(cache)
+    world = body.grounded(driver.pose(rows.idle, 0))
+    parts = body.posed(world)     # the unit modifier shader does not coat the held weapon
     frames = []
     for facing in range(COLS):
         rot = soldier.rot_z4(-facing * math.pi / 4)
@@ -249,8 +233,6 @@ def radial_cell(tint, radius, phase, size=FX):
 def main():
     cache = weapon_cache('pistol')
     cells = {}
-    with Timer('soldier silhouettes'):
-        masks = soldier_masks(cache)
     sheet_w = CELL[0] * COLS
     sheet_h = CELL[1] * 2 + FX * 3
     sheet = Image.new('RGBA', (sheet_w, sheet_h), (0, 0, 0, 0))
@@ -300,6 +282,8 @@ def main():
     data = dict(image='sprites/powerfx.png', size=list(final.size), colours=len(cols),
                 cells=cells,
                 overlay=dict(cell=list(CELL), facings=8, frames=2, rows=[0, 1],
+                             body_geometry='owned multiplayer model, full source geometry, body only',
+                             limitation='idle pose only; full animation coverage and runtime LUT blend pending',
                              source=dict(tag=shader['tag'],
                                          via="bipd characters" + BS + "cyborg_mp" + BS + "cyborg_mp 'modifier shader' (Object); render_objects.c draws it as _render_model_effect_type_modifier over the whole unit model (rasterizer_xbox_plasma_energy.c)",
                                          intensity_source="B out = biped function 1 ('shield glow source'): one x A in, A in = recent shield damage, map to very early",

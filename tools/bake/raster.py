@@ -225,6 +225,8 @@ def _triangle(a, b, c, pa, pb, pc, W, H, R, G, B, A, Z, NX, NY, NZ, K, E, M, tex
     zbias = 0.995 if (not mat.get('lit', True) and blend is None) else 1.0
     glow_mat = bool(mat.get('glass') or mat.get('glow', False))
     meter = mat.get('meter')
+    team_mask = mat.get('team_mask')
+    team_channel = mat.get('team_channel', 2)
     meter_empty = mat.get('meter_empty')
     mb = mat.get('meter_bands', (64, 128, 192))
     xmin = max(0, int(math.floor(min(ax, bx, cx))))
@@ -343,7 +345,13 @@ def _triangle(a, b, c, pa, pb, pc, W, H, R, G, B, A, Z, NX, NY, NZ, K, E, M, tex
                                     A[idx] = alpha + A[idx] * (1 - alpha)
                                 Z[idx] = z
                                 NX[idx], NY[idx], NZ[idx] = nx, ny, nz
-                                K[idx] = key_id
+                                kid = key_id
+                                if team_mask is not None:
+                                    mask = team_mask.px[(int(v * team_mask.h) % team_mask.h) * team_mask.w + (int(u * team_mask.w) % team_mask.w)][team_channel]
+                                    if mask >= 128:
+                                        lum = (r * 3 + g * 6 + bb) / 10
+                                        kid = 1 if lum >= 210 else 2 if lum >= 125 else 3
+                                K[idx] = kid
                                 E[idx] = e * alpha if alpha < 0.999 else e
                                 M[idx] = 0
                             elif blend in ('add', 'add_sign'):

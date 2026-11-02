@@ -4,12 +4,13 @@
 #include "engine.h"
 
 // VT_WARTHOG_MP: the PC maps' vehicles\warthog\mp_warthog (its own speeds; the Warthog's model).
-// VT_WRAITH: the campaign Wraith (retail PC a50.map), preview only: no MP map places it, and the MP
-// rider's animation graph has no 'wraith-driver' pose, so CE's seat search never seats a player in it.
+// VT_WRAITH: the campaign Wraith (retail PC a50.map), available through custom sandbox settings.
+// Its source driver is hidden; the sandbox allows that seat without inventing an MP rider pose.
 enum { VT_WARTHOG, VT_GHOST, VT_SCORPION, VT_BANSHEE, VT_RWARTHOG, VT_TURRET, VT_WARTHOG_MP, VT_WRAITH, VEH_TYPES };
 #define VT_IS_HOG(t) ((t) == VT_WARTHOG || (t) == VT_WARTHOG_MP)
 #define VEH_MAX   32                 // spawned vehicles per match (the ROM placement tables hold every placement)
 #define VEH_SEATS 5                  // the Scorpion's driver + 4 passengers (unit seats)
+#define VEH_PAIR_WORDS ((VEH_MAX*(VEH_MAX-1)/2+31)/32)
 enum { SEAT_DRIVER, SEAT_GUNNER, SEAT_PASSENGER };   // Warthog order; the Scorpion: driver, then LF, RF, LB, RB
 
 // ---- cooked data (build/gen/vehicle_data.c)
@@ -21,9 +22,15 @@ typedef struct { const s16 *verts; const VehTri *tris; u16 nverts, ntris, nhull,
 // A scenario placement: team (multiplayer_team_index) and multiplayer_spawn_flags
 // (bits 0-3 "<game type> default", 8-11 "<game type> allowed": slayer, ctf, king, oddball).
 typedef struct { s16 x, y, z; u16 yaw; u8 type, team; u16 flags; } VehPlace;
+#define VEH_PLACE_CUSTOM 0x8000      // cooker-derived sandbox pad; never a scenario default
 typedef struct { s16 x, y, z, r; } VehSphere;                // Q8 vehicle-local (collision tag pathfinding spheres)
 extern const VehMesh veh_mesh[VEH_TYPES];
 extern const VehMesh veh_mesh_far[VEH_TYPES];      // distance LOD
+extern const VehMesh veh_mesh_high[VEH_TYPES], veh_mesh_medium[VEH_TYPES];
+#define veh_mesh_high_far veh_mesh_high
+#define veh_mesh_medium_far veh_mesh_medium
+extern const u8 *const veh_atlas_high[][VEH_TYPES], *const veh_atlas_medium[][VEH_TYPES];
+extern const u8 veh_tier_actual[2][VEH_TYPES];
 extern const u8 *const veh_atlas[][VEH_TYPES];      // [map][type]: npages x 4096 texels (map palette), 0 if the map places none
 extern const VehPlace *const veh_places[];
 extern const u8 veh_nplaces[];
@@ -34,6 +41,11 @@ extern const u8 veh_nsph[VEH_TYPES];
 // ---- renderer: one transformed mesh, depth-sorted with the world (render-only)
 typedef struct { const VehMesh *mesh, *far; const u8 *tex; s32 x, y, z; u16 yaw; s16 pitch, roll, turret; } MeshInst;   // Q8 position
 void render_mesh(const MeshInst *m);
+typedef struct { const u8 *pixels; u8 w, h; s16 width8, height8, dx8, dy8; } VehSpriteCell;
+typedef struct { const VehSpriteCell *cells; const u8 *rolls; const u16 *body[2], *turret[2]; u8 pose_bits; } VehSprite;
+extern const VehSprite veh_sprite[VEH_TYPES];
+extern const u8 veh_sprite_remap[][VEH_TYPES][16];
+int render_vehicle_sprite(const MeshInst *m, int type, int map, int prefer, u8 *far_state);
 typedef struct { s32 x, y, z; u16 c[4]; u8 n, valid; } VisCache;   // render-only: the clusters whose spheres hold a point
 int  render_visible8(s32 x, s32 y, s32 z, VisCache *vc);   // 0: every such cluster is outside the camera cell's PVS
 
@@ -90,8 +102,13 @@ enum { SEATED_W_DRIVER, SEATED_W_GUNNER, SEATED_W_PASS_RIFLE, SEATED_W_PASS_PIST
 extern const VehInfo veh_info[VEH_TYPES];
 extern Vehicle veh[VEH_MAX];
 extern int nveh;
+extern u32 veh_pair_clear[VEH_PAIR_WORDS]; // exact proven-negative pair memo; no simulation state
+void veh_pair_forget(int index);          // every hull-pose writer invalidates its pair entries
+int  veh_pair_known_clear(int first,int second); // first < second
+void veh_pair_remember_clear(int first,int second);
 
 int  veh_spawn_allowed(int map, int place, const VehSettings *s, int gametype, u8 placed[2][VEH_TYPES]);
+int  veh_custom_capacity(int map, int side, int type); // safe pads available for the current map
 void veh_init(int map, s32 kill_y8, const VehSettings *s, int gametype);   // spawn the placements the settings allow
 void veh_physics(Vehicle *v);                    // one tick from in_* (also unmanned: coasting, settling)
 void veh_seat_pos(const Vehicle *v, int seat, s32 *x, s32 *y, s32 *z);   // Q12 world

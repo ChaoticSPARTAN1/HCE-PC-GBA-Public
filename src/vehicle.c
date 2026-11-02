@@ -47,11 +47,11 @@ const VehInfo veh_info[VEH_TYPES] = {
     // Wraith (a50.map vehicles\wraith\wraith; blender-vehicles wraith/wraith_tags.json): 'alien scout', maximum
     // forward speed 0.125, speed acceleration 0.002, ground friction 0.2, rider damage fraction 0, collision flags
     // none, 'causes collision damage'. One seat 'wraith-driver' (invisible, driver, gunner, third person camera) at
-    // the 'driver' marker, entry stand-in 'driver enter'. anim_seats 0: the MP rider graph has no wraith-driver pose
-    // (unit_find_nearby_seat), so it is never entered: preview, not drivable. rad/hgt: engine proxy from the mesh
+    // the 'driver' marker, entry stand-in 'driver enter'. The sandbox extension permits this hidden seat
+    // without an MP rider pose: no replacement body animation is drawn. rad/hgt: engine proxy from the mesh
     // bounds (x +-1.51, top 1.18), not CE values.
     {  512,   0,  8,  0,    0,    0,   0,   0,   0,    0,  819, 387, 302, 1, 1, SEAT_DRIVER,  0, VDF_COLLIDES,                  0,
-       { { 0, 138, -3 } }, { { 258, 60, -136 } }, 0x1, 0, 0x0, { -1 }, { 0 }, { { 0 } } },                                                   // wraith
+       { { 0, 138, -3 } }, { { 258, 60, -136 } }, 0x1, 0, 0x1, { -1 }, { 0 }, { { 0 } } },                                                   // wraith
 };
 // Banshee (vehicles\banshee\banshee_mp vehicle block): turn rate 0.13 (attitude gain
 // turn_rate/pi per tick), maximum left turn pi/2 (bank at full side speed), fixed gun
@@ -74,12 +74,75 @@ EWRAM_BSS int nveh;
 EWRAM_BSS static const VehPlace *places;
 EWRAM_BSS static s32 kill_y8;
 
+// Collision geometry is static. Once an empty, motionless hull's complete
+// physics step leaves its inputs unchanged, the same step has the same result.
+// Cache only that exact fixed point; no velocity threshold or timer freezes a
+// moving vehicle. Idle occupied hulls also qualify only with neutral inputs.
+// Pair collisions, input/seating changes, impulses and flips wake it through
+// the normal state checks. Cooldowns and idle return still run in game.c.
+// A high-tag entry instead memoizes one exact Q8 world-slide query; this reuses
+// the same storage while fractional Q12 motion continues normally.
+typedef struct { s32 x,y,z; s16 yaw,pitch,roll; u16 status; } VehicleRest;
+EWRAM_BSS static VehicleRest rest_pose[VEH_MAX];
+EWRAM_BSS static u32 rest_mask;
+EWRAM_BSS volatile u16 dbg_veh_sleep_off; // bit 0: all off; bit 1: legacy empty-only rest, no slide memo
+EWRAM_BSS volatile u32 dbg_veh_sleep[2]; // full-step calls, reused fixed points
+EWRAM_BSS volatile u32 dbg_veh_slide[2]; // world-slide calls, exact reused results
+_Static_assert(VEH_MAX<=32,"rest mask capacity");
+_Static_assert(sizeof(VehicleRest)==20 && VEH_TYPES<=8,"vehicle cache storage and status tag budget");
+
+// A bit records only a completed, non-overlapping source-sphere pair test.
+// Pose writers invalidate the affected row before it can be used again. Pair
+// pushes do so immediately, including before later pairs in the same tick.
+EWRAM_BSS u32 veh_pair_clear[VEH_PAIR_WORDS];
+_Static_assert(VEH_MAX==32 && VEH_PAIR_WORDS==16,"debugger pair-cache invalidation ABI");
+EWRAM_BSS volatile u32 dbg_veh_pairmemo[2]; // full narrow-phase queries, proven-negative reuses
+static unsigned pair_bit(unsigned first,unsigned second) {
+    return first*(2*VEH_MAX-1-first)/2+second-first-1;
+}
+void veh_pair_forget(int index) {
+    for (int other=0;other<VEH_MAX;other++) if (other!=index) {
+        unsigned first=index<other ? index : other, second=index<other ? other : index;
+        unsigned bit=pair_bit(first,second);
+        veh_pair_clear[bit>>5]&=~(1u<<(bit&31));
+    }
+}
+int veh_pair_known_clear(int first,int second) {
+    unsigned bit=pair_bit(first,second);
+    return (veh_pair_clear[bit>>5]>>(bit&31))&1;
+}
+void veh_pair_remember_clear(int first,int second) {
+    unsigned bit=pair_bit(first,second);
+    veh_pair_clear[bit>>5]|=1u<<(bit&31);
+}
+
+static u16 rest_status(const Vehicle *v) {
+    return (v->on_ground!=0)|((u16)v->ground_t<<1)|((u16)v->type<<9)|((v->seat[SEAT_DRIVER]>=0)<<12);
+}
+static void rest_store(VehicleRest *p,const Vehicle *v) {
+    *p=(VehicleRest){v->x,v->y,v->z,(s16)v->yaw,v->pitch,v->roll,rest_status(v)};
+}
+static int rest_matches(const VehicleRest *p,const Vehicle *v) {
+    return p->x==v->x && p->y==v->y && p->z==v->z && (u16)p->yaw==v->yaw &&
+           p->pitch==v->pitch && p->roll==v->roll && p->status==rest_status(v);
+}
+static int rest_candidate(const Vehicle *v) {
+    if ((dbg_veh_sleep_off&1) || !v->alive || v->vx || v->vy || v->vz || v->speed || v->turn || v->upend) return 0;
+    if (dbg_veh_sleep_off&2) {
+        for (int s=0;s<VEH_SEATS;s++) if (v->seat[s]>=0) return 0;
+    } else if (v->seat[SEAT_DRIVER]>=0 && (v->in_fwd || v->in_str || v->in_yaw!=v->yaw || v->in_pitch)) return 0;
+    return 1;
+}
+
 void veh_reset(Vehicle *v) {
+    rest_mask &= ~(1u<<(v-veh));
+    rest_pose[v-veh].status=0;
+    veh_pair_forget(v-veh);
     const VehPlace *p = &places[v->place];
     v->x = p->x << 4; v->y = (p->y + 16) << 4; v->z = p->z << 4;
     v->vx = v->vy = v->vz = 0;
     v->yaw = p->yaw; v->pitch = v->roll = 0; v->turret = 0; v->speed = 0;
-    v->type = p->type; v->alive = 1; v->on_ground = 0;
+    v->alive = 1; v->on_ground = 0;
     v->idle = 0; v->cooldown = 0; v->cooldown2 = 0; v->loaded = 0;
     v->in_fwd = v->in_str = 0; v->in_yaw = p->yaw; v->in_pitch = 0; v->alt = 0;
     v->turn = 0; v->ground_t = 0; v->upend = v->upend_t = 0; v->spin = 0;
@@ -88,11 +151,26 @@ void veh_reset(Vehicle *v) {
 // Placement filter (Halo PC variant vehicle options): the placement's team
 // (multiplayer_team_index) picks the red or blue set. DEFAULT: placements flagged
 // "<game type> default"; a single type: that type's "<game type> allowed" ones;
-// CUSTOM: "allowed" ones up to the count per type and team. Xbox scenarios carry no
-// spawn flags: there every placement counts as default and allowed.
+// CUSTOM uses explicit collision-supported sandbox pads generated by the cooker,
+// including types/maps with no scenario vehicle slot. Original defaults are kept
+// separately; custom-only pads never leak into a normal game.
 int veh_spawn_allowed(int map, int i, const VehSettings *s, int gt, u8 placed[2][VEH_TYPES]) {
     const VehPlace *p = &veh_places[map][i];
     int side = p->team == 1, set = s->vset[side];
+    if (p->flags & VEH_PLACE_CUSTOM) {
+        if (set != VSET_CUSTOM) return 0;
+        int c = vclass(p->type), count = s->wraith[side];
+        if (c != VT_WRAITH) {
+            int k = 0;
+            while (k < VCUSTOM_TYPES && vset_type[k] != c) k++;
+            if (k == VCUSTOM_TYPES) return 0;
+            count = s->vcount[side][k];
+        }
+        if (placed[side][c] >= count) return 0;
+        placed[side][c]++;
+        return 1;
+    }
+    if (set == VSET_CUSTOM) return 0;
     int def = 1, allow = 1;
     if (veh_flagged[map]) {
         if (gt > GT_ODDBALL) return 0;               // race: no spawn flag in CE (RESULT2 gaps)
@@ -100,26 +178,30 @@ int veh_spawn_allowed(int map, int i, const VehSettings *s, int gt, u8 placed[2]
     }
     if (set == VSET_DEFAULT) return def;
     if (set == VSET_NONE || !allow) return 0;
-    if (set == VSET_CUSTOM) {
-        int k = 0, c = vclass(p->type);
-        while (k < VCUSTOM_TYPES && vset_type[k] != c) k++;
-        if (k == VCUSTOM_TYPES || placed[side][c] >= s->vcount[side][k]) return 0;
-        placed[side][c]++;
-        return 1;
-    }
     return set < VSET_CUSTOM && vset_type[set - VSET_WARTHOGS] == vclass(p->type);
 }
 
+int veh_custom_capacity(int map, int side, int type) {
+    int count = 0;
+    for (int i = 0; i < veh_nplaces[map]; i++) {
+        const VehPlace *p = &veh_places[map][i];
+        if ((p->flags & VEH_PLACE_CUSTOM) && (p->team == 1) == side && vclass(p->type) == type) count++;
+    }
+    return count;
+}
+
 void veh_init(int map, s32 kill_y, const VehSettings *s, int gt) {
+    for (int i=0;i<VEH_PAIR_WORDS;i++) veh_pair_clear[i]=0;
     places = veh_places[map];
     kill_y8 = kill_y;
     nveh = 0;
     if (!places) return;
     u8 placed[2][VEH_TYPES] = { { 0 } };
     for (int i = 0; i < veh_nplaces[map] && nveh < VEH_MAX; i++) {
+        const VehPlace *p = &places[i];
         if (!veh_spawn_allowed(map, i, s, gt, placed)) continue;
         Vehicle *v = &veh[nveh++];
-        v->place = i; veh_reset(v);
+        v->place = i; v->type = p->type; veh_reset(v);
         for (int k = 0; k < VEH_SEATS; k++) v->seat[k] = -1;
     }
 }
@@ -140,6 +222,25 @@ int veh_idle_tick(Vehicle *v, int empty, s32 respawn_ticks) {
 
 static s16 approach(s32 cur, s32 want, s32 step) {
     return (s16)(cur < want ? (cur + step < want ? cur + step : want) : (cur - step > want ? cur - step : want));
+}
+
+// col_slide reads only static world geometry, position, radius/height and its
+// ceiling-mode input (always zero for vehicles). Its scratch nav_open writes
+// carry no state between collision/path queries. Cache its exact output delta
+// at an identical position/type, without changing motion or floor support.
+static void cached_col_slide(Vehicle *v,V3 *p,const VehInfo *info) {
+    VehicleRest *entry=&rest_pose[v-veh];
+    s32 x=p->x,y=p->y,z=p->z;u16 tag=0x8000|v->type;
+    if (!dbg_veh_sleep_off && entry->status==tag && entry->x==x && entry->y==y && entry->z==z) {
+        p->x+=entry->yaw;p->y+=entry->pitch;p->z+=entry->roll;dbg_veh_slide[1]++;return;
+    }
+    int ground=0;col_slide(p,info->radius8,info->height8,&ground);dbg_veh_slide[0]++;
+    if (!dbg_veh_sleep_off) {
+        s32 dx=p->x-x,dy=p->y-y,dz=p->z-z;
+        if (dx>=-32768 && dx<=32767 && dy>=-32768 && dy<=32767 && dz>=-32768 && dz<=32767)
+            *entry=(VehicleRest){x,y,z,(s16)dx,(s16)dy,(s16)dz,tag};
+        else entry->status=0;
+    }
 }
 
 // Highest floor at or below y (Q8); none: far below.
@@ -283,6 +384,14 @@ void veh_physics(Vehicle *v) {
     if (!v->alive) return;
     const VehInfo *I = &veh_info[v->type];
     if (v->type == VT_TURRET) { v->vx = v->vz = 0; return; }
+    int vi=v-veh, candidate=rest_candidate(v);
+    VehicleRest collision_before={v->x>>4,v->y>>4,v->z>>4,(s16)v->yaw,v->pitch,v->roll,(u16)(v->type|(v->alive<<8))};
+    u32 bit=1u<<vi;
+    if (candidate && (rest_mask&bit) && rest_matches(&rest_pose[vi],v)) { dbg_veh_sleep[1]++; return; }
+    rest_mask &= ~bit;
+    VehicleRest before;
+    if (candidate) rest_store(&before,v);
+    dbg_veh_sleep[0]++;
     int driven = v->seat[SEAT_DRIVER] >= 0;
     s32 fwd = driven ? v->in_fwd : 0, str = driven ? v->in_str : 0;
     s32 sn = fsin(v->yaw), cs = fcos(v->yaw);
@@ -294,12 +403,7 @@ void veh_physics(Vehicle *v) {
     int upending = upend_tick(v);
 
     if (v->type == VT_BANSHEE) banshee_physics(v, I, driven);
-    else if (v->type == VT_WRAITH) {
-        // Preview: never driven (no rider pose), so no throttle; CE's antigrav is powered by the driver's
-        // seat ('driver seat power'), so the empty hull sits down. CE's alien scout control law
-        // (the Ghost's, above) with the Wraith's speeds is the source once it is drivable.
-        v->vx = v->vz = 0;
-    } else if (v->type == VT_GHOST) {
+    else if (v->type == VT_GHOST || v->type == VT_WRAITH) {
         // CE update_alien_scout_physics (OpenCE units/vehicles.c, restated). The driver's seat
         // powers the antigrav (an empty Ghost sits down). While hovering: the local velocity
         // goes toward 'maximum forward speed' x the throttle (forward and strafe, |throttle|
@@ -322,7 +426,11 @@ void veh_physics(Vehicle *v) {
             fs += dfx; ls += dlx;
         }
         v->yaw += v->turn;
-        fs -= fs / 400; ls -= ls / 400;                  // physics 'air friction' 0.0025
+        if (v->type == VT_WRAITH) {       // source physics air friction 0.0075, Q12
+            fs -= (fs * 31) >> 12; ls -= (ls * 31) >> 12;
+        } else {                          // retain the established Ghost friction exactly
+            fs -= fs / 400; ls -= ls / 400;
+        }
         sn = fsin(v->yaw); cs = fcos(v->yaw);
         v->vx = (fs * sn + ls * cs) >> 14; v->vz = (fs * cs - ls * sn) >> 14;
     } else {
@@ -394,8 +502,7 @@ void veh_physics(Vehicle *v) {
         }
     }
     V3 p = { v->x >> 4, v->y >> 4, v->z >> 4 };
-    int g = 0;
-    col_slide(&p, I->radius8, I->height8, &g);
+    cached_col_slide(v,&p,I);
     v->x = (p.x << 4) | (v->x & 15); v->z = (p.z << 4) | (v->z & 15);
     x8 = p.x; y8 = v->y >> 4; z8 = p.z;
     sn = fsin(v->yaw); cs = fcos(v->yaw);
@@ -417,7 +524,7 @@ void veh_physics(Vehicle *v) {
             v->ground_t = touch ? (v->ground_t < 255 ? v->ground_t + 1 : 255) : 0;
             if (!upending) v->pitch = approach(v->pitch, (s16)fatan2((ff > fb - 512 ? ff : fb) - fb, 223), 300);
         } else {
-            s32 rest = driven ? BANSHEE_HOVER8 : 0;          // powered antigrav height, else it sits down
+            s32 rest = driven ? (v->type == VT_WRAITH ? 128 : BANSHEE_HOVER8) : 0; // Wraith powered mass points: 0.5 wu
             v->on_ground = 0;
             if (y8 < f + rest) { v->y = (f + rest) << 4; if (v->vy < 0) v->vy = 0; v->on_ground = 1; }
         }
@@ -426,14 +533,33 @@ void veh_physics(Vehicle *v) {
         // their differences (a stiff suspension: no bounce state to desync).
         // Probes: the tyre / tread contact points of the physics tag's mass points.
         s32 wx = I->wx8, wz = (I->wf8 - I->wb8) / 2, oz8 = (I->wf8 + I->wb8) / 2;
+        // Probe from the contact's height on the tilted hull, not a common
+        // horizontal ceiling. On an ordinary uphill slope the front wheel can
+        // already be above y+0.5; missing it turned a supported wheel into the
+        // "hanging" fallback and pulled the whole hull through the terrain.
+        s32 contact_x = -fsin((u16)v->roll);
+        s32 contact_z = (fcos((u16)v->roll) * fsin((u16)v->pitch)) >> 14;
         s32 h[4];
         for (int k = 0; k < 4; k++) {
             s32 lx = (k & 1) ? wx : -wx, lz = oz8 + ((k & 2) ? wz : -wz);
-            h[k] = floor8(x8 + ((lx * cs + lz * sn) >> 14), y8 + 128, z8 + ((lz * cs - lx * sn) >> 14));
+            s32 contact_y = y8 + ((lx * contact_x + lz * contact_z) >> 14);
+            h[k] = floor8(x8 + ((lx * cs + lz * sn) >> 14), contact_y + 128, z8 + ((lz * cs - lx * sn) >> 14));
             if (h[k] < y8 - 256) h[k] = y8 - 256;             // off an edge: that wheel hangs
         }
         s32 hf = (h[2] + h[3]) >> 1, hb = (h[0] + h[1]) >> 1, hl = (h[0] + h[2]) >> 1, hr = (h[1] + h[3]) >> 1;
         s32 ground = (hf + hb) >> 1;
+        // A crest can support the hull between its four contacts. col_slide
+        // handles walls, deliberately skipping walkable faces, so wheel-only
+        // averaging otherwise lets the underbody intersect those faces. Query
+        // the actual local collision floor; no artificial world-height plane.
+        // Include the start of this movement and the provisional suspension
+        // pose in the search ceiling: gravity must not lower the query below
+        // a face crossed this tick, nor may a wheel lift expose an unchecked
+        // underbody contact at the new pose.
+        s32 support_y = y8 > (oy >> 4) ? y8 : (oy >> 4);
+        if (support_y < ground) support_y = ground;
+        s32 hull_floor = floor8(x8, support_y + 128, z8);
+        if (ground < hull_floor) ground = hull_floor;
         int was = v->on_ground;
         v->on_ground = 0;
         if (v->vy <= 0 && (y8 <= ground + 4 || (was && y8 - ground < 40))) {
@@ -445,11 +571,18 @@ void veh_physics(Vehicle *v) {
         } else if (!upending) { v->pitch = approach(v->pitch, 0, 60); v->roll = approach(v->roll, 0, 60); }
     }
     if ((v->y >> 4) < kill_y8) v->alive = 0;             // fell out of the map: gone (back by the idle return, if any)
+    if (collision_before.x!=(v->x>>4) || collision_before.y!=(v->y>>4) || collision_before.z!=(v->z>>4) ||
+        (u16)collision_before.yaw!=v->yaw || collision_before.pitch!=v->pitch || collision_before.roll!=v->roll ||
+        collision_before.status!=(u16)(v->type|(v->alive<<8))) veh_pair_forget(vi);
+    if (candidate && rest_candidate(v) && rest_matches(&before,v)) {
+        rest_pose[vi]=before;rest_mask|=bit;
+    }
 }
 
 EWRAM_BSS u16 dbg_veh_cull[2];
 EWRAM_BSS u32 dbg_veh_drawn;                   // render-only: vehicles drawn, summed over frames (harness)
 EWRAM_BSS static VisCache veh_vis[VEH_MAX];          // render-only
+EWRAM_BSS static u8 veh_far[VEH_MAX];
 void veh_draw(int map) {
     u16 culled = 0, drawn = 0;
     for (int i = 0; i < nveh; i++) {
@@ -458,7 +591,13 @@ void veh_draw(int map) {
         if (!render_visible8(v->x >> 4, (v->y >> 4) + 64, v->z >> 4, &veh_vis[i])) { culled++; continue; }
         drawn++;
         MeshInst m = { &veh_mesh[v->type], &veh_mesh_far[v->type], veh_atlas[map][v->type], v->x >> 4, v->y >> 4, v->z >> 4, v->yaw, v->pitch, v->roll, v->turret };
-        render_mesh(&m);
+        if (profile.vehicle_detail == 1) {
+            m.mesh = &veh_mesh_high[v->type]; m.far = &veh_mesh_high_far[v->type]; m.tex = veh_atlas_high[map][v->type];
+        } else if (profile.vehicle_detail >= 2) {
+            m.mesh = &veh_mesh_medium[v->type]; m.far = &veh_mesh_medium_far[v->type]; m.tex = veh_atlas_medium[map][v->type];
+        }
+        if (profile.vehicle_detail && veh_tier_actual[profile.vehicle_detail == 1 ? 0 : 1][v->type] == 0) m.far = &veh_mesh_far[v->type];
+        if (!render_vehicle_sprite(&m, v->type, map, profile.vehicle_detail, &veh_far[i])) render_mesh(&m);
     }
     dbg_veh_cull[0] = culled; dbg_veh_cull[1] = drawn;
     dbg_veh_drawn += drawn;
@@ -476,6 +615,8 @@ u32 veh_hash(u32 h) {
         MIX((u16)v->turn | ((u32)(u16)v->speed << 16));
         MIX((u16)v->pitch | ((u32)(u16)v->roll << 16));
         MIX(v->vx); MIX(v->vy); MIX(v->vz);
+        MIX((u16)v->cooldown | ((u32)(u16)v->cooldown2 << 16));
+        MIX(v->loaded | ((u32)v->spin << 8) | ((u32)v->alt << 16));
     }
 #undef MIX
     return h;

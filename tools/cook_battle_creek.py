@@ -52,6 +52,7 @@ SAT_MERGE_DIST = 120     # saturated cut entries closer than this (weighted RGB 
 STREAK_KEYS = 10         # at most this many exact streak colours join the saturated block
 STREAK_KEY_DIST = 2400   # ... when the cut has no entry this close (weighted RGB distance squared)
 TEX_EWRAM_CAP = None    # most BSP textures copied to EWRAM (None = all; tools/cook_map.py sets it)
+TEXTURES_ONLY = False  # refresh rendering data while retaining validated geometry/collision/PVS
 WATER_COLOURS = 12       # palette entries reserved for the textured creek water (unlit, like the sky)
 WATER_MIN_FRACTION = 0.1 # a water texture with fewer water-coloured texels is ignored (flat tint dither)
 # Vehicle key colours (merge-build2 step 2; RESULT3 2b sizing): set per map by tools/cook_map.py as
@@ -252,12 +253,15 @@ def pow2_size(w, h, budget=1024):
 
 
 # ----------------------------------------------------------------- collision
-COL_RANGE = None         # tools/cook_map.py: drop collision tris reaching beyond +-COL_RANGE units (Q8 shorts)
+COL_RANGE = None         # tools/cook_map.py: clip collision faces to representable Q8 bounds
 COL_DROPPED = 0
+COL_RANGE_REPORT = {}
 
 
 def load_collision():
-    global COL_DROPPED
+    global COL_DROPPED, COL_RANGE_REPORT
+    COL_DROPPED = 0
+    COL_RANGE_REPORT = {}
     t = json.loads((SRC / 'collision' / 'tables.json').read_text())
     planes, surfaces, edges, verts = t['planes'], t['surfaces'], t['edges'], t['vertices']
     tris = []
@@ -290,10 +294,11 @@ def load_collision():
             if dot(gn, n) < 0:  # keep winding consistent with the plane normal
                 b, c = c, b
                 gn = (-gn[0], -gn[1], -gn[2])
-            if COL_RANGE is not None and any(abs(q) > COL_RANGE for p in (a, b, c) for q in p):
-                COL_DROPPED += 1
-                continue
             tris.append(dict(p=(a, b, c), n=gn, flags=flags))
+    if COL_RANGE is not None:
+        from collision_geometry import clip_triangles
+        tris, COL_RANGE_REPORT = clip_triangles(tris, COL_RANGE)
+        COL_DROPPED = COL_RANGE_REPORT['wholly_outside_triangles']
     return tris
 
 
@@ -467,7 +472,7 @@ def main():
         raw = vl.read_bytes()
         # lightmap RGB -> luminance; 1.0 = the lightmap's full white
         VLIGHT = [min(1.0, (0.3 * raw[i * 3] + 0.59 * raw[i * 3 + 1] + 0.11 * raw[i * 3 + 2]) / 255.0) for i in range(len(verts))]
-    corners = tessellate(verts, tris)
+    corners = [] if TEXTURES_ONLY else tessellate(verts, tris)
     scen_corners, scen_mats, scen_insts = load_scenery()
     imp_models = sorted({i['model'] for i in scen_insts if i['model'] in SCENERY_NEAR})
 
@@ -588,14 +593,14 @@ def main():
     # --- palette: median cut over texels at several light factors
     samples = []
     for im, ws, hs in tex_images:
-        for r, g, b, a in im.getdata():
+        for count,(r,g,b,a) in im.getcolors(65536):
             for f in (1.0, 0.72, 0.5, 0.32):
-                samples.append((int(r * f), int(g * f), int(b * f)))
+                samples.extend([(int(r * f), int(g * f), int(b * f))]*count)
     for name, im in world_sprites:
-        for r, g, b, a in im.getdata():
+        for count,(r,g,b,a) in im.getcolors(65536):
             if a and (r, g, b) not in cook_art.TEAM_KEYS:
                 for f in (1.0, 0.7, 0.45):
-                    samples.append((int(r * f), int(g * f), int(b * f)))
+                    samples.extend([(int(r * f), int(g * f), int(b * f))]*count)
     for rgb in flat_rgb.values():
         samples += [rgb] * 200
     # Reserved entries: 0 transparent/black, 1..15 sky, 16..31 team ramps (4 teams
@@ -626,7 +631,7 @@ def main():
     sat_px = []
     for name, im in world_sprites + [('streaks', cook_art.streak_swatches())]:
         if name.startswith('soldier_'):
-            im = im.crop((0, 5 * 48, im.width, 6 * 48))     # fire row: muzzle flashes
+            im = im.crop((0, 10 * 96, im.width, 14 * 96))   # source firing cycle
         for r, g, b, a in im.getdata():
             if not a or (r, g, b) in cook_art.TEAM_KEYS:
                 continue
@@ -657,7 +662,12 @@ def main():
             if all(cdist(c, k) > STREAK_KEY_DIST for k in sat_cols + streak_keys) and len(streak_keys) < STREAK_KEYS:
                 streak_keys.append(c)
     sat_cols = sat_cols + streak_keys
+    import fx_palette
+    mounted_profile=fx_palette.source(cook_art.BAKED)
+    sat_cols,mounted_bindings=fx_palette.protect(sat_cols,mounted_profile,
+        keep=range(len(sat_cols)-len(streak_keys),len(sat_cols)))
     sat_slots = list(range(TEX0, TEX0 + len(sat_cols)))
+    protected_fx=fx_palette.certificate(mounted_profile,sat_slots,mounted_bindings)
     reserved += sat_cols
     # Water block right after it: cut from the water texels of every frame,
     # sorted dark -> bright so the crest threshold is one compare.
@@ -761,6 +771,11 @@ def main():
                 t = -1
         mat_rec += [t if t >= 0 else 255, flags, colour, 0]
 
+    if TEXTURES_ONLY:
+        from refresh_world_textures import write_refresh
+        write_refresh(OUT, locals())
+        return
+
     # --- render vertices / triangles (dedupe corners by position)
     vmap = {}
     rverts = []
@@ -831,7 +846,8 @@ def main():
     n_bsp_tris = sum(1 for t in ordered if t[4] == 0)
     tri_words = []
     for ids, m, lv, uv, _, _ in ordered:
-        tri_words += [ids[0], ids[1], ids[2], m | (lv << 8)] + uv
+        if not 0 <= m < 1024:raise ValueError('World material ID exceeds ten bits: '+str(m))
+        tri_words += [ids[0], ids[1], ids[2], m | (lv << 10)] + uv
 
     # --- collision
     ctris = load_collision()
@@ -859,7 +875,7 @@ def main():
                 cvmap[key] = len(cverts); cverts.append(key)
             ids.append(cvmap[key])
         n = [int(round(x * 4096)) for x in t['n']]
-        d = int(round(dot(t['n'], t['p'][0]) * 256))  # Q8
+        d = t.get('plane_d8', int(round(dot(t['n'], t['p'][0]) * 256)))  # source plane Q8
         ctri_words += ids + n + [d & 0xffff, (d >> 16) & 0xffff, t['flags'], 0]
     # Runtime cell lists: exact XZ overlap (separating axes) with a 0.3 pad
     # instead of padded bounding boxes; rays walk cells exactly and the
@@ -983,7 +999,10 @@ def main():
         w.define('WORLD_SKY', 1)
         w.define('WORLD_SKY_W', sky_img.width)
         w.define('WORLD_SKY_H', sky_img.height)
-        w.define('WORLD_SKY_HORIZON', 80)
+        sky_meta = json.loads(SKY_PNG.with_suffix('.json').read_text())
+        if [sky_meta['width'], sky_meta['height']] != list(sky_img.size):
+            raise ValueError('Sky metadata dimensions do not match source panorama')
+        w.define('WORLD_SKY_HORIZON', sky_meta['horizon_row'])
         w.array('unsigned short', 'world_sky', sky_words, 24)
     else:
         w.define('WORLD_SKY', 0)
@@ -1010,13 +1029,14 @@ def main():
         w.define('WORLD_WATER_FRAMES', 0)
     w.array('unsigned short', 'world_tex_info', tex_info, comment='offset, wshift, hshift, pad')
     w.define('WORLD_MATERIALS', len(mats))
+    w.define('WORLD_MATERIAL_BITS', 10)
     w.array('unsigned char', 'world_materials', mat_rec, comment='texture (255 flat), flags 1 flat 2 fullbright 4 alpha, flat colour, pad')
     w.define('WORLD_VERTS', len(rverts))
     w.array('short', 'world_verts', [c for v in rverts for c in v], 12)
     w.define('WORLD_TRIS', len(ordered))
     w.define('WORLD_PLANED_TRIS', n_planed)       # tris from here on are two-sided scenery (no backface test)
     w.define('WORLD_BSP_TRIS', n_bsp_tris)
-    w.array('short', 'world_tris', [x if x < 32768 else x - 65536 for x in tri_words], 10, comment='a,b,c, mat|light<<8, u0,v0,u1,v1,u2,v2 (Q4 texels)')
+    w.array('short', 'world_tris', [x if x < 32768 else x - 65536 for x in tri_words], 10, comment='a,b,c, mat|light<<10, u0,v0,u1,v1,u2,v2 (Q4 texels)')
     w.define('WORLD_CLUSTERS', len(clusters) // 8)
     w.array('short', 'world_clusters', clusters, 8, comment='min xyz, max xyz, first tri, count')
     w.array('unsigned char', 'world_cluster_imp', cluster_imp, comment='foliage impostor owning the cluster (255 none): mesh only while near')
@@ -1117,10 +1137,11 @@ def main():
     w.array('unsigned short', 'nav_start', nav_start)
     w.array('unsigned short', 'nav_list', nav_list)
     (OUT / 'world_palette.json').write_text(json.dumps(palette))
+    (OUT / 'texture_layout.json').write_text(json.dumps([None if t<0 else list(tex_images[t][1:]) for t in mat_tex]))
     # Which entries are unlit sky and where texture colours start (sprite cookers
     # that map into the world palette can skip the sky range).
     (OUT / 'world_palette_meta.json').write_text(json.dumps(dict(sky=sky_slots, tex0=TEX0, saturated=sat_slots, water=water_slots,
-                                                               water_solid=water_solid, texl=TEXL, veh_keys=veh_key_slots)))
+                                                               water_solid=water_solid, texl=TEXL, veh_keys=veh_key_slots,protected_fx=protected_fx)))
     (OUT / 'world_data.c').write_text('#include "world_data.h"\n' + '\n'.join(w.parts) + '\n')
     (OUT / 'world_data.h').write_text('#pragma once\n' + '\n'.join(w.header) + '\n')
     # debug preview of the palette and textures

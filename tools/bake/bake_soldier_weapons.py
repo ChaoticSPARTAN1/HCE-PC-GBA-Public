@@ -1,29 +1,30 @@
-"""Per-weapon world soldier sheets: sprites/soldier_<weapon>.png (256x336).
+"""Per-weapon world player sheets: sprites/soldier_<weapon>.png (768x3072).
 
-8 columns = facings (column 0 faces the camera, +45 degrees clockwise seen from
-above per column) x 7 rows of 32x48 cells: idle, walk1-4, fire, dead. The
-figure is the ORIGINAL soldier (soldier.py) driven by the owned disc's
-multiplayer biped animation channels (stand <class> idle / move-front, missile
-fire-1, landing-dead); it holds the disc's world weapon model in its right hand.
-<= 48 colours per sheet including the exact team keys; lighting is the
-viewmodel rig so world and first-person art match.
+8 facings x 32 rows of padded 96x96 cells. The owned multiplayer model is driven by
+its source animation graph and holds each owned weapon model. Source clip
+samples and armor-mask provenance are recorded beside every sheet.
+The final shared palette has at most 96 colors, including exact armor keys;
+lighting is the viewmodel rig so world and first-person art match.
 
     python -B tools/bake/bake_soldier_weapons.py [weapon ...] [--debug]
 """
 import math
+import json
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from PIL import Image  # noqa: E402
 
-import halo, raster, pixel, soldier  # noqa: E402
+import halo, raster, pixel, soldier, player_body  # noqa: E402
 import bake_viewmodels  # noqa: E402
 import muzzle  # noqa: E402
 from common import WEAPONS, MUZZLE_FLASH, BIPED_CLASS, weapon_cache, out_path, Timer  # noqa: E402
 
-CELL = (32, 48)
-COLS, ROWS = 8, 8   # idle, walk1-4, fire, dead, melee
+CELL = (96, 96)
+COLS, ROWS = 8, 32
+SEQUENCES = [('idle', 2), ('walk', 8), ('fire', 4), ('melee', 4),
+             ('reload', 4), ('air', 2), ('dead', 6), ('crouch', 2)]
 SS = 4
 KEYS = [(255, 0, 255), (192, 0, 192), (128, 0, 128)]
 FOV = math.radians(28)
@@ -65,32 +66,49 @@ class Rows:
         prefix = 'stand' if driver.has_clip('stand %s idle' % cls) else 'zstand'   # PC classes: zstand cannon/flame
         self.idle = '%s %s idle' % (prefix, cls)
         self.move = '%s %s move-front' % (prefix, cls)
-        self.fire_clip = '%s %s fire-1' % (prefix, cls) if driver.has_clip('%s %s fire-1' % (prefix, cls)) else None
+        fire = {'pistol': 'stand pistol hp fire-1', 'assault rifle': 'stand rifle ar fire-1',
+                'rocket launcher': 'stand missile rl fire-1', 'shotgun': 'stand rifle sg fire-1'}
+        self.fire_clip = fire.get(stem)
+        if self.fire_clip and not driver.has_clip_any(self.fire_clip):
+            raise ValueError('Expected source firing clip missing: ' + self.fire_clip)
+        reload = {'pistol': 'stand pistol hp reload-1', 'assault rifle': 'stand rifle ar reload-1',
+                  'sniper rifle': 'stand rifle sr reload-1', 'rocket launcher': 'stand missile rl reload-1',
+                  'needler': 'stand pistol ne reload-1', 'shotgun': 'stand rifle sg reload-1'}
+        self.reload = reload.get(stem)
+        self.air = '%s %s airborne' % (prefix, cls)
+        self.crouch = '%s %s idle' % ('crouch' if prefix == 'stand' else 'zcrouch', cls)
         self.dead = 'stand landing-dead'
         # per-weapon melee clips are type-2 replacement animations over the stance
         self.melee = MELEE_CLIPS.get(stem) if stem else None
         if self.melee and not driver.has_clip_any(self.melee):
             self.melee = None
         self.melee_frame = None
+        self.meta = []
 
     def poses(self):
-        out = [('idle', self.d.pose(self.idle, 0))]
-        n = self.d.clip(self.move).count
-        for i in range(WALK_FRAMES):
-            out.append(('walk%d' % (i + 1), self.d.pose(self.move, (i * n) // WALK_FRAMES)))
-        if self.fire_clip:
-            c = self.d.clip(self.fire_clip)
-            out.append(('fire', self.d.pose(self.fire_clip, min(3, c.count - 1))))
-        else:
-            out.append(('fire', self.d.pose(self.idle, 0, soldier.FIRE_TWEAKS.get(self.cls, soldier.FIRE_TWEAKS['rifle']))))
-        c = self.d.clip(self.dead)
-        out.append(('dead', self.d.pose(self.dead, c.count - 1)))
-        if self.melee:
-            ov = self.d.replacement(self.melee)
-            self.melee_frame = int(ov.count * MELEE_PHASE)
-            out.append(('melee', self.d.pose_replaced(self.idle, 0, self.melee, self.melee_frame)))
-        else:
-            out.append(('melee', self.d.pose(self.idle, 0, soldier.FIRE_TWEAKS.get(self.cls, soldier.FIRE_TWEAKS['rifle']))))
+        out = []
+        clips = dict(idle=self.idle, walk=self.move, fire=self.fire_clip,
+                     melee=self.melee, reload=self.reload, air=self.air,
+                     dead=self.dead, crouch=self.crouch)
+        for state, count in SEQUENCES:
+            name = clips[state]
+            if name and not self.d.has_clip_any(name):
+                raise ValueError('Source animation missing: ' + name)
+            try:
+                clip = self.d.clip(name or self.idle)
+            except ValueError:
+                clip = self.d.replacement(name)
+            loop = state in ('idle', 'walk', 'crouch')
+            samples = [i * clip.count // count if loop else round(i * (clip.count - 1) / (count - 1)) for i in range(count)]
+            self.meta.append(dict(state=state, first=len(out), count=count,
+                                  clip=name, duration=clip.count, frames=samples,
+                                  note=None if name else 'No dedicated body clip; retain source idle pose'))
+            for index in samples:
+                if name and isinstance(clip, halo.Overlay):
+                    world = self.d.pose_replaced(self.idle, 0, name, index, ground=False)
+                else:
+                    world = self.d.pose(name or self.idle, index, ground=False)
+                out.append((state, world))
         return out
 
 
@@ -111,13 +129,21 @@ def render_cell(parts, facing, row, marker=None, flash=None, cache=None, stream=
     if stream is not None:
         stream = [halo.transform_point(rot, p) for p in stream]
     size = (CELL[0] * SS, CELL[1] * SS)
-    if row == 'dead':
-        cam = camera(2.85, (0.0, 0.0, 0.03), math.radians(50), size)
-    else:
-        cam = camera(1.55, (0.0, 0.0, 0.335), PITCH, size)
+    # One camera and scale for every cycle, including death: no pose-dependent
+    # zoom or pitch change which would make the body jump during playback.
+    cam = camera(2.0, (0.0, 0.0, 0.335), PITCH, size)
+    cam.focal *= 64 / 96
+    # Keep an explicit ground anchor and enough padding for raised long guns,
+    # feet and falling poses. Runtime uses this same anchor, not the cell edge.
+    _x, origin_y = cam.project(cam.to_camera((0.0, 0.0, 0.0)))
+    anchor = CELL[1] - (32 if row == 'dead' else 16)
+    cam.cy += anchor * SS - origin_y
     frame, _ = raster.render(parts, cam, RIG, key_lookup=lambda m: m.get('key') or 0)
     raster.glow(frame, radius=6, gain=0.8, spill=0.6, cell=2)
-    im, km = pixel.downsample(frame, SS, threshold=0.5, edge_darken=0.3)
+    im, km = pixel.downsample(frame, SS, threshold=0.5, edge_darken=0.18, key_threshold=0.6)
+    box = im.getchannel('A').getbbox()
+    if box and (box[0] == 0 or box[1] == 0 or box[2] == CELL[0] or box[3] == CELL[1]):
+        raise ValueError('Source body/weapon silhouette clipped: %s %s facing %d %s' % (stem,row,facing,box))
     if flash and stream and cache is not None:
         # flame stream: the source flame plate stamped along the aim line, growing with distance
         for i, p in enumerate(stream):
@@ -143,36 +169,54 @@ def weapon_parts(cache, stem):
     parts = halo.skin_parts(parts, halo.bind_pose(cache, tag))
     markers = cache.markers(tag)
     trigger = next((m['translation'] for m in markers if m['name'] == 'primary trigger'), None)
-    rh = next((m for m in markers if m['name'] == 'right hand'), None)
-    if stem in HOLD_PITCH:
-        # level the barrel: rotate about the weapon's y axis before parenting to the hand
-        a = HOLD_PITCH[stem]
-        c, sn = math.cos(a), math.sin(a)
-        fix = ((c, 0.0, sn, 0.0), (0.0, 1.0, 0.0, 0.0), (-sn, 0.0, c, 0.0), (0, 0, 0, 1))
-        parts = [soldier.transform_part4(p, fix) for p in parts]
-        if trigger:
-            trigger = halo.transform_point(fix, trigger)
-        aim = halo.transform_vector(fix, (1.0, 0.0, 0.0))
-        rh = None
+    # Attachment comes from the animation graph's weapon class, not from the
+    # mere presence of an IK marker on the weapon model.
+    graph = cache.tag('antr', r'characters\cyborg\cyborg')
+    gf = cache.fields('ModelAnimations')
+    sf = cache.fields('ModelAnimationsAnimationGraphUnitSeat')
+    wf = cache.fields('ModelAnimationsAnimationGraphWeapon')
+    tf = cache.fields('ModelAnimationsAnimationGraphWeaponType')
+    weap = cache.tag('weap', 'weapons\\%s\\%s' % (stem, stem))
+    label = cache.string(weap.address + cache.fields('Weapon')['label'])
+    binding = None
+    for seat in cache.block(graph.address + gf['units'], 'ModelAnimationsAnimationGraphUnitSeat', 64):
+        if cache.string(seat + sf['label']) != 'stand': continue
+        for weapon in cache.block(seat + sf['weapons'], 'ModelAnimationsAnimationGraphWeapon', 64):
+            labels = [cache.string(t + tf['label']) for t in cache.block(weapon + wf['weapon types'], 'ModelAnimationsAnimationGraphWeaponType', 64)]
+            if label in labels:
+                binding = dict(label=label, weapon_class=cache.string(weapon + wf['name']),
+                               hand=cache.string(weapon + wf['hand marker']),
+                               grip=cache.string(weapon + wf['grip marker']))
+                break
+    if binding is None or binding['hand'] != 'right hand':
+        raise ValueError('Unsupported source weapon attachment: %s' % binding)
+    rh = next((m for m in markers if m['name'] == binding['grip']), None) if binding['grip'] else None
+    if binding['grip'] and rh is None:
+        raise ValueError('Missing source grip marker: ' + binding['grip'])
     if rh is not None:
         fix = _invert_rigid(halo.orientation(rh['rotation'], rh['translation']))
         parts = [soldier.transform_part4(p, fix) for p in parts]
         if trigger:
             trigger = halo.transform_point(fix, trigger)
         aim = halo.transform_vector(fix, (1.0, 0.0, 0.0))
-    weapon_parts.aim = aim if (rh is not None or stem in HOLD_PITCH) else (1.0, 0.0, 0.0)
+    weapon_parts.aim = aim if rh is not None else (1.0, 0.0, 0.0)
+    weapon_parts.binding = binding
     return parts, trigger
 
 
 def bake_sheet(cache, driver, asset, stem, debug=False):
     wparts, trigger = weapon_parts(cache, stem)
+    body = player_body.Body(weapon_cache('assault rifle'))
     rows_obj = Rows(driver, CLASS[stem], stem)
     rows = rows_obj.poses()
     cells = []
     keys = []
     for row, world in rows:
-        hm = hand_matrix(world, GRIP[stem])
-        parts = soldier.build_from_rig(world) + [soldier.transform_part4(p, hm) for p in wparts]
+        world = body.grounded(world)
+        hm = body.hand_matrix(world)
+        parts = body.posed(world)
+        if row != 'dead':
+            parts += [soldier.transform_part4(p, hm) for p in wparts]
         marker = halo.transform_point(hm, trigger) if trigger else None
         stream = None   # the flame jet is the projectile's effect (engine-drawn), not baked into the sheet
         for facing in range(COLS):
@@ -196,10 +240,21 @@ def bake_sheet(cache, driver, asset, stem, debug=False):
     if debug:
         name = 'preview/debug_soldier_%s.png' % asset
     pixel.save(sheet, out_path(name))
+    # Keep a keyed full-color render for one shared palette across all weapons.
+    # Identical armor pixels then stay identical in the lossless row dictionary.
+    raw = Image.new('RGBA', sheet.size, (0, 0, 0, 0))
+    for i, (im, km) in enumerate(zip(cells, keys)):
+        keyed = im.copy()
+        keyed.putdata([pixel.TEAM_KEYS[k] + (p[3],) if k and p[3] else p for p, k in zip(im.getdata(), km)])
+        raw.paste(keyed, ((i % COLS) * CELL[0], (i // COLS) * CELL[1]))
+    pixel.save(raw, out_path('preview/source_soldier_%s.png' % asset))
+    meta = dict(body.receipt(), file=name, cell=list(CELL), facings=COLS,
+                attachment=weapon_parts.binding, animation_cache=cache.name,
+                rows=rows_obj.meta, keys=KEYS, geometry='owned model, full source geometry')
+    out_path(name.replace('.png', '.json')).write_text(json.dumps(meta, indent=2) + '\n')
     cols = pixel.opaque_colours(sheet)
     return dict(file=name, colours=len(cols), keys=all(k in cols for k in KEYS), size=sheet.size,
-                clips=[rows_obj.idle, rows_obj.move, rows_obj.fire_clip or 'idle + FIRE_TWEAKS', 'stand landing-dead',
-                       ('%s (replacement) frame %d' % (rows_obj.melee, rows_obj.melee_frame)) if rows_obj.melee else 'melee: idle + tweaks'])
+                clips=[r['clip'] for r in rows_obj.meta])
 
 
 def main(argv):
@@ -216,7 +271,7 @@ def main(argv):
         with Timer('soldier sheet ' + asset):
             report[asset] = bake_sheet(cache, drivers[cache.name], asset, stem, debug)
     for asset, r in report.items():
-        ok = r['size'] == (256, 384) and r['colours'] <= 48 and r['keys']
+        ok = r['size'] == (768, 3072) and r['colours'] <= 48 and r['keys']
         print('%s %s %dx%d %d colours keys=%s clips=%s' % ('PASS' if ok else 'FAIL', r['file'], *r['size'], r['colours'], r['keys'], r['clips']))
     return report
 

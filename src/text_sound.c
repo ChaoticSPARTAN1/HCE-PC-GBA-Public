@@ -1,4 +1,4 @@
-// Bitmap text for Mode 4 pages, and PSG sound effects.
+// Bitmap text for Mode 4 pages, and source-derived sample events.
 #include "engine.h"
 #include "art_data.h"
 #include "sfx_data.h"
@@ -45,31 +45,16 @@ void fmt_int(char *out, int v) {
 // ---- sound
 void sound_init(void) {
     REG_SOUNDCNT_X = 0x0080;
-    REG_SOUNDCNT_L = 0xFF77;          // all four PSG channels, both speakers, max volume
-    REG_SOUNDCNT_H = 0x0002;          // PSG at 100%
-    REG_SOUND1CNT_L = 0x0008;
+    REG_SOUNDCNT_L = 0;               // no synthesized substitutes for missing game audio
+    REG_SOUNDCNT_H = 0;
     void audio_init(void);
     audio_init();                     // DirectSound mixer for music and baked effects
 }
 
-static void noise(int vol, int step, int ratio, int shift, int width7) {
-    REG_SOUND4CNT_L = (vol << 12) | (step & 7);
-    REG_SOUND4CNT_H = 0x8000 | (shift << 4) | (width7 ? 8 : 0) | (ratio & 7);
-}
-static void square1(int vol, int step, int freq, int sweep, int duty) {
-    REG_SOUND1CNT_L = sweep;
-    REG_SOUND1CNT_H = (vol << 12) | (step << 8) | (duty << 6);
-    REG_SOUND1CNT_X = 0x8000 | (freq & 0x7FF);
-}
-static void square2(int vol, int step, int freq, int duty) {
-    REG_SOUND2CNT_L = (vol << 12) | (step << 8) | (duty << 6);
-    REG_SOUND2CNT_H = 0x8000 | (freq & 0x7FF);
-}
-
-// Game sound ids -> baked Halo sample events (sfx_data.h); PSG is the fallback
-// when the bake hasn't produced that event.
+// Missing source samples remain silent and are reported by the asset cooker.
 int audio_play(int event, s32 vol, u8 prio);
-static const s8 sample_for[] = {
+int audio_play_owner(int event, s32 vol, u8 prio, u8 owner);
+static const s16 sample_for[] = {
     [SFX_PISTOL] = EV_FIRE_PISTOL, [SFX_RIFLE] = EV_FIRE_ASSAULT_RIFLE, [SFX_SNIPER] = EV_FIRE_SNIPER_RIFLE,
     [SFX_ROCKET] = EV_FIRE_ROCKET_LAUNCHER, [SFX_EXPLODE] = EV_EXPLODE_ROCKET, [SFX_PLASMA] = EV_FIRE_PLASMA_RIFLE,
     [SFX_NEEDLE] = EV_FIRE_NEEDLER, [SFX_HIT] = EV_HIT_FLESH, [SFX_SHIELD] = EV_SHIELD_DOWN,
@@ -83,31 +68,16 @@ void sfx_event(int event, s32 dist_q8, int prio) {
     if (vol > 4) audio_play(event, vol, prio);
 }
 
+void sfx_event_owner(int event, s32 dist_q8, int prio, u8 owner) {
+    s32 vol = 64 - (dist_q8 >> 7);
+    if (vol > 4) audio_play_owner(event, vol, prio, owner);
+}
+
 void sfx(int id, s32 dist_q8) {
-    if (id >= 0 && id < (int)sizeof(sample_for)) {
+    if (id >= 0 && id < (int)(sizeof(sample_for) / sizeof(sample_for[0]))) {
         s32 svol = 64 - (dist_q8 >> 7);
         if (svol <= 4) return;
         int prio = dist_q8 < 256 ? 3 : (id == SFX_EXPLODE ? 2 : 1);
-        if (audio_play(sample_for[id], svol, prio)) return;
-    }
-    int vol = 15 - (dist_q8 >> 9);   // fade with distance (2 units per step)
-    if (vol < 2) return;
-    switch (id) {
-    case SFX_PISTOL:  noise(vol, 1, 1, 3, 0); break;
-    case SFX_RIFLE:   noise(vol > 12 ? 12 : vol, 1, 2, 2, 0); break;
-    case SFX_SNIPER:  noise(vol, 3, 0, 4, 0); break;
-    case SFX_ROCKET:  noise(vol, 4, 3, 6, 0); break;
-    case SFX_EXPLODE: noise(vol, 6, 5, 7, 0); break;
-    case SFX_PLASMA:  square1(vol, 1, 1900, 0x0017, 2); break;
-    case SFX_NEEDLE:  square1(vol > 10 ? 10 : vol, 1, 1980, 0x0013, 1); break;
-    case SFX_HIT:     square2(vol, 1, 1700, 1); break;
-    case SFX_SHIELD:  square1(vol, 2, 1600, 0x001D, 2); break;
-    case SFX_MENU_MOVE: square2(10, 1, 1850, 2); break;
-    case SFX_MENU_OK: square1(12, 2, 1750, 0x0016, 2); break;
-    case SFX_PICKUP:  square2(vol, 2, 1900, 2); break;
-    case SFX_DIE:     square1(vol, 4, 1500, 0x007F, 2); break;
-    case SFX_RELOAD:  noise(vol > 8 ? 8 : vol, 1, 0, 1, 1); break;
-    case SFX_MELEE:   noise(vol, 2, 6, 5, 0); break;
-    case SFX_THROW:   square2(vol > 8 ? 8 : vol, 1, 1500, 0); break;
+        audio_play(sample_for[id], svol, prio);
     }
 }

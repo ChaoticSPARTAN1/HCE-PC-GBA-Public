@@ -12,7 +12,7 @@ from PIL import Image
 TEAM_KEYS = {1: (255, 0, 255), 2: (192, 0, 192), 3: (128, 0, 128)}
 
 
-def downsample(frame, factor, threshold=0.5, edge_darken=0.0, outline=None):
+def downsample(frame, factor, threshold=0.5, edge_darken=0.0, outline=None, key_threshold=0.0):
     """Box-filter a raster Frame by an integer factor into an RGBA image.
 
     Colour is coverage-weighted so edges keep the object's colour. Pixels with
@@ -46,7 +46,7 @@ def downsample(frame, factor, threshold=0.5, edge_darken=0.0, outline=None):
                 g = min(255, max(0, int(round(sg / sa))))
                 b = min(255, max(0, int(round(sb / sa))))
                 px[x, y] = (r, g, b, 255)
-                if kc:
+                if kc and sum(kc.values()) >= sa * key_threshold:
                     keys[y * w + x] = max(kc, key=kc.get)
     if edge_darken > 0 or outline:
         out = treat_edges(out, edge_darken, outline)
@@ -259,6 +259,9 @@ def apply_palette(image, pal, key_map=None):
     src = image.load()
     dst = out.load()
     cache = {}
+    # Reserved armor colors are identifiers, not available weapon/faceplate colors.
+    # An explicit mask must preserve exactly its source coverage after reduction.
+    plain_pal = [c for c in pal if c not in TEAM_KEYS.values()] if key_map is not None else pal
     for y in range(h):
         for x in range(w):
             p = src[x, y]
@@ -270,7 +273,8 @@ def apply_palette(image, pal, key_map=None):
             c = (p[0], p[1], p[2])
             q = cache.get(c)
             if q is None:
-                q = pal[nearest(pal, c)]
+                if not plain_pal:raise ValueError('A masked sprite has no non-armor palette colors')
+                q = plain_pal[nearest(plain_pal, c)]
                 cache[c] = q
             dst[x, y] = q + (255,)
     return out

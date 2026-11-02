@@ -30,6 +30,7 @@ rebuild screenshots (Mode 4 BG2 + 4bpp OBJ) and sample the profiler.
     python tools/mgba_harness.py creditstest  # main menu CREDITS: first page, scroll to the end, back
 """
 import json
+import atexit
 import socket
 import struct
 import subprocess
@@ -44,6 +45,7 @@ ROOT = Path(__file__).resolve().parents[1]
 import os
 # HCE_ROM_DIR: run another build (e.g. a saved baseline) with the same harness.
 _RD = Path(os.environ['HCE_ROM_DIR']) if os.environ.get('HCE_ROM_DIR') else ROOT / 'build'
+GEN = Path(os.environ.get('HCE_GEN_DIR', ROOT / 'build' / 'gen'))
 ROM = _RD / 'hce-pc-gba.gba'
 ELF = _RD / 'hce-pc-gba.elf'
 MGBA = ROOT / 'tools-local' / 'mgba' / 'mGBA-0.10.5-win64' / 'mGBA.exe'   # the SDL build has no working GDB stub
@@ -74,6 +76,7 @@ class Gdb:
         else:
             raise RuntimeError('could not connect to mGBA GDB stub')
         self.s.settimeout(10)
+        self.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.buf = b''
         self.running = False
 
@@ -119,9 +122,10 @@ class Gdb:
         return out
 
     def write(self, addr, data):
-        r = self.cmd(b'M%x,%x:' % (addr, len(data)) + data.hex().encode())
-        if r != b'OK':
-            raise RuntimeError('write failed: %r' % r)
+        for offset in range(0,len(data),512):
+            block=data[offset:offset+512]
+            r=self.cmd(b'M%x,%x:'%(addr+offset,len(block))+block.hex().encode())
+            if r!=b'OK':raise RuntimeError('write failed: %r'%r)
 
 
 SIZES = {(0, 0): (8, 8), (0, 1): (16, 16), (0, 2): (32, 32), (0, 3): (64, 64),
@@ -133,14 +137,14 @@ def bgr(c):
     return ((c & 31) << 3, ((c >> 5) & 31) << 3, ((c >> 10) & 31) << 3)
 
 
-def compose(io, vram, pal, oam, by=0, pd=None):
+def compose(io, vram, pal, oam, by=0, pd=None, pa=0x100):
     dispcnt = struct.unpack_from('<H', io, 0)[0]
     bg2cnt = struct.unpack_from('<H', io, 0xC)[0]
     # BG2 affine registers are write-only. The match view (sprites on) doubles
     # rows; menus (sprites off) are 1:1.
     if pd is None:                       # older ROMs: guess from the sprite layer
         pd = 0x80 if dispcnt & 0x1000 else 0x100
-    pa, pb, pc = 0x100, 0, 0
+    pb, pc = 0, 0
     bx = 0
     if not dispcnt & 0x1000:
         by = 0
@@ -234,12 +238,15 @@ class Session:
         self.sym = symbols()
         args = [str(MGBA), '-g', str(ROM)]
         self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # A setup assertion may happen before the caller receives this Session.
+        # Keep that failed fixture from leaving its emulator on the GDB port.
+        atexit.register(self.close)
         time.sleep(1.0)
         try:
             self.g = Gdb()
             self.g.cmd(b'?')
         except Exception:
-            self.proc.kill()
+            self.close()
             raise
 
     def run(self, seconds):
@@ -271,8 +278,9 @@ class Session:
         pd = None
         if 'dbg_bg2pd' in self.sym:      # the game mirrors the write-only BG2PD here
             pd = struct.unpack('<H', self.g.read(self.sym['dbg_bg2pd'], 2))[0]
-            if pd != 0x80: by = 0
-        img = compose(io, vram, pal, oam, by, pd)
+            if pd >= 0x100: by = 0
+        pa=self.u16('dbg_bg2pa') if 'dbg_bg2pa' in self.sym else 0x100
+        img = compose(io, vram, pal, oam, by, pd, pa)
         path = SHOTS / (name + '.png')
         img.resize((480, 320), Image.NEAREST).save(path)
         return path
@@ -309,11 +317,16 @@ class Session:
         return list(struct.unpack('<%dI' % n, self.g.read(self.sym[name] + offset, 4 * n)))
 
     def close(self):
-        try:
-            self.g.s.close()
-        except OSError:
-            pass
-        self.proc.kill()
+        g = getattr(self, 'g', None)
+        if g is not None:
+            try:
+                g.s.close()
+            except OSError:
+                pass
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait(timeout=5)
+        atexit.unregister(self.close)
 
 
 def bench(s, seconds, tag):
@@ -428,6 +441,117 @@ def yaw_to(cx, cz, tx, tz):
 def set_loadout(s, a, b, bots=1):
     base = s.sym['setup']
     s.g.write(base, bytes([bots])); s.g.write(base + 4, bytes([a, b]))
+
+
+def viewmodeltest():
+    """All ten weapons: actual OBJ VRAM must match its most recently committed
+    ROM frame during idle, firing and melee. Also retain visual review frames."""
+    names = ['pistol', 'assault_rifle', 'sniper_rifle', 'rocket_launcher', 'needler',
+             'plasma_rifle', 'shotgun', 'plasma_pistol', 'fuel_rod', 'flamethrower']
+    s = Session(); results = {}; ok = True
+    def sample(label):
+        nonlocal ok
+        pointer = s.u32s('dbg_vm_last_src', 1)[0]
+        size = s.u16('dbg_vm_last_words') * 4
+        valid = 0x08000000 <= pointer < 0x0A000000 and 0 < size <= 512 * 32
+        equal = valid and s.g.read(pointer, size) == s.g.read(0x06014000, size)
+        unsafe, dropped = s.u16('dbg_vm_unsafe_uploads'), s.u16('dbg_oam_dropped')
+        good = bool(equal and not unsafe and not dropped)
+        results[label] = dict(ok=good, uploaded_bytes=size, unsafe=unsafe, dropped_objects=dropped)
+        ok = ok and good
+        print(label, results[label], flush=True)
+        s.shot('viewmodel-' + label)
+    try:
+        boot_to_menu(s, 'HCE')
+        for weapon, name in enumerate(names):
+            if not start_match(s, map_name='beavercreek', loadout=[weapon, (weapon + 1) % 10], bots=0):
+                raise RuntimeError('Could not start viewmodel test')
+            s.run(0.4); sample(name + '-idle')
+            s.keys(['R'])
+            for i in range(3):
+                s.run(0.15); sample(name + '-fire%d' % i)
+            s.keys([]); s.run(2.0)
+            tick_tap(s, 'B', 2, after=0.1)
+            for i in range(3):
+                s.run(0.1); sample(name + '-melee%d' % i)
+            leave_match(s)
+    finally:
+        s.close()
+    (SHOTS / 'viewmodeltest.json').write_text(json.dumps(results, indent=2))
+    return 0 if ok else 1
+
+
+def loadingtest():
+    """All 19 real loading screens: BIOS VRAM output and palette match ROM."""
+    from gba_lz import decompress
+    s = Session(); out = {}; ok = True
+    try:
+        boot_to_menu(s)
+        maps = [m['map'] for m in json.loads((GEN/'map_pack.json').read_text())['maps']]
+        offsets = s.u32s('loading_map_offsets',len(maps))
+        for index,name in enumerate(maps):
+            s.tap('A',after=0.5)
+            s.g.write(s.sym['setup']+6,bytes([index]));set_loadout(s,1,0,bots=0)
+            s.u16('dbg_loading_hold',1)
+            for attempt in range(8):
+                s.tap('START',hold=0.12,after=0.2)
+                if s.u16('dbg_loading_map') == index+1: break
+            shown = s.u16('dbg_loading_map') == index+1
+            source = s.sym['loading_maps_lz']+offsets[index]
+            raw = decompress(s.g.read(source,45000))
+            dispcnt = struct.unpack('<H',s.g.read(0x04000000,2))[0]
+            page = 0x0600A000 if dispcnt & 16 else 0x06000000
+            actual = s.g.read(page,38400)
+            equal = actual[24*240:140*240] == raw[24*240:140*240]
+            palette = s.g.read(0x05000000,512) == s.g.read(s.sym['loading_map_palettes']+index*512,512)
+            good = shown and equal and palette
+            out[name] = dict(ok=good,shown=shown,pixels=equal,palette=palette)
+            ok &= good
+            s.shot('loading-'+name)
+            print('loading',name,'OK' if good else 'FAIL',flush=True)
+            s.u16('dbg_loading_hold',0);s.run(1.0)
+            leave_match(s)
+    finally: s.close()
+    (SHOTS/'loadingtest.json').write_text(json.dumps(out,indent=2))
+    return 0 if ok else 1
+
+
+def playerarttest():
+    """Review source cycles through the real world renderer for all ten weapons."""
+    names=['pistol','assault_rifle','sniper_rifle','rocket_launcher','needler','plasma_rifle',
+           'shotgun','plasma_pistol','fuel_rod','flamethrower']
+    s=Session();out={};ok=True
+    try:
+        boot_to_menu(s)
+        if not start_match(s,map_name='beavercreek',bots=1): return 1
+        s.u16('dbg_passive',1)
+        cx,cy,cz=15.79,-0.22,14.4
+        place(s,0,cx,cy+0.4,cz,49152)
+        place(s,1,cx-2.5,cy+0.4,cz,16384)
+        s.run(0.8)
+        for weapon,name in enumerate(names):
+            base=s.sym['act']+ACTOR_SIZE
+            s.g.write(base+ACT_OFF['weapon'],bytes([weapon,255]));s.g.write(base+ACT_OFF['cur'],bytes([0]))
+            states={}
+            review=[('idle',0),('walk',5),('fire',11),('melee',16),('reload',20),('air',22),('death',29),('crouch',30)]
+            if 'player_move_anim' in s.sym:
+                review += [(state,32+i*4) for i,state in enumerate(('back','left','right','crouch_front','crouch_back','crouch_left','crouch_right'))]
+            for state,row in review:
+                s.u16('dbg_player_row',row+1)
+                for _ in range(20 if 'dbg_player_rows' in s.sym else 1):
+                    s.run(0.5)
+                    if 'dbg_player_rows' not in s.sym or s.g.read(s.sym['dbg_player_rows']+1,1)[0]==row:break
+                s.shot('player-%s-%s'%(name,state))
+                states[state]=in_match(s) and ('dbg_player_rows' not in s.sym or s.g.read(s.sym['dbg_player_rows']+1,1)[0]==row)
+            out[name]=states;ok &= all(states.values())
+        s.u16('dbg_player_row',1)
+        s.u16('dbg_showcase',1);s.run(0.5);s.shot('pickups-rerendered')
+        st=stack_report(s);ok &= st['region']>=STACK_MIN_REGION and st['free_min']>=STACK_MIN_FREE
+        out['stack']=st
+        print('playerarttest','OK' if ok else 'FAIL',st,flush=True)
+    finally:s.close()
+    (SHOTS/'playerarttest.json').write_text(json.dumps(out,indent=2))
+    return 0 if ok else 1
 
 
 def weapon_shots(s, tag, swap_first=False):
@@ -646,6 +770,15 @@ def layouttest():
         start_quick_battle(s)
         place(s, 0, cx, cy + 0.4, cz, 49152); place(s, 1, cx - 0.45, cy + 1.5, cz, 16384, 3)
         s.run(1.0)
+        # Wait for the fixture to finish its drop. Under host load a wall-clock
+        # second left the bot airborne >0.47 units above the player, outside the
+        # game's melee height test; shooting was then the correct behavior.
+        fields=act_off(s);ground_offset=fields['alive']+2  # consecutive u8 alive/is_bot/on_ground
+        for _ in range(80):
+            grounded=[s.g.read(s.sym['act']+k*fields['size']+ground_offset,1)[0] for k in (0,1)]
+            if all(grounded):break
+            s.run(0.1)
+        if not all(grounded):raise RuntimeError('Layout melee fixture did not land: '+str([actor(s,k) for k in (0,1)]))
 
     try:
         boot_to_menu(s, 'HCE')
@@ -726,7 +859,9 @@ def layouttest():
                 if actor(s, 0)['cur'] != 0: tick_tap(s, 'SELECT', 3, after=0.8)   # back to the AR
                 s.hold(['R'], 0.4); s.run(0.3)
                 m0 = actor(s, 0)['mag']
-                tick_tap(s, 'START', 3, after=4.2)   # AR reload: 102 ticks (tag)
+                # Edge-only tap: three input/render frames can span a scoreboard
+                # hold on slow maps. Hold behavior is checked separately below.
+                tick_tap(s, 'START', 0, after=4.2)   # AR reload: 102 ticks (tag)
                 m1 = actor(s, 0)['mag']
                 check(p + '-start-tap-reload', m1 > m0 and u8('paused') == 0, dict(mag=[m0, m1], paused=u8('paused')))
                 # START hold: scoreboard peek, no reload, no pause
@@ -898,7 +1033,7 @@ def skysweep(step=2048):
         return exp, wrap
 
     try:
-        boot_to_menu(s, 'HCE'); set_loadout(s, 1, 0)
+        boot_to_menu(s, 'HCE'); set_loadout(s, 1, 0); set_profile(s,view_scale=0)
         start_quick_battle(s)
         place(s, 1, 40, 5, 40, 0, 1)
         # viewpoints with sky in view: south end of the creek (level / down / zoomed), blue base (looking up across the wrap)
@@ -1032,7 +1167,7 @@ def audiotap(seconds=10, tag='audiotap'):
     mixer run (cycles; VBlank interval is 280,896)."""
     import wave
     s = Session()
-    N, TB = 224, 8                             # audio.c TAP_BLOCKS
+    N, TB = 224, struct.unpack('<H', s.g.read(s.sym['dbg_tap_blocks'], 2))[0]
     addr = s.sym['audiotap_full'] & ~1
     data = bytearray()
     seq = []                                   # per chunk: samples so far, current forest / stream permutation, start counters
@@ -1239,9 +1374,17 @@ def tick_tap(s, name, ticks, after=0.5):
     s.g.write(s.sym['dbg_tap_mask'], struct.pack('<H', KEYS[name]))
     s.g.write(s.sym['dbg_tap_ticks'], struct.pack('<H', ticks if ticks else 0x8000))   # 0: edge only
     for _ in range(40):
-        s.run(0.1)
+        s.run(getattr(s,'poll_quantum',0.1))
         if s.u16('dbg_tap_ticks') == 0:
             break
+    else:raise RuntimeError('Injected tap was not consumed: '+name)
+    # Tap/use acts on release. The counter reaches zero during the last held
+    # input frame; wait for the following input sample before moving a fixture.
+    if ticks and name in ('START','SELECT'):
+        for _ in range(20):
+            s.run(0.5)
+            if not s.u16('key_held')&KEYS[name]:break
+        else:raise RuntimeError('Injected tap release was not consumed: '+name)
     s.run(after)
 
 
@@ -1281,7 +1424,7 @@ def map_index(name):
     """HCE_MAP: a map_table index or cook name (build/gen/map_pack.json order)."""
     if name.isdigit():
         return int(name)
-    keys = [m['map'] for m in json.loads((ROOT / 'build' / 'gen' / 'map_pack.json').read_text())['maps']]
+    keys = [m['map'] for m in json.loads((GEN / 'map_pack.json').read_text())['maps']]
     return keys.index(name)
 
 
@@ -1338,7 +1481,7 @@ MGBA_CONFIG = MGBA.parent / 'config.ini'
 # The section is [override.HCQB] (checked: 0.10.5 ignores a [gba.override.HCQB] section).
 SENSOR_OVERRIDE = '\n[override.HCQB]\nsavetype=EEPROM\nhardware=26\n'
 PROFILE_OFF = dict(armor=0, motion_mode=13, motion_sens=14, invert_y=15, aim_assist=16, aim_slowdown=17, auto_pitch=18, rumble=19,
-                   motion_sim=20, layout=21)
+                   motion_sim=20, layout=21,ground_detail=26,view_scale=27)
 MOTION_KEYS = ['has_tilt', 'has_gyro', 'has_rumble', 'rumble', 'probed', 'gpio_probed', 'injected']
 
 
@@ -1732,7 +1875,7 @@ def loadouttest(maps=None):
     or heat moves). Maps: arguments (cook names or indices), default all of
     build/gen/map_pack.json. Screenshots: lo-<map>-<weapon>.png."""
     names = ['pistol', 'ar', 'sniper', 'rocket', 'needler', 'plasma', 'shotgun', 'ppistol', 'fuelrod', 'flamer']
-    pack = [m['map'] for m in json.loads((ROOT / 'build' / 'gen' / 'map_pack.json').read_text())['maps']]
+    pack = [m['map'] for m in json.loads((GEN / 'map_pack.json').read_text())['maps']]
     maps = maps or pack
     s = Session()
     fails, rows = [], {}
@@ -1742,7 +1885,7 @@ def loadouttest(maps=None):
             mi = map_index(m); key = pack[mi]; rows[key] = []
             for w in range(10):
                 s.tap('A', after=0.6)                  # into the setup screen first: the menu restores setup on the way back
-                set_loadout(s, w, 255)
+                set_loadout(s, w, 255, bots=0)         # isolate loadout/fire checks from enemy attacks
                 s.g.write(s.sym['setup'] + 6, bytes([mi])); s.run(0.1)
                 press_start(s)
                 s.run(0.8)
@@ -1828,9 +1971,14 @@ def weapontest():
         place(s, 0, cx, cy + 0.4, cz, 49152)
         s.g.write(s.sym['act'] + off['size'] + off['shield'], struct.pack('<2h', 100, 100))
         place(s, 1, cx - 0.45, cy + 1.5, cz, 16384, 3); s.run(0.8)
-        s.tap('B', hold=0.12, after=0.3)
+        for _ in range(20):
+            grounded=[s.g.read(s.sym['act']+k*off['size']+off['alive']+2,1)[0] for k in (0,1)]
+            if all(grounded):break
+            s.run(0.5)
+        if not all(grounded):raise RuntimeError('Weapon melee fixture did not land: '+str([actor(s,k) for k in (0,1)]))
+        tick_tap(s,'B',2,after=0.5)
         check('melee-breaks-shield', af(1, 'shield') == 0 and 94 <= af(1, 'health') < 100,
-              dict(shield=af(1, 'shield'), health=af(1, 'health'), expect='0 / 97'))
+              dict(shield=af(1, 'shield'), health=af(1, 'health'), grounded_before=grounded, expect='0 / 97'))
         place(s, 0, cx, cy + 0.4, cz, 0)
         # ---- needler: aim 10 degrees off the bot; needles home in and the 7th supercombines
         s.run(3.0)                                                   # shield delay passes
@@ -2089,6 +2237,12 @@ def vehicle_count(s):
     return struct.unpack('<i', s.g.read(s.sym['nveh'], 4))[0]
 
 
+def invalidate_vehicle_pair_cache(s):
+    """Debugger-only pose/type writes bypass production pose-writer hooks."""
+    if 'veh_pair_clear' in s.sym:
+        s.g.write(s.sym['veh_pair_clear'],bytes(64))  # VEH_MAX=32: 496 pair bits, padded to 16 words
+
+
 def set_vehicle_pos(s, i, x, z, yaw=None):
     """Harness only (solo, not lockstep): move vehicle i (units); it settles on the floor."""
     base = s.sym['veh'] + i * VEH_SIZE
@@ -2097,6 +2251,7 @@ def set_vehicle_pos(s, i, x, z, yaw=None):
     s.g.write(base + 12, struct.pack('<3i', 0, 0, 0))
     if yaw is not None:
         s.g.write(base + 24, struct.pack('<H', yaw))
+    invalidate_vehicle_pair_cache(s)
 
 
 def actor_full(s, k):
@@ -2117,20 +2272,42 @@ def veh_cost(s):
     return s.u32s('dbg_veh_cyc', 3)
 
 
+def vehicle_local8(s,v,local):
+    """Match veh_local_pos, including hull pitch/roll and the ROM's Q14 trig."""
+    if not hasattr(s,'vehicle_trig'):
+        s.vehicle_trig=struct.unpack('<1024h',s.g.read(s.sym['sin_lut'],2048))
+    sin=lambda a:s.vehicle_trig[(a&65535)>>6]
+    sy,cy=sin(v['yaw']),sin(v['yaw']+16384)
+    sp,cp=sin(v['pitch']),sin(v['pitch']+16384)
+    sr,cr=sin(v['roll']),sin(v['roll']+16384)
+    X=(cy*cr>>14,-sr,-sy*cr>>14);Y=(cy*sr>>14,cr,-sy*sr>>14)
+    Z=((sy*cp+Y[0]*sp)>>14,Y[1]*sp>>14,(cy*cp+Y[2]*sp)>>14)
+    Y=((Y[0]*cp-sy*sp)>>14,Y[1]*cp>>14,(Y[2]*cp-cy*sp)>>14)
+    origin=[int(v[k]*4096)>>4 for k in ('x','y','z')]
+    return [(origin[k]+((local[0]*X[k]+local[1]*Y[k]+local[2]*Z[k])>>14))/256 for k in range(3)]
+
+
 def board(s, i, seat=0, side=None):
     """Walk-free boarding: drop the player at the seat's entry point (vehicle.c enter8, the
     CE entry test is 1.0 wu from it or the seat marker), then START tap (HCE: use); up to 3 tries."""
-    import math
+    attempts=[]
     for _ in range(3):
         v = vehicle(s, i)
-        a = v['yaw'] / 65536 * 2 * math.pi
-        ex, ey, ez = [c / 256 for c in VEH_ENTER[v['type']][seat]]
-        px, pz = v['x'] + math.cos(a) * ex + math.sin(a) * ez, v['z'] - math.sin(a) * ex + math.cos(a) * ez
-        place(s, 0, px, v['y'] + ey + 0.3, pz, v['yaw'], 3); s.run(0.6); unplace(s, 0); s.run(0.4)
+        if not v['alive']:return -1
+        if not actor_full(s,0)['alive']:
+            unplace(s,0)
+            for _ in range(30):
+                s.run(0.5)
+                if actor_full(s,0)['alive']:break
+            else:raise RuntimeError('Boarding fixture: player did not respawn')
+        px,py,pz=vehicle_local8(s,v,VEH_ENTER[v['type']][seat])
+        place(s, 0, px, py + 0.3, pz, v['yaw'], 3); s.run(0.6); unplace(s, 0); s.run(0.4)
         tick_tap(s, 'START', 2, after=0.6)
-        if riding(s) == i:
-            break
-    return riding(s)
+        actual=s.g.read(s.sym['actor_seat'],1)[0]
+        attempts.append(dict(vehicle=riding(s),seat=actual,actor=actor_full(s,0),target=vehicle(s,i)))
+        if riding(s) == i and actual==seat:return i
+    print('board failed',json.dumps(dict(target=i,seat=seat,attempts=attempts)),flush=True)
+    return -1
 
 
 def vehicletest():
@@ -2345,6 +2522,7 @@ def wraithshots():
         res['vehicles'] = [v['type'] for v in vs]
         wi = next(i for i, v in enumerate(vs) if v['type'] == 'scorpion')
         s.g.write(s.sym['veh'] + wi * VEH_SIZE + 48, bytes([VEH_TYPES.index('wraith')]))   # Vehicle.type
+        invalidate_vehicle_pair_cache(s)
         place(s, 1, vs[0]['x'] + 40, vs[0]['y'] + 2, vs[0]['z'] + 40, 0, 3)                # the bot, out of the way
         s.run(2.0)
         v = vehicle(s, wi)
@@ -2443,7 +2621,13 @@ BOT_HOLD = {}                                       # where the harness holds th
 def seat_actor(s, k, i, seat):
     """Harness (game.c dbg_seat): seat actor k in vehicle i's seat; seat 7: leave."""
     s.g.write(s.sym['dbg_seat'], struct.pack('<H', 0x8000 | (k << 8) | (i << 3) | seat))
-    s.run(0.3)
+    # Frequent GDB stops can starve a costly frame under mGBA's audio/frame
+    # throttling. Let it run continuously for half a second between polls.
+    for _ in range(20):
+        s.run(0.5)
+        if s.u16('dbg_seat') == 0:
+            return
+    raise RuntimeError('Seat request was not consumed within 10 seconds; profile='+json.dumps(s.profile()))
 
 
 def vm_drawn(s):
@@ -2455,17 +2639,40 @@ def rider_shot(s, i, vtype, seat, tag):
     the Scorpion 7): its seated sprite. Returns 1 when it sat (its actor_veh is i)."""
     import math
     unplace(s, 1)
-    seat_actor(s, 1, i, seat)
-    sat = riding(s, 1) == i
-    v = vehicle(s, i)
-    a = v['yaw'] / 65536 * 2 * math.pi + 0.8
-    d = 7.0 if vtype == 'scorpion' else 4.5
-    px, pz = v['x'] + math.sin(a) * d, v['z'] + math.cos(a) * d
-    place(s, 0, px, v['y'] + 1.5, pz, yaw_to(px, pz, v['x'], v['z']), 3)
-    s.run(0.8)
-    s.shot('%s-%s-rider-seat%d' % (tag, vtype, seat))
-    unplace(s, 0)
-    seat_actor(s, 1, 0, 7)
+    off=act_off(s);base=s.sym['act']+off['size'];bot_flag=base+off['alive']+1
+    previous=s.g.read(bot_flag,1)
+    # This is a stationary seated-art fixture. An active bot immediately drives
+    # away during the screenshot, so later entry tests chase a moving vehicle.
+    # Use its neutral command slot and align aim to the hull before seating.
+    s.g.write(bot_flag,b'\x00')
+    try:
+        # During map startup the bot may already have boarded another vehicle.
+        # Disable its thinking before leaving that seat and requesting this one.
+        if riding(s,1)>=0:seat_actor(s,1,0,7)
+        if not actor_full(s,1)['alive']:
+            for _ in range(30):
+                s.run(0.5)
+                if actor_full(s,1)['alive']:break
+            else:raise RuntimeError('Rider fixture: actor did not respawn')
+            alive=actor_full(s,1)
+            BOT_HOLD['pos']=(alive['x'],alive['y']+0.5,alive['z'])
+        v=vehicle(s,i)
+        s.g.write(base+24,struct.pack('<Hh',v['yaw'],-2731 if vtype=='banshee' else v['pitch']))
+        seat_actor(s, 1, i, seat)
+        sat = riding(s, 1) == i and s.g.read(s.sym['actor_seat']+1,1)[0]==seat
+        if not sat:
+            print('rider fixture failed',json.dumps(dict(actor=actor_full(s,1),riding=riding(s,1),requested_vehicle=i,requested_seat=seat,
+                actual_seat=s.g.read(s.sym['actor_seat']+1,1)[0],vehicle=vehicle(s,i))),flush=True)
+        v = vehicle(s, i)
+        a = v['yaw'] / 65536 * 2 * math.pi + 0.8
+        d = 7.0 if vtype == 'scorpion' else 4.5
+        px, pz = v['x'] + math.sin(a) * d, v['z'] + math.cos(a) * d
+        place(s, 0, px, v['y'] + 1.5, pz, yaw_to(px, pz, v['x'], v['z']), 3)
+        s.run(0.8)
+        s.shot('%s-%s-rider-seat%d' % (tag, vtype, seat))
+        unplace(s, 0)
+        seat_actor(s, 1, 0, 7)
+    finally:s.g.write(bot_flag,previous)
     # hold the bot again where it was held before (its spawn): beside the vehicle it would
     # take the seat back once its re-entry wait is over
     hx, hy, hz = BOT_HOLD.get('pos') or (lambda b: (b['x'], b['y'] + 0.5, b['z']))(actor_full(s, 1))
@@ -2503,6 +2710,7 @@ def expected_spawns(m, types, red, blue, counts, gt=0):
 def veh_try(s, i, vtype):
     """Board vehicle i, drive (turret: aim) and fire its weapon, leave."""
     import math
+    s.poll_quantum=0.5
     r = {}
     gun_seat = 1 if vtype in ('warthog', 'warthog_mp', 'rwarthog') else 0
     v = vehicle(s, i)                              # in-game look from outside, 4.5 wu off its nose-left
@@ -2521,7 +2729,9 @@ def veh_try(s, i, vtype):
     if not r['enter']:
         r['ok'] = False
         return r
-    s.run(0.3)
+    for _ in range(20):
+        s.run(0.5)
+        if vm_drawn(s)==0:break
     r['vm_hidden_seated'] = vm_drawn(s) == 0             # third-person seat: no viewmodel / hands
     s.shot('vm-%s-seated' % vtype)
     v0 = vehicle(s, i)
@@ -2538,7 +2748,12 @@ def veh_try(s, i, vtype):
             t0 = s.u32s('tick', 1)[0]
             while s.u32s('tick', 1)[0] - t0 < 60:  # 2 s of sim time (30 Hz ticks), whatever the frame rate
                 s.run(0.2)
-                peak = max(peak, vehicle(s, i)['speed'])
+                current=vehicle(s,i)
+                peak = max(peak, current['speed'])
+                # The test needs proof of driving, then a stationary gun-seat
+                # check. Continuing after that proof can drive a valid source
+                # placement straight off a nearby bridge or cliff.
+                if math.hypot(current['x']-v0['x'],current['z']-v0['z'])>1.2 or not current['alive']:break
             s.keys([])
             v1 = vehicle(s, i)
             r['moved'] = round(math.hypot(v1['x'] - v0['x'], v1['z'] - v0['z']), 2)
@@ -2568,10 +2783,14 @@ def veh_try(s, i, vtype):
         r['seat'] = s.g.read(s.sym['actor_seat'], 1)[0]
         s.keys(['R'])
         fired = False
-        for _ in range(4):                         # sampled: the chain gun's cooldown is under 4 ticks
-            s.run(0.1)
+        fire_start=s.u32s('tick',1)[0]
+        for _ in range(30):
+            s.run(0.5)
             v2 = vehicle(s, i)
             fired = fired or v2['cooldown'] > 0 or v2['loaded'] > 0 or any(t in proj_types(s) for t in (P_VBOLT, P_TBOLT, 1))
+            if s.u32s('tick',1)[0]-fire_start>=12:break
+        r['held_fire_ticks']=s.u32s('tick',1)[0]-fire_start
+        fired = fired and r['held_fire_ticks']>=12
         s.shot('vm-%s-fire' % vtype)
         s.keys([])
         s.run(0.3)
@@ -2579,10 +2798,15 @@ def veh_try(s, i, vtype):
         tick_tap(s, 'L', 2, after=0.15)
         r['fuel_rod'] = vehicle(s, i)['cooldown2'] > 0 or P_VFUELROD in proj_types(s)
         fired = fired and r['fuel_rod']
-    r['fire'] = bool(fired)
+    r['fire'] = bool(fired and riding(s)==i and r['seat']==gun_seat)
+    if not r['fire']:
+        r['fire_failure']=dict(actor=actor_full(s,0),riding=riding(s),vehicle=vehicle(s,i),
+            actual_seat=s.g.read(s.sym['actor_seat'],1)[0],command=s.u32s('cmd_words',1)[0],held=s.u16('key_held'))
     tick_tap(s, 'START', 2, after=0.8)
     r['exit'] = riding(s) == -1
-    s.run(0.3)
+    for _ in range(20):
+        s.run(0.5)
+        if vm_drawn(s)==1:break
     r['vm_back'] = vm_drawn(s) == 1                       # restored on exit
     r['ok'] = all([r['enter'], r['drive_or_aim'], r.get('enter_gunner', True), r['fire'], r['exit'],
                    r['vm_hidden_seated'], r['vm_back'], all(r['riders'])])
@@ -2595,7 +2819,7 @@ def vehmaps():
     expected ones (the spawn rules restated here); then in the CUSTOM match board, drive (turret:
     aim) and fire every vehicle type the map has, and leave. One fresh boot per setting."""
     maps = (os.environ.get('HCE_MAPS') or 'bloodgulch sidewinder dangercanyon icefields timberland gephyrophobia infinity deathisland').split()
-    vp = json.loads((ROOT / 'build' / 'gen' / 'vehicle_places.json').read_text())
+    vp = json.loads((GEN / 'vehicle_places.json').read_text())
     types = vp['types']
     allres = {}
     for name in maps:
@@ -2631,6 +2855,17 @@ def vehmaps():
                 if cname == 'default':
                     s.shot('vm-%s-default' % name)
                 if cname == 'custom':
+                    # Actor 1 is only the seated-art subject in this test. Holding
+                    # its position does not stop its AI from boarding or firing
+                    # a mounted weapon; use a neutral actor throughout the case.
+                    off=act_off(s)
+                    s.g.write(s.sym['act']+off['size']+off['alive']+1,b'\0')
+                    if riding(s,1)>=0:seat_actor(s,1,0,7)
+                    if not actor_full(s,1)['alive']:
+                        for _ in range(30):
+                            s.run(0.5)
+                            if actor_full(s,1)['alive']:break
+                        else:raise RuntimeError('Vehicle fixture: bot did not respawn before hold')
                     b = actor_full(s, 1)
                     BOT_HOLD['pos'] = (b['x'], b['y'] + 0.5, b['z'])
                     place(s, 1, b['x'], b['y'] + 0.5, b['z'], 0, 3)   # hold the bot (at its spawn)
@@ -2649,10 +2884,14 @@ def vehmaps():
                         res['types'][t] = r
                         print(name, t, json.dumps(r), flush=True)
                     res['still_running'] = in_match(s)
+                    res['stack'] = stack_report(s)
+                    res['stack_ok'] = (res['stack']['region'] >= STACK_MIN_REGION
+                                       and res['stack']['free_min'] >= STACK_MIN_FREE)
             finally:
                 s.close()
         res['ok'] = (all(v['match'] for v in res['settings'].values()) and res['settings']['none']['spawned'] == 0
-                     and all(r.get('ok') for r in res['types'].values()) and res.get('still_running', False))
+                     and all(r.get('ok') for r in res['types'].values()) and res.get('still_running', False)
+                     and res.get('stack_ok', False))
         allres[name] = res
         (SHOTS / ('vehmaps-%s.json' % name)).write_text(json.dumps(res, indent=1))
     ok = all(r['ok'] for r in allres.values())
@@ -2671,7 +2910,7 @@ PICK_SIZE = 24    # game.c Pickup: s32 x, y, z; u8 kind, present, dynamic; s16 t
 def tuning():
     """build/gen/tuning_data.h TW_* defines (the cooked tag numbers)."""
     import re
-    txt = (ROOT / 'build' / 'gen' / 'tuning_data.h').read_text()
+    txt = (GEN / 'tuning_data.h').read_text()
     return {k: int(v) for k, v in re.findall(r'#define (TW_\w+) (-?\d+)', txt)}
 
 
@@ -2808,7 +3047,7 @@ def ammotest():
 
 
 def reach_report(m):
-    return json.loads((ROOT / 'build' / 'gen' / 'maps' / m / 'reach.json').read_text())
+    return json.loads((GEN / 'maps' / m / 'reach.json').read_text())
 
 
 def jumptest():
@@ -2900,10 +3139,11 @@ def teleporttest(maps=None):
                 # so standing on it sends you across): this console's player stands on the exit, the bot walks into the entrance.
                 # The player sees the white flash and shake grow, is telefragged at 90, then the bot arrives.
                 place(s, 0, xx, xy + 0.3, xz, 0, 1)
-                place(s, 1, sx, ey + 0.5, sz, yaw); s.run(0.6); unplace(s, 1); s.run(0.1)
+                place(s, 1, sx, ey + 0.5, sz, yaw); s.run(0.6)
                 d0 = act_raw(s, 0, A_DEATHS, '<h')[0]
                 s.u16('dbg_drive_who', 1)
                 drive(s, 120, wait=False)
+                unplace(s, 1)   # arm the drive before releasing the held bot to AI
                 tf_seen, shot_mid, still = 0, False, False
                 for _ in range(80):
                     s.run(0.1)
@@ -3003,7 +3243,7 @@ def park_bot(s, m):
 
 def map_spawns(m):
     import re
-    src = (ROOT / 'build' / 'gen' / ('map_%s.c' % m)).read_text()
+    src = (GEN / ('map_%s.c' % m)).read_text()
     body = re.search(r'%s_world_spawns\[\d+\] = \{(.*?)\};' % m, src, re.S).group(1)
     v = [int(x) for x in re.sub(r'/\*.*?\*/', '', body).split(',') if x.strip()]
     return [(v[i] / 256, v[i + 1] / 256, v[i + 2] / 256) for i in range(0, len(v), 4)]
@@ -3015,7 +3255,7 @@ def reachtest(maps=None, per_map=3, timeout=60):
     through a jump, drop, ladder or teleporter, and elevated power-ups) and must pick each up.
     Writes reachtest.json and a per-map table."""
     import math
-    pack = [m['map'] for m in json.loads((ROOT / 'build' / 'gen' / 'map_pack.json').read_text())['maps']]
+    pack = [m['map'] for m in json.loads((GEN / 'map_pack.json').read_text())['maps']]
     maps = maps or pack
     table, ok = {}, True
     s = Session()
@@ -3122,7 +3362,13 @@ def creditstest():
 
 if __name__ == '__main__':
     mode = sys.argv[1] if len(sys.argv) > 1 else 'smoke'
-    if mode == 'bench':
+    if mode == 'viewmodeltest':
+        sys.exit(viewmodeltest())
+    elif mode == 'loadingtest':
+        sys.exit(loadingtest())
+    elif mode == 'playerarttest':
+        sys.exit(playerarttest())
+    elif mode == 'bench':
         args = [a for a in sys.argv[2:] if not a.startswith('--')]
         bench_only(int(args[0]) if args else 30, '--level' in sys.argv)
     elif mode == 'poses':

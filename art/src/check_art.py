@@ -2,7 +2,8 @@
 
 Verifies that every spec'd file exists, has the listed size, contains no
 partial alpha, and stays inside its colour limit. Weapon fire frames must also
-share one palette with their idle frame (union <= 15 colours). Prints a pass/fail table
+share one palette with their idle frame (union <= 15 colours). The soldier
+sheet must contain the three exact team-key colours. Prints a pass/fail table
 and exits 1 on any failure.
 
 Run:  python art/src/check_art.py
@@ -21,6 +22,7 @@ FILES = [
     ("menu/font8.png", (128, 48), 1),
     ("menu/map_battle_creek.png", (96, 64), 64),
     ("hud/hud.png", (128, 64), 15),
+    ("sprites/soldier.png", (192, 160), 32),
     ("sprites/pickups.png", (128, 16), 32),
     ("sprites/powerups.png", (64, 16), 24),
     ("sprites/effects.png", (128, 64), 32),
@@ -70,6 +72,8 @@ def main() -> int:
             problems.append(f"{len(cols)} colours > {limit}")
         if rel == "menu/font8.png" and cols and cols != {(255, 255, 255)}:
             problems.append("font must be pure white")
+        if rel == "sprites/soldier.png" and not TEAM_KEYS <= cols:
+            problems.append("missing team key colours")
         status = "ok" if not problems else "FAIL: " + "; ".join(problems)
         ok_all &= not problems
         rows.append((rel, f"{actual[0]}x{actual[1]}", str(len(cols)), str(limit), status))

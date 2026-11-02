@@ -27,6 +27,9 @@ import math
 import re
 import sys
 from pathlib import Path
+from pvs_words import pack_rows
+from sky_rows import pack as pack_sky
+import mortar_glow
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,17 +97,23 @@ def sprite_remap(ref, ref_meta, pal, meta):
     """Reference-palette sprite index -> nearest colour of this palette (tools/cook_art.py metric)."""
     tex0_ref, tex0 = ref_meta.get('tex0', 32), meta.get('tex0', 32)
     remap = list(range(256))
-    if pal == ref:
-        return remap
-    for i in range(tex0_ref, 256):
-        r, g, b = ref[i]
-        best, bi = 1 << 30, tex0
-        for j in range(tex0, 256):
-            pr, pg, pb = pal[j]
-            d = 2 * (pr - r) ** 2 + 4 * (pg - g) ** 2 + 3 * (pb - b) ** 2
-            if d < best:
-                best, bi = d, j
-        remap[i] = bi
+    if pal != ref:
+        for i in range(tex0_ref, 256):
+            r, g, b = ref[i]
+            best, bi = 1 << 30, tex0
+            for j in range(tex0, 256):
+                pr, pg, pb = pal[j]
+                d = 2 * (pr - r) ** 2 + 4 * (pg - g) ** 2 + 3 * (pb - b) ** 2
+                if d < best:
+                    best, bi = d, j
+            remap[i] = bi
+    if ref_meta.get('protected_fx') or meta.get('protected_fx'):
+        import fx_palette
+        original=fx_palette.validate(ref,ref_meta);target=fx_palette.validate(pal,meta)
+        destinations={tuple(key['rgb']):key['slot'] for key in target['keys']}
+        for key in original['keys']:
+            if tuple(key['rgb']) not in destinations:raise ValueError('Mounted source palette differs between maps')
+            remap[key['slot']]=destinations[tuple(key['rgb'])]
     return remap
 
 
@@ -151,7 +160,10 @@ def traversal(c, log):
 
 def pack(keys, allow_clip=False, log=print):
     cooks = [read_cook(k) for k in keys]
+    mortar_core=mortar_glow.load(ROOT/'assets-local/baked')
     for c in cooks:
+        if c['defs'].get('WORLD_MATERIAL_BITS',8)!=10:
+            raise ValueError('Legacy material packing: run tools/upgrade_world_materials.py '+c['key']+' or re-cook the world')
         c['trav'] = traversal(c, log)
         c['defs']['NAV_NODES'] = len(c['trav']['nodes']) // 3
     sfile = ROOT / 'assets-local' / 'traversal' / 'shield.json'
@@ -182,10 +194,20 @@ def pack(keys, allow_clip=False, log=print):
         src = c['src']
         pieces, last = [], 0
         for name, (t, n, a, b) in sorted(c['arrays'].items(), key=lambda kv: kv[1][2]):
-            if name in ('world_pvs', 'col_cell_start', 'nav_nodes', 'nav_start', 'nav_list'):
+            if name in ('world_sky', 'world_pvs', 'col_cell_start', 'col_cell_list', 'nav_nodes', 'nav_start', 'nav_list'):
                 continue                       # re-emitted below (deduplicated / 32-bit / with traversal links)
             pieces.append('static ' + src[a:b].replace(' %s[' % name, ' %s_%s[' % (key, name), 1))
         out += pieces
+        sky_codes='0'
+        sky_pack=dict(codec='none',words=[],rows=None,raw_bytes=0,packed_bytes=0,unique_rows=0,round_trip=True)
+        if d.get('WORLD_SKY'):
+            sky_pack=pack_sky(numbers(c,'world_sky'),d['WORLD_SKY_W'],d['WORLD_SKY_H'])
+            out.append(c_array('unsigned short',key+'_world_sky',sky_pack['words']))
+            if sky_pack['rows'] is not None:
+                sky_codes=key+'_sky_rows'
+                out.append(c_array('unsigned short',sky_codes,sky_pack['rows']))
+        elif 'world_sky' in c['arrays']:
+            raise ValueError(key+': sky pixels present but WORLD_SKY disabled')
         verts, tris, clusters = numbers(c, 'world_verts'), numbers(c, 'world_tris'), numbers(c, 'world_clusters')
         pl = planes(verts, tris, d['WORLD_PLANED_TRIS'])
         out.append('static const MapPlane %s_planes[%d] = {\n%s\n};' % (key, max(1, len(pl)), ',\n'.join('{%d,%d,%d,0,%d}' % p for p in pl) or '{0}'))
@@ -197,9 +219,30 @@ def pack(keys, allow_clip=False, log=print):
         for i in range(0, len(raw), pw):
             index.append(rows.setdefault(tuple(raw[i:i + pw]), len(rows)))
         assert len(rows) < 0xFFFF
-        out.append(c_array('unsigned int', key + '_pvs_rows', [v for r in rows for v in r]))
+        pvs_pack=pack_rows(rows)
+        out.append(c_array('unsigned int', key + '_pvs_rows', pvs_pack['words']))
+        pvs_codes='0'
+        if pvs_pack['codes'] is not None:
+            pvs_codes=key+'_pvs_codes'
+            out.append(c_array('unsigned short',pvs_codes,pvs_pack['codes']))
         out.append(c_array('unsigned short', key + '_pvs_index', index))
-        out.append(c_array('unsigned int', key + '_cell_start', numbers(c, 'col_cell_start')))   # may exceed 16 bits
+        starts, original = numbers(c, 'col_cell_start'), numbers(c, 'col_cell_list')
+        dictionary, offsets, records = {}, [], []
+        for cell in range(len(starts) - 1):
+            row = tuple(original[starts[cell]:starts[cell + 1]])
+            if row not in dictionary:
+                dictionary[row] = len(records)
+                records += [len(row), *row]
+            offsets.append(dictionary[row])
+        # Prove every ordered candidate list is unchanged, including empty
+        # cells and boundary cells. No geometry or collision order is pruned.
+        for cell, at in enumerate(offsets):
+            if records[at + 1:at + 1 + records[at]] != original[starts[cell]:starts[cell + 1]]:
+                raise ValueError('%s: collision dictionary round trip failed at cell %d' % (key, cell))
+        out.append(c_array('unsigned int', key + '_cell_start', offsets))
+        out.append(c_array('unsigned short', key + '_col_cell_list', records))
+        old_cell_bytes = len(starts) * (4 if c['arrays']['col_cell_start'][0] == 'unsigned int' else 2) + len(original) * 2
+        new_cell_bytes = len(offsets) * 4 + len(records) * 2
         # nav edge costs, as game.c computed them at match start
         tr = c['trav']
         nn, ns, nl, nk = tr['nodes'], tr['start'], tr['list'], tr['kinds']
@@ -224,6 +267,8 @@ def pack(keys, allow_clip=False, log=print):
         out.append(c_array('short', key + '_glow', tr['glow'] or [0]))
         out.append(c_array('unsigned char', key + '_glow_lut', glow_lut(c['pal'], shield['colour'], c['meta'].get('tex0', 32))
                            if shield and tr['glow'] else [0]))
+        core_lut=mortar_glow.lut(c['pal'],mortar_core['colours'])
+        out.append(c_array('unsigned char',key+'_mortar_glow_lut',core_lut))
         (GEN / 'maps' / key / 'reach.json').write_text(json.dumps(tr['report'], indent=1))
         remap = sprite_remap(ref['pal'], ref['meta'], c['pal'], c['meta'])
         out.append(c_array('unsigned char', key + '_spr_remap', remap))
@@ -252,12 +297,12 @@ def pack(keys, allow_clip=False, log=print):
             ('imp_sheet_w', d.get('WORLD_IMP_SHEET_W', 32)),
             ('cverts', p('col_verts')), ('n_col_verts', d['COL_VERTS']),
             ('ctris', p('col_tris')), ('n_col_tris', d['COL_TRIS']),
-            ('pvs', key + '_pvs_rows'), ('pvs_index', key + '_pvs_index'), ('pvs_x0', d['PVS_X0']), ('pvs_z0', d['PVS_Z0']), ('pvs_w', d['PVS_W']),
+            ('pvs', key + '_pvs_rows'), ('pvs_codes',pvs_codes), ('pvs_index', key + '_pvs_index'), ('pvs_x0', d['PVS_X0']), ('pvs_z0', d['PVS_Z0']), ('pvs_w', d['PVS_W']),
             ('pvs_h', d['PVS_H']), ('pvs_words', d['PVS_WORDS']),
             ('pvs_shift', 8 + {1: 0, 2: 1, 4: 2}[int(c['stats'].get('pvs_cell', 1))]),
             ('col_x0', d['COL_GRID_X0']), ('col_z0', d['COL_GRID_Z0']), ('col_w', d['COL_GRID_W']), ('col_h', d['COL_GRID_H']),
             ('cell_start', key + '_cell_start'), ('cell_top', p('col_cell_top')), ('cell_list', p('col_cell_list')),
-            ('n_col_cell_list', c['arrays']['col_cell_list'][1]),
+            ('n_col_cell_list', len(records)),
             ('spawns', p('world_spawns')), ('n_spawns', d['WORLD_SPAWNS']),
             ('pickups', p('world_pickups')), ('n_pickups', d['WORLD_PICKUPS']),
             ('nav_xyz', key + '_nav_nodes'), ('nav_first', key + '_nav_start'), ('nav_edges', key + '_nav_list'),
@@ -268,6 +313,8 @@ def pack(keys, allow_clip=False, log=print):
             ('nav_kind', key + '_nav_kind'),
             ('tp', key + '_tp'), ('n_tp', len(tr['tp']) // 5), ('ladders', key + '_ladders'), ('n_ladders', len(tr['ladders']) // 12),
             ('glow', key + '_glow'), ('n_glow', len(tr['glow']) // 15), ('glow_lut', key + '_glow_lut'),
+            ('sky_rows', sky_codes),
+            ('mortar_glow_lut',key+'_mortar_glow_lut'),
         ]
         out.append('const MapDesc map_%s = {\n%s\n};' % (key, ',\n'.join('    .%s = %s' % (f, v) for f, v in fields)))
         text = '\n'.join(out) + '\n'
@@ -277,10 +324,24 @@ def pack(keys, allow_clip=False, log=print):
         rom += 12 * len(pl) + 16 * d['WORLD_CLUSTERS'] + 256 + len(ecost) - 4 * len(raw) + 4 * pw * len(rows) + 2 * len(index)
         rom += 2 * len(nn) + 2 * len(ns) + 3 * len(nl) - 2 * (len(numbers(c, 'nav_nodes')) + len(numbers(c, 'nav_start')) + len(numbers(c, 'nav_list')))
         rom += 2 * (len(tr['tp']) + len(tr['ladders']) + len(tr['glow'])) + (768 if tr['glow'] else 1)
+        rom += new_cell_bytes - old_cell_bytes
+        rom += pvs_pack['packed_bytes'] - pvs_pack['raw_bytes'] + 4
+        rom += sky_pack['packed_bytes'] - sky_pack['raw_bytes'] + 4
+        rom += len(core_lut) + 4
         report.append(dict(map=key, name=display_name(key), rom_bytes=rom, verts=d['WORLD_VERTS'], tris=d['WORLD_TRIS'],
                            clusters=d['WORLD_CLUSTERS'], col_tris=d['COL_TRIS'], nav=d['NAV_NODES'], textures_ewram=d['WORLD_TEX_EWRAM'],
                            sky=bool(d.get('WORLD_SKY')), pvs_rows=len(rows), pvs_cells=len(index), remap_changed=sum(1 for i, v in enumerate(remap) if v != i),
-                           preview=preview in art_h, offset=c['stats'].get('map_offset')))
+                           preview=preview in art_h, offset=c['stats'].get('map_offset'),
+                           collision_cells=len(offsets), collision_unique_lists=len(dictionary),
+                           collision_original_bytes=old_cell_bytes, collision_packed_bytes=new_cell_bytes,
+                           collision_round_trip=True,pvs_codec=pvs_pack['codec'],
+                           pvs_original_bytes=pvs_pack['raw_bytes'],pvs_packed_bytes=pvs_pack['packed_bytes'],
+                           pvs_round_trip=pvs_pack['round_trip'],sky_codec=sky_pack['codec'],
+                           sky_original_bytes=sky_pack['raw_bytes'],sky_packed_bytes=sky_pack['packed_bytes'],
+                           sky_unique_rows=sky_pack['unique_rows'],sky_round_trip=sky_pack['round_trip'],
+                           mortar_glow_bytes=len(core_lut),mortar_glow_classes=mortar_glow.CLASSES,
+                           mortar_glow_source_sha256=mortar_core['proof']['source']['png_sha256'],
+                           mortar_glow_indices_sha256=mortar_core['proof']['indices_sha256']))
     h = ['#pragma once', '// Generated by tools/pack_maps.py: maps in this ROM and the largest per-map counts.',
          '#define MAP_COUNT %d' % len(cooks)]
     h += ['#define MAP_MAX_%s %d' % (k, max(1, v)) for k, v in maxima.items()]

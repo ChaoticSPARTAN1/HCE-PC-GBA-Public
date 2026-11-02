@@ -49,7 +49,10 @@ STATEMENTS = {
     'no money asked or accepted': r'\bno money is (?:asked for|requested) or accepted\b',
     "user's own legally obtained copies": r'\byour own legally (?:obtained|acquired) cop(?:y|ies)\b',
     'installer reads the copies locally': r'\binstaller reads (?:them|your copies)\b[^.]*\b(?:locally|on your (?:own )?computer)\b',
-    'Game Content Usage Rules statement': r'\bwas created under microsoft\'s "game content usage rules"',
+    'Game Content Usage Rules statement': r'\brestrict reverse engineering used to access game assets\b',
+    'no claimed permission under the rules': r'\bdoes not claim permission under those rules\b',
+    'authorization unresolved': r'\bauthorization for this installer and its derived local builds remains unresolved\b',
+    'publication held for owner review': r'\bpublication is on hold pending owner review of these legal findings\b',
     'not endorsed by or affiliated with Microsoft': r'\bnot endorsed by or affiliated with microsoft\b',
     'Game Content Usage Rules link': re.escape(GCUR_URL.lower()),
     'not affiliated with, endorsed or sponsored by the rights holders or Nintendo':
@@ -62,7 +65,7 @@ STATEMENTS = {
     'tools only read the user\'s files locally': r'\bthe tools only read your own files, locally\b',
 }
 README_NEEDS = list(STATEMENTS)
-NOTICE_NEEDS = ['Game Content Usage Rules statement', 'not endorsed by or affiliated with Microsoft',
+NOTICE_NEEDS = ['Game Content Usage Rules statement', 'no claimed permission under the rules', 'authorization unresolved', 'publication held for owner review', 'not endorsed by or affiliated with Microsoft',
                 'Game Content Usage Rules link', 'not affiliated with, endorsed or sponsored by the rights holders or Nintendo',
                 'trademarks belong to their owners', 'no game files distributed', 'repository contains no game assets',
                 "assets come from the user's own copies, backed up by the user", "tools only read the user's files locally",

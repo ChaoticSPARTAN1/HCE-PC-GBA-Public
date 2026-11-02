@@ -1,189 +1,79 @@
-"""Original first-person hands and forearms for the viewmodel bakes.
+"""Owned first-person hand geometry, textures and skin weights from globals.
 
-No source hand mesh is used. The weapon's first-person animation graph carries
-the arm rig (upperarm / forearm / wrist / finger bones); this module hangs
-original geometry on those bone positions so the hands grip each weapon where
-the source animation puts them: a dark undersuit sleeve, a neutral grey forearm
-plate, and an armoured glove (segmented knuckle plate, plated finger segments)
-matching the soldier in soldier.py.
+The weapon animation graph drives the shared source hand skeleton. There is no
+procedural mesh or missing-bone fallback: incomplete inputs fail the bake.
 """
-import math
+import hashlib
+import json
+import struct
 
-from materials import solid_material
+import halo
+import materials
 
-SLEEVE = solid_material((50, 56, 48), spec=0.12)
-SLEEVE_DARK = solid_material((36, 40, 36), spec=0.1)
-# Armour plates take the player's armour colour: the engine swaps the exact team keys
-# (#FF00FF light / #C000C0 mid / #800080 dark), like the soldier sheets.
-PLATE_LIGHT = solid_material((255, 0, 255), spec=0.35, key=1)     # upper-sleeve plate
-PLATE = solid_material((192, 0, 192), spec=0.4, key=2)            # forearm plate
-GLOVE_PLATE = solid_material((128, 0, 128), spec=0.4, key=3)      # knuckle / finger plates
-PLATE_EDGE = solid_material((60, 64, 70), spec=0.4)               # grey trim under the plates
-GLOVE = solid_material((46, 46, 50), spec=0.18)
-CUFF = solid_material((70, 74, 80), spec=0.45)
-
-FINGERS = ('index', 'middle', 'ring', 'pinky')
+_BODIES = {}
 
 
-def _sub(a, b):
-    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+class Hands:
+    def __init__(self, cache):
+        self.cache = cache
+        globals_tag = cache.tag('matg', r'globals\globals')
+        interfaces = cache.block(globals_tag.address + cache.fields('Globals')['first person interface'],
+                                 'GlobalsFirstPersonInterface', 8)
+        if not interfaces:
+            raise ValueError('Source globals has no first-person interface')
+        self.model = cache.dependency(interfaces[0] + cache.fields('GlobalsFirstPersonInterface')['first person hands'], 'mode')
+        if self.model is None:
+            raise ValueError('Source globals has no first-person hands model')
+        self.nodes = cache.model_nodes(self.model)
+        self.parts = cache.model(self.model.name, lod='super high', material_reader=self.material)
+        if not self.parts or not all(p['shader'].group_name == 'soso' for p in self.parts):
+            raise ValueError('Missing or unsupported first-person hand geometry')
+        geometry = [{'vertices': p['vertices'], 'triangles': p['triangles'], 'shader': p['shader'].name} for p in self.parts]
+        self.geometry_sha256 = hashlib.sha256(json.dumps(geometry, separators=(',', ':')).encode()).hexdigest()
+
+    def material(self, cache, tag):
+        material = materials.read_material(cache, tag, target=512)
+        if tag.group_name == 'soso':
+            field = cache.fields('ShaderModel')['change color source']
+            if struct.unpack('<H', cache.read(tag.address + field, 2))[0] and material.get('multi'):
+                material['team_mask'] = material['multi']
+                material['team_channel'] = 2  # Xbox multipurpose blue = change color
+        return material
+
+    def posed(self, graph, clip, index, overlays=()):
+        nodes = self.cache.graph_nodes(graph)
+        names = [n['name'] for n in nodes]
+        missing = [n['name'] for n in self.nodes if n['name'] not in names]
+        if missing:
+            raise ValueError('First-person animation lacks hand bones: ' + ', '.join(missing))
+        channels = clip.frame(index)
+        for overlay, frame in overlays:
+            channels = halo.apply_overlay(channels, overlay.frame(frame))
+        world = halo.hierarchy(nodes, channels)
+        matrices = [halo.multiply(world[names.index(node['name'])], halo.inverse_bind(node['inverse'])) for node in self.nodes]
+        return halo.skin_parts(self.parts, matrices)
+
+    def receipt(self):
+        return dict(geometry='owned first-person hands, full source geometry', cache=self.cache.name,
+                    model=self.model.name, geometry_sha256=self.geometry_sha256,
+                    triangles=sum(len(p['triangles']) for p in self.parts),
+                    vertices=sum(len(p['vertices']) for p in self.parts), nodes=len(self.nodes),
+                    shaders=[p['shader'].name for p in self.parts],
+                    armor_mask='shader change-color source; Xbox multipurpose blue',
+                    skinning='source vertex weights, inverse bind and weapon animation bone names',
+                    procedural_fallback=False)
 
 
-def _add(a, b):
-    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
+def body(cache):
+    key = id(cache)
+    if key not in _BODIES:
+        _BODIES[key] = Hands(cache)
+    return _BODIES[key]
 
 
-def _mul(a, k):
-    return (a[0] * k, a[1] * k, a[2] * k)
+def build_hands(cache, graph, clip, index, overlays=()):
+    return body(cache).posed(graph, clip, index, overlays)
 
 
-def _norm(v):
-    l = math.sqrt(v[0] ** 2 + v[1] ** 2 + v[2] ** 2) or 1.0
-    return (v[0] / l, v[1] / l, v[2] / l)
-
-
-def _cross(a, b):
-    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
-
-
-def _dot(a, b):
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-
-def segment_box(p0, p1, width, height, material, up=(0.0, 0.0, 1.0), taper=1.0, extend=0.0, offset=0.0):
-    """Box along p0->p1: `width` across, `height` along `up`. taper scales the p1 end.
-    `extend` lengthens both ends, `offset` shifts it along `up`."""
-    axis = _norm(_sub(p1, p0))
-    if abs(_dot(axis, _norm(up))) > 0.95:
-        up = (1.0, 0.0, 0.0) if abs(axis[0]) < 0.9 else (0.0, 1.0, 0.0)
-    side = _norm(_cross(up, axis))
-    upv = _cross(axis, side)
-    a = _sub(p0, _mul(axis, extend))
-    b = _add(p1, _mul(axis, extend))
-    a = _add(a, _mul(upv, offset))
-    b = _add(b, _mul(upv, offset))
-    hw, hh = width / 2, height / 2
-    corners = []
-    for end, t in ((a, 1.0), (b, taper)):
-        for sy, sz in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
-            corners.append(_add(_add(end, _mul(side, sy * hw * t)), _mul(upv, sz * hh * t)))
-    # faces: (corner indices, normal vector)
-    faces = [((0, 3, 2, 1), _mul(axis, -1)), ((4, 5, 6, 7), axis),
-             ((0, 1, 5, 4), _mul(upv, -1)), ((2, 3, 7, 6), upv),
-             ((1, 2, 6, 5), side), ((3, 0, 4, 7), _mul(side, -1))]
-    verts = []
-    tris = []
-    for idx, n in faces:
-        base = len(verts)
-        for i in idx:
-            c = corners[i]
-            verts.append((c[0], c[1], c[2], n[0], n[1], n[2], 0.0, 0.0, 0, -1, 32767))
-        tris.append((base, base + 1, base + 2))
-        tris.append((base, base + 2, base + 3))
-    return dict(vertices=verts, triangles=tris, material=material)
-
-
-class Rig:
-    """Bone positions / orientations of the fp graph for one frame."""
-
-    def __init__(self, cache, graph, clip, index):
-        import halo
-        self.nodes = cache.graph_nodes(graph)
-        self.names = [n['name'] for n in self.nodes]
-        self.world = halo.hierarchy(self.nodes, clip.frame(index))
-
-    def has(self, name):
-        return name in self.names
-
-    def pos(self, name):
-        m = self.world[self.names.index(name)]
-        return (m[0][3], m[1][3], m[2][3])
-
-    def axis(self, name, col):
-        m = self.world[self.names.index(name)]
-        return (m[0][col], m[1][col], m[2][col])
-
-
-def _finger_names(side, finger):
-    """The fp rig spells 'frame l middlelow' without a space; try both."""
-    out = []
-    for seg in ('low', 'mid', 'tip'):
-        cands = ['frame %s %s %s' % (side, finger, seg), 'frame %s %s%s' % (side, finger, seg)]
-        out.append(cands)
-    return out
-
-
-def build_hand(rig, side):
-    """Original arm for one side ('l' or 'r'); returns a list of parts."""
-    parts = []
-    wrist = 'frame %s wriste' % side
-    fore = 'frame %s forearm' % side
-    upper = 'frame %s upperarm' % side
-    if not (rig.has(wrist) and rig.has(fore)):
-        return parts
-    pw, pf = rig.pos(wrist), rig.pos(fore)
-    back = rig.axis(wrist, 2)          # wrist local z ~ back of hand
-    # finger roots give the palm direction and width
-    roots = []
-    tips = {}
-    for finger in FINGERS + ('thumb',):
-        chain = []
-        for cands in _finger_names(side, finger):
-            name = next((c for c in cands if rig.has(c)), None)
-            if name:
-                chain.append(name)
-        if chain:
-            tips[finger] = chain
-            if finger != 'thumb':
-                roots.append(rig.pos(chain[0]))
-    if not roots:
-        return parts
-    knuckle = _mul(tuple(sum(r[i] for r in roots) for i in range(3)), 1.0 / len(roots))
-    palm_len = math.sqrt(sum((knuckle[i] - pw[i]) ** 2 for i in range(3)))
-    span = max(math.sqrt(sum((roots[0][i] - roots[-1][i]) ** 2 for i in range(3))), 0.022)
-    seg = _sub(pw, pf)
-    def along(t):
-        return _add(pf, _mul(seg, t))
-    # upper arm sleeve with a small light-key shoulder/upper-sleeve plate
-    if rig.has(upper):
-        pu = rig.pos(upper)
-        parts.append(segment_box(pu, pf, 0.040, 0.038, SLEEVE_DARK, up=back, extend=0.002))
-        useg = _sub(pf, pu)
-        parts.append(segment_box(_add(pu, _mul(useg, 0.25)), _add(pu, _mul(useg, 0.75)), 0.034, 0.006,
-                                 PLATE_LIGHT, up=back, taper=0.9, offset=0.021))
-    # forearm: undersuit sleeve, a grey trim strip and the bevelled armour plate (mid key)
-    parts.append(segment_box(pf, pw, 0.038, 0.034, SLEEVE, up=back, taper=0.8, extend=0.002))
-    parts.append(segment_box(along(0.10), along(0.92), 0.040, 0.004, PLATE_EDGE, up=back, taper=0.86, offset=0.016))
-    parts.append(segment_box(along(0.14), along(0.88), 0.034, 0.006, PLATE, up=back, taper=0.84, offset=0.0205))
-    parts.append(segment_box(along(0.22), along(0.80), 0.022, 0.004, PLATE, up=back, taper=0.84, offset=0.0245))  # raised centre ridge
-    # wrist cuff (grey) and palm
-    parts.append(segment_box(_add(pw, _mul(_sub(pf, pw), 0.08)), _add(pw, _mul(_sub(knuckle, pw), 0.12)),
-                             0.036, 0.030, CUFF, up=back))
-    parts.append(segment_box(pw, knuckle, min(span, 0.034) + 0.006, 0.022, GLOVE, up=back, taper=1.05, extend=0.002))
-    # knuckle plate on the back of the hand (dark key), bevelled
-    # (clamped: an outstretched hand must not stretch the plate into a slab)
-    kd = _norm(_sub(knuckle, pw))
-    kl = min(palm_len, 0.034)
-    kw = min(span, 0.034)
-    parts.append(segment_box(_add(pw, _mul(kd, kl * 0.35)), _add(pw, _mul(kd, kl * 0.98)),
-                             kw + 0.002, 0.004, PLATE_EDGE, up=back, offset=0.010))
-    parts.append(segment_box(_add(pw, _mul(kd, kl * 0.40)), _add(pw, _mul(kd, kl * 0.95)),
-                             kw - 0.002, 0.005, GLOVE_PLATE, up=back, taper=0.9, offset=0.0125))
-    # fingers: dark glove segments with a small plate on the first segment
-    for finger, chain in tips.items():
-        thick = 0.0100 if finger == 'thumb' else 0.0078
-        pts = [rig.pos(n) for n in chain]
-        last = chain[-1]
-        pts.append(_add(pts[-1], _mul(rig.axis(last, 0), 0.015 if finger != 'thumb' else 0.017)))
-        for i in range(len(pts) - 1):
-            up = rig.axis(chain[min(i, len(chain) - 1)], 2)
-            parts.append(segment_box(pts[i], pts[i + 1], thick, thick * 0.9, GLOVE, up=up, taper=0.88, extend=0.0015))
-            if i == 0:
-                parts.append(segment_box(pts[i], pts[i + 1], thick * 0.8, thick * 0.35, GLOVE_PLATE, up=up, taper=0.85,
-                                         extend=-0.001, offset=thick * 0.42))
-    return parts
-
-
-def build_hands(cache, graph, clip, index):
-    rig = Rig(cache, graph, clip, index)
-    return build_hand(rig, 'l') + build_hand(rig, 'r')
+def receipt(cache):
+    return body(cache).receipt()

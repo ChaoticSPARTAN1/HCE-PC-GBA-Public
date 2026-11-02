@@ -1,13 +1,14 @@
 """First-person viewmodels (240x160 idle + fire [+ charge], <= 15 shared colours) from the
-owned disc's fp weapon models and fp animation graphs, with ORIGINAL hands
-(fp_hands.py) hung on the animation's arm rig; no source character mesh is used.
+owned disc's fp weapon models, first-person hands and fp animation graphs.
+The globals hand-model dependency supplies full source geometry and skin weights.
 
-The source camera (70 degree vertical FOV at the origin, x forward) is kept;
-the output is the full 240x160 screen (70 degree horizontal FOV, no zoom), so
+The camera is at the source origin, looking +x. Output is the full 240x160
+screen at 70 degree horizontal FOV with no zoom, so
 the weapon sits exactly where the game puts it; the engine cuts it into 32x32 cells. Muzzle flashes come from the source flash bitmaps
 placed at the model's 'primary trigger' marker.
 """
 import math
+import hashlib
 import sys
 from pathlib import Path
 
@@ -59,13 +60,13 @@ def flash_sprite(cache, name, index):
 
 
 def posed_frame(cache, model_tag, graph, parts, clip, index):
-    """Source weapon posed by the source clip, plus original hands on the clip's arm rig."""
+    """Source weapon and source hands posed by the same animation graph."""
     posed = halo.skin_parts(parts, halo.posed_matrices(cache, model_tag, graph, clip, index))
     posed += fp_hands.build_hands(cache, graph, clip, index)
     return posed
 
 
-def marker_frame(cache, model_tag, graph, clip, index, name, overlays=()):
+def marker_matrix(cache, model_tag, graph, clip, index, name, overlays=()):
     """(position, barrel direction = marker local +x) of a model marker for one frame, or None."""
     gnodes = cache.graph_nodes(graph)
     names = [n['name'] for n in gnodes]
@@ -79,8 +80,14 @@ def marker_frame(cache, model_tag, graph, clip, index, name, overlays=()):
             node = mnodes[mk['node']]
             gi = names.index(node['name'])
             m = halo.multiply(world[gi], halo.orientation(mk['rotation'], mk['translation']))
-            return halo.transform_point(m, (0.0, 0.0, 0.0)), halo.transform_vector(m, (1.0, 0.0, 0.0))
+            return m
     return None
+
+
+def marker_frame(cache, model_tag, graph, clip, index, name, overlays=()):
+    matrix = marker_matrix(cache,model_tag,graph,clip,index,name,overlays)
+    if matrix is None:return None
+    return halo.transform_point(matrix,(0.0,0.0,0.0)),halo.transform_vector(matrix,(1.0,0.0,0.0))
 
 
 def fire_flash(image, cache, stem, model_tag, graph, clip, index, cam, overlays=()):
@@ -135,7 +142,7 @@ def set_view_stem(stem):
 
 
 def render_screen(posed, spill=0.3):
-    """Render at the game framing; the original hands' armour plates write team-key ids.
+    """Render at the game framing; source hand armor masks write team-key ids.
     spill: raster.glow halo threshold (NO_SPILL keeps emissive glow inside the silhouette)."""
     off = VIEW_OFFSET.get(_CURRENT_STEM[0])
     eye = tuple(off.get('eye', (0.0, 0.0, 0.0))) if off else (0.0, 0.0, 0.0)
@@ -369,7 +376,7 @@ def bake_needler_ammo(cache, asset, mt, graph, parts, idle, fire, fire_index, ca
     for n in range(ov.count):
         for clip, index, suffix in ((idle, 0, ''), (fire, fire_index, '_fire')):
             posed = halo.skin_parts(parts, halo.posed_matrices(cache, mt, graph, clip, index, overlays=[(ov, n)]))
-            posed += fp_hands.build_hands(cache, graph, clip, index)
+            posed += fp_hands.build_hands(cache, graph, clip, index, overlays=[(ov, n)])
             _, f = render_screen(posed, spill=NO_SPILL)
             im, keys = downsample_keys(f)
             if suffix == '_fire' and n == ov.count - 1:
@@ -473,20 +480,37 @@ def bake_weapon(cache, asset, stem):
         # sprites/flame.png), not part of the firing effect, so it is not stamped here.
         mf = marker_frame(cache, mt, graph, fire, fire_index, 'spawn fire')
         if mf:
-            flash = muzzle.composite(flash, cache, stem, mf[0], mf[1], cam, SS)
+            flash = muzzle.composite(flash, cache, stem, mf[0], mf[1], cam, SS, first_person=True,
+                                     marker_matrix=marker_matrix(cache,mt,graph,fire,fire_index,'spawn fire'))
     else:
         mf = marker_frame(cache, mt, graph, fire, fire_index, 'primary trigger')
         if mf:
-            flash = muzzle.composite(flash, cache, stem, mf[0], mf[1], cam, SS)
+            flash = muzzle.composite(flash, cache, stem, mf[0], mf[1], cam, SS, first_person=True,
+                                     marker_matrix=marker_matrix(cache,mt,graph,fire,fire_index,'primary trigger'))
     if mf:
         c = cam.to_camera(mf[0])
         if c[2] > raster.NEAR:
             px_, py_ = cam.project(c)
             anchor = [int(round(px_ / SS)), int(round(py_ / SS))]
     save_layer(flash, 'weapons/%s_flash.png' % asset)
+    if stem == 'pistol':
+        import pistol_flash
+        from common import write_json
+        source=pistol_flash.receipt(cache,marker_matrix(cache,mt,graph,fire,fire_index,'primary trigger'),cam,SS)
+        source['flash_png_sha256']=hashlib.sha256(out_path('weapons/pistol_flash.png').read_bytes()).hexdigest()
+        write_json('weapons/pistol_flash_source.json',source)
     variants = []
     if stem == 'assault rifle' and mf:
-        variants = muzzle.ar_star_variants(cache, mf[0], mf[1], cam, SS, SCREEN)
+        matrix=marker_matrix(cache,mt,graph,fire,fire_index,'primary trigger')
+        variants=[muzzle.composite(blank_layer(),cache,stem,mf[0],mf[1],cam,SS,first_person=True,
+                                  variant=i,marker_matrix=matrix) for i in range(4)]
+        import ar_flash
+        from common import write_json
+        write_json('weapons/assault_rifle_flash_source.json',dict(
+            effect=r'weapons\assault rifle\effects\fire bullet',camera='first person',
+            layers=ar_flash.source_layers(cache,True),
+            placement='source relative offsets/directions transformed by the primary-trigger marker',
+            shaping='source bitmap sequences only; weapon drawn over flash'))
         for i, var in enumerate(variants):
             save_layer(var, 'weapons/%s_flash_star_%d.png' % (asset, i))
     record_flash_layer(asset, anchor, len(variants))
@@ -516,7 +540,23 @@ def bake_weapon(cache, asset, stem):
     print('    %s: non-empty 32x32 cells %s of %d' % (asset, '/'.join(map(str, cells)), (SCREEN[0] // 32 + 1) * (SCREEN[1] // 32)))
     if stem == 'needler':
         bake_needler_ammo(cache, asset, mt, graph, parts, idle, fire, fire_index, cam)
-    return dict(fire_frame=fire_index, fire_clip=FIRE_CLIPS[stem], palette=len(pal), cells=cells, source=cache.name, meter=has_meter)
+    mask_receipts={}
+    for name,source_image,keys in zip(names,images,key_maps):
+        source_mask=bytes(bool(k and p[3]) for k,p in zip(keys,source_image.getdata()))
+        with Image.open(out_path(name)) as saved:
+            pixels=saved.convert('RGBA')
+            output_mask=bytes(bool(p[3] and p[:3] in TEAM_KEYS) for p in pixels.getdata())
+        if source_mask!=output_mask:raise ValueError('First-person armor mask changed: '+name)
+        mask_receipts[Path(name).name]=hashlib.sha256(source_mask).hexdigest()
+    report=dict(fire_frame=fire_index, fire_clip=FIRE_CLIPS[stem], palette=len(pal), cells=cells, source=cache.name,
+                meter=has_meter, hands=fp_hands.receipt(cache), model=mt.name, graph=graph.name, armor_mask_exact=True,
+                source_armor_masks_sha256=mask_receipts,
+                visible_armor_pixels=[sum(bool(k) for k in keys) for keys in key_maps],
+                outputs_sha256={Path(name).name:hashlib.sha256(out_path(name).read_bytes()).hexdigest() for name in names},
+                camera=dict(horizontal_fov_degrees=70, screen=list(SCREEN), source_origin=[0,0,0]))
+    from common import write_json
+    write_json('weapons/%s_source.json' % asset, report)
+    return report
 
 
 def main(only=None):

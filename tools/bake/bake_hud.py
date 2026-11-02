@@ -6,6 +6,7 @@ blips, cursor, hit marker, medal and shield bolt are drawn in the HUD style.
 The element rectangles are the ones the engine already uses (art/hud/hud.json).
 """
 import json
+import hashlib
 import math
 import struct
 import sys
@@ -422,22 +423,52 @@ def draw_grenades(cache, sheet, elements):
 
 
 def draw_weapon_icons(cache, sheet, elements):
-    for asset, stem in WEAPONS:
-        parts = bp.orient_world(stem, bp.load_world(weapon_cache(stem), 'weapons\\%s\\%s' % (stem, stem)))
-        im = bp.render_cell(parts, (0.3, 1.0, 0.6), cell=(16, 8), fill=0.92, edge=0.0, rig=bp.RIG)
-        # near-white neutral fill with subtle lit shading, then a 1 px dark outline into
-        # the transparent neighbours so the pictogram reads on any HUD plate
-        px = im.load()
-        for y in range(8):
-            for x in range(16):
-                r, g, b, a = px[x, y]
-                if a:
-                    l = (r * 0.3 + g * 0.59 + b * 0.11) / 255.0
-                    # two-tone so the pictogram never borrows a blended palette entry
-                    px[x, y] = ((222, 226, 230, 255) if l > 0.32 else GREY + (255,))
-        im = pixel.treat_edges(im, outline=DARK_GREY)
+    report = {'rule': 'Weapon HUD messaging sequence -> globals icon bitmap; alpha coverage pooled to 16x8 with preserved aspect ratio', 'weapons': {}}
+    review = Image.new('RGB', (360, len(WEAPONS) * 64), NAVY)
+    labels = ImageDraw.Draw(review)
+    for row, (asset, stem) in enumerate(WEAPONS):
+        cache = weapon_cache(stem)
+        weapon = cache.tag('weap', 'weapons\\%s\\%s' % (stem, stem))
+        hud = cache.dependency(weapon.address + cache.fields('Weapon')['hud interface'], 'wphi')
+        sequence = cache.value(hud.address, 'WeaponHUDInterface', 'messaging information sequence index', '<h')[0]
+        globals_tag = cache.tag('matg', r'globals\globals')
+        interface = cache.block(globals_tag.address + cache.fields('Globals')['interface bitmaps'], 'GlobalsInterfaceBitmaps', 1)
+        candidates = []
+        for address in interface:
+            for offset, field in cache.defs.fields('GlobalsInterfaceBitmaps'):
+                if field.type == 'TagDependency':
+                    dep = cache.dependency(address + offset)
+                    if dep and dep.group_name == 'hudg': candidates.append(dep)
+        if len(candidates) != 1: raise ValueError('Expected one sourced HUD globals tag')
+        hudg = candidates[0]
+        bitmap = cache.dependency(hudg.address + cache.fields('HUDGlobals')['icon bitmap'], 'bitm')
+        frames = cache.sprites(bitmap, sequence)
+        if not frames: raise ValueError('Required source messaging icon has no bitmap frames')
+        source = frames[0][0]
+        colour = cache.value(hudg.address, 'HUDGlobals', 'icon color', '<4f')[1:]
+        colour = tuple(max(0, min(255, round(v * 255))) for v in colour)
+        flags = cache.value(hud.address, 'WeaponHUDInterface', 'messaging information flags', '<B')[0]
+        if flags & 1: raise ValueError('%s uses a text icon; no bitmap substitute invented' % asset)
+        if flags & 2:
+            argb = cache.value(hud.address, 'WeaponHUDInterface', 'messaging information override icon color', '<I')[0]
+            colour = ((argb >> 16) & 255, (argb >> 8) & 255, argb & 255)
+        im = maxpool_fit(source, 16, 8, threshold=0.35, colour=colour)
+        wide = maxpool_fit(source, 32, 8, threshold=0.35, colour=colour)
+        wide.save(out_path('hud/weapon_icon_%s.png' % asset))
         e = elements['icon_' + asset]
         paste(sheet, im, e['x'], e['y'])
+        record = dict(cache=cache.name, weapon=weapon.name, hud=hud.name, hud_globals=hudg.name,
+            bitmap=bitmap.name, sequence=sequence, source_size=list(source.size), target_size=[16, 8], colour=colour,
+            source_rgba_sha256=hashlib.sha256(source.tobytes()).hexdigest())
+        report['weapons'][asset] = record
+        labels.text((4, row * 64 + 2), asset, fill=WHITE)
+        # Review at the original source size and 1x/2x GBA size.
+        review.paste(source, (4, row * 64 + 18), source)
+        review.paste(wide, (170, row * 64 + 30), wide)
+        twice = wide.resize((64, 16), Image.Resampling.NEAREST)
+        review.paste(twice, (205, row * 64 + 26), twice)
+    out_path('hud/weapon_icons.json').write_text(json.dumps(report, indent=2) + '\n')
+    review.save(out_path('hud/weapon_icons_review.png'))
 
 
 def draw_small(sheet, elements):

@@ -1,16 +1,20 @@
 """Cook baked Halo sound effects for the mixer: build/gen/sfx.bin, sfx.s, sfx_data.h.
 
 Reads assets-local/baked/audio/manifest.json + WAVs (8-bit mono, 13379 Hz,
-extracted from the user's owned disc). Missing events get length 0 and the
-game falls back to PSG beeps. Retail-derived; stays in build/.
+extracted from the user's owned disc). Missing required events stop the cook;
+source-defined silent/not-applicable events remain silent. Retail-derived; stays in build/.
 """
 import json
+import hashlib
 import sys
 import wave
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/'tools/bake/audio'))
+import xbox_sound
+import engine_contract
 AUDIO = ROOT / 'assets-local' / 'baked' / 'audio'
 OUT = ROOT / 'build' / 'gen'
 EVENTS = ['fire_pistol', 'fire_assault_rifle', 'fire_sniper_rifle', 'fire_rocket_launcher', 'fire_needler', 'fire_plasma_rifle',
@@ -33,9 +37,8 @@ LOOPS = ['plasma_pistol_charge', 'flame_loop']
 
 # The cursor tick is about -32 dBFS in the source, i.e. a few LSB at 8 bits: lift it.
 GAIN = {'menu_move': 6.0}
-# Character voice lines stay out (the player is an original soldier).
-DIALOG = 'dialog' + chr(92) * 2          # tag paths as they appear in the JSON-encoded manifest entry
-ANNOUNCER = DIALOG + 'multiplayer'      # the multiplayer announcer is the only voice used
+# The multiplayer unit's own dialogue is resolved from globals by the installer.
+EXCLUDE_TAGS = ()
 
 
 def ambient_header():
@@ -126,12 +129,22 @@ def ambient_events():
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    for e in ambient_events():                       # ambient_stream_0.. / ambient_forest_0.. once baked
-        if e not in EVENTS:
-            EVENTS.append(e)
     manifest = json.loads((AUDIO / 'manifest.json').read_text()) if (AUDIO / 'manifest.json').is_file() else {}
     entries = manifest.get('events', manifest)
+    if not isinstance(entries, dict) or not entries:
+        sys.exit('No source-derived audio manifest: run the installer audio stage')
+    if manifest.get('decoder_revision') != xbox_sound.DECODER_REVISION:
+        sys.exit('Stale Xbox ADPCM decode: regenerate the complete source audio set')
+    for name in entries:
+        if name not in EVENTS:
+            EVENTS.append(name)
+        if entries[name].get('loop') and name not in LOOPS:
+            LOOPS.append(name)
+    if len(EVENTS) > 255:
+        sys.exit('Audio event table exceeds its 8-bit index contract')
+    optional = set(manifest.get('missing', {}))
     blob = bytearray(); starts = []; lens = []; found = 0
+    shared, missing, records = {}, [], {}
     for name in EVENTS:
         e = entries.get(name) if isinstance(entries, dict) else None
         f = None
@@ -145,14 +158,18 @@ def main():
         path = AUDIO / f if f else AUDIO / (name + '.wav')
         data = b''
         tag = json.dumps(e) if e else ''
-        if DIALOG in tag and ANNOUNCER not in tag:
+        if any(x in tag for x in EXCLUDE_TAGS):
             path = Path('/nonexistent')
         if path.is_file():
+            if not isinstance(e, dict) or not e.get('source_sha256') or not e.get('file_sha256'):
+                sys.exit('%s lacks source provenance; rerun the installer audio stage' % name)
+            if hashlib.sha256(path.read_bytes()).hexdigest() != e['file_sha256']:
+                sys.exit('%s differs from its source bake receipt' % name)
             with wave.open(str(path)) as w:
                 if w.getframerate() != 13379:
                     sys.exit('%s: %d Hz, the mixer plays 13379 Hz' % (path.name, w.getframerate()))
                 if w.getnchannels() != 1 or w.getsampwidth() != 1:
-                    print('sfx: %s is not 8-bit mono, skipped (PSG fallback)' % path.name)
+                    sys.exit('sfx: %s is not 8-bit mono' % path.name)
                 if w.getnchannels() == 1 and w.getsampwidth() == 1:
                     raw = w.readframes(w.getnframes())
                     g = GAIN.get(name, 1.0)
@@ -160,9 +177,17 @@ def main():
                     found += 1
         if name in LOOPS and 0 < len(data) < 224:
             sys.exit('%s: a loop must be at least one mixer block (224 samples)' % name)
-        starts.append(len(blob)); lens.append(len(data))
-        blob += data
-        blob += bytes((-len(blob)) % 4)
+        if not data and name not in optional:
+            missing.append(name)
+        if data not in shared:
+            shared[data] = len(blob)
+            blob += data
+            blob += bytes((-len(blob)) % 4)
+        starts.append(shared[data]); lens.append(len(data))
+        records[name] = {'samples': len(data), 'offset': shared[data], 'source_tag': e.get('source_tag') if isinstance(e, dict) else None}
+    (OUT / 'sfx_report.json').write_text(json.dumps({'events': records, 'missing_required': missing, 'unique_payloads': len(shared), 'synthesized_fallbacks': False}, indent=2) + '\n')
+    if missing:
+        sys.exit('Required source audio missing/excluded: ' + ', '.join(missing))
     blob += bytes(256)
     (OUT / 'sfx.bin').write_bytes(blob)
     (OUT / 'sfx.s').write_text('.section .rodata\n.align 4\n.global sfx_pcm\nsfx_pcm:\n.incbin "build/gen/sfx.bin"\n')
@@ -170,7 +195,41 @@ def main():
     h += ['#define EV_%s %d' % (n.upper(), i) for i, n in enumerate(EVENTS)]
     h.append('static const unsigned int sfx_start[%d] = {%s};' % (len(EVENTS), ','.join(map(str, starts))))
     h.append('static const unsigned int sfx_len[%d] = {%s};' % (len(EVENTS), ','.join(map(str, lens))))
+    perm_first, perm_count, perm_events = [], [], []
+    for name in EVENTS:
+        variants = entries.get(name, {}).get('variation_events', [])
+        perm_first.append(len(perm_events)); perm_count.append(len(variants))
+        perm_events += [EVENTS.index(v) for v in variants]
+    h.append('static const unsigned short sfx_perm_first[%d] = {%s};' % (len(EVENTS), ','.join(map(str, perm_first))))
+    h.append('static const unsigned char sfx_perm_count[%d] = {%s};' % (len(EVENTS), ','.join(map(str, perm_count))))
+    h.append('static const unsigned char sfx_perm_events[%d] = {%s};' % (max(1, len(perm_events)), ','.join(map(str, perm_events or [0]))))
     h += ['#define EV_LOOP_%s 1' % n.upper() for n in LOOPS]
+    bindings = json.loads((AUDIO / 'bindings.json').read_text())['vehicles']
+    engine_rows = []
+    engine_modifiers = []
+    for key in ('warthog', 'ghost', 'scorpion', 'banshee', 'rwarthog', 'turret', 'warthog', 'wraith'):
+        tracks = bindings.get(key, {}).get('loops', [])
+        for slot in range(2):
+            track = tracks[slot] if slot < len(tracks) else {}
+            evs = track.get('events', {})
+            engine_rows += [EVENTS.index(evs[k]) if evs.get(k) else -1 for k in ('start', 'loop', 'end')]
+            engine_rows += [round(track.get('gain', 0) * 64)]
+            scale = track.get('scale', {})
+            if track and scale.get('revision') != engine_contract.REVISION:
+                sys.exit('%s: stale source engine-scale receipt; rerun audio binding stage' % key)
+            mods = [scale.get('input', 0) if scale.get('supported') else 0]
+            for phase in ('start', 'loop', 'end'):
+                m = track.get('phase_modifiers', {}).get(phase, {})
+                if m and (m['zero_gain_modifier'] != 1 or m['one_gain_modifier'] != 1):
+                    sys.exit('%s: source engine gain modulation needs runtime support' % key)
+                mods += [round(m.get(p + '_pitch_modifier', 1) * 4096) for p in ('zero', 'one')]
+            engine_modifiers.append(mods)
+            if evs.get('loop') and lens[EVENTS.index(evs['loop'])] < 224:
+                sys.exit('%s: native engine loop is shorter than a mixer block' % key)
+    h.append('static const short vehicle_engine[8][2][4] = {%s};' % ','.join(
+        '{%s}' % ','.join('{%s}' % ','.join(map(str, engine_rows[t * 8 + s * 4:t * 8 + s * 4 + 4])) for s in range(2)) for t in range(8)))
+    h.append('static const short vehicle_engine_scale[8][2][7] = {%s}; // source input, start/loop/end pitch endpoints Q12; gains unity' % ','.join(
+        '{%s}' % ','.join('{%s}' % ','.join(map(str, engine_modifiers[t * 2 + s])) for s in range(2)) for t in range(8)))
     h += ambient_header()
     (OUT / 'sfx_data.h').write_text('\n'.join(h) + '\n')
     print('sfx: %d of %d events, %d bytes' % (found, len(EVENTS), len(blob)))

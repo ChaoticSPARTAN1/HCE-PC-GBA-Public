@@ -5,8 +5,12 @@
 
 volatile u32 vblank_count;
 static volatile u16 vb_pressed;      // edges seen by the VBlank sampler since last tick
+static volatile u16 vb_chords;
 static u16 prev_keys;
-u16 key_held, key_hit;
+u16 key_held, key_hit, key_chords;
+u16 key_start_age, key_select_age;
+EWRAM_BSS static volatile u32 vb_start_at,vb_select_at;
+EWRAM_BSS static volatile u16 vb_start_age,vb_select_age;
 // Triple buffering: three 120x80 views fit in the two Mode 4 pages (BG2's
 // reference point selects the top or bottom 80 rows), so a finished frame is
 // queued for the next VBlank and drawing continues at once in the third.
@@ -28,9 +32,12 @@ __attribute__((section(".ewram"))) MatchSetup setup = { 3, 1, 15, 10, { 1, 0 }, 
 // stub). Bit 15 of dbg_keys marks an override; zero on real hardware.
 volatile u16 dbg_keys;
 volatile u16 dbg_bg2pd = 0x100;     // mirror of write-only BG2PD for the harness compositor
+volatile u16 dbg_bg2pa = 0x100;
 volatile u16 dbg_autoplay;
 
 void audio_vblank(void);
+void oam_commit(void);
+void hud_queue(void);
 #include "link.h"
 #define IRQ_TIMER3 0x0040
 #define IRQ_SERIAL 0x0080
@@ -53,13 +60,21 @@ __attribute__((used)) static void IWRAM_CODE isr_body(void) {
         audio_vblank();              // first: keeps the sound DMA in step with the frame
         vblank_count++;
         u16 k = (dbg_keys & 0x8000) ? (dbg_keys & 0x03FF) : (~REG_KEYINPUT & 0x03FF);
+        u16 pressed=k&~prev_keys,released=prev_keys&~k;
+        if (pressed&KEY_START) vb_start_at=vblank_count;
+        if (pressed&KEY_SELECT) vb_select_at=vblank_count;
+        if ((k|released)&KEY_START) { u32 age=vblank_count-vb_start_at; vb_start_age=age>65535 ? 65535 : age; }
+        if ((k|released)&KEY_SELECT) { u32 age=vblank_count-vb_select_at; vb_select_age=age>65535 ? 65535 : age; }
         vb_pressed |= k & ~prev_keys;
+        if ((k & (KEY_L | KEY_R)) == (KEY_L | KEY_R) && ((k & ~prev_keys) & (KEY_L | KEY_R))) vb_chords |= INPUT_CHORD_LR;
+        if ((k & (KEY_START | KEY_SELECT)) == (KEY_START | KEY_SELECT) && ((k & ~prev_keys) & (KEY_START | KEY_SELECT))) vb_chords |= INPUT_CHORD_ST;
         prev_keys = k;
         int b = buf_pend;
         if (b >= 0) {
             REG_DISPCNT = (REG_DISPCNT & ~DCNT_PAGE) | buf_page[b];
             REG_BG2Y = buf_row[b] << 8;
             if (oam_pend_ready) {            // DMA0: main code owns DMA3
+                oam_commit();
                 REG_DMA0SAD = (u32)oam_pend; REG_DMA0DAD = (u32)OAM; REG_DMA0CNT = DMA_ENABLE | DMA_32 | 256;
                 oam_pend_ready = 0;
             }
@@ -94,16 +109,41 @@ __attribute__((section(".iwram"), target("arm"), naked, noinline)) static void i
 volatile u16 dbg_tap_mask, dbg_tap_ticks;
 void input_frame(void) {
     static u8 tap_on;
+    static u16 tap_age;
+    static u16 tap_release_mask,tap_release_age;
     REG_IME = 0;
     key_hit = vb_pressed;
     vb_pressed = 0;
+    key_chords = vb_chords;
+    vb_chords = 0;
     key_held = prev_keys;
+    key_start_age=vb_start_age;key_select_age=vb_select_age;
     REG_IME = 1;
-    if (dbg_tap_ticks == 0x8000) { key_hit |= dbg_tap_mask; dbg_tap_ticks = 0; }   // edge only: a tap between two ticks
+    if (!dbg_tap_ticks && tap_release_mask) {
+        if (tap_release_mask&KEY_START) key_start_age=tap_release_age;
+        if (tap_release_mask&KEY_SELECT) key_select_age=tap_release_age;
+        tap_release_mask=0;
+    }
+    if (dbg_tap_ticks == 0x8000) {
+        key_hit |= dbg_tap_mask;
+        if ((dbg_tap_mask & (KEY_L | KEY_R)) == (KEY_L | KEY_R)) key_chords |= INPUT_CHORD_LR;
+        if ((dbg_tap_mask & (KEY_START | KEY_SELECT)) == (KEY_START | KEY_SELECT)) key_chords |= INPUT_CHORD_ST;
+        if (dbg_tap_mask&KEY_START) key_start_age=0;
+        if (dbg_tap_mask&KEY_SELECT) key_select_age=0;
+        dbg_tap_ticks=0;
+    }
     else if (dbg_tap_ticks) {
-        if (!tap_on) { key_hit |= dbg_tap_mask; tap_on = 1; }
+        if (!tap_on) {
+            key_hit |= dbg_tap_mask;tap_age=0;
+            if ((dbg_tap_mask & (KEY_L | KEY_R)) == (KEY_L | KEY_R)) key_chords |= INPUT_CHORD_LR;
+            if ((dbg_tap_mask & (KEY_START | KEY_SELECT)) == (KEY_START | KEY_SELECT)) key_chords |= INPUT_CHORD_ST;
+            tap_on=1;
+        }
+        if (tap_age<65533) tap_age+=2;
+        if (dbg_tap_mask&KEY_START) key_start_age=tap_age;
+        if (dbg_tap_mask&KEY_SELECT) key_select_age=tap_age;
         key_held |= dbg_tap_mask;
-        dbg_tap_ticks--;
+        if (--dbg_tap_ticks == 0) { tap_on=0;tap_release_mask=dbg_tap_mask;tap_release_age=tap_age; }
     } else tap_on = 0;
 }
 
@@ -123,7 +163,10 @@ void video_init_mode4(void) {
     REG_DISPCNT = DCNT_MODE4 | DCNT_BG2 | DCNT_OBJ | DCNT_OBJ_1D;
     REG_BG2CNT = 3;                  // lowest priority so every sprite draws over the world
     // 120 doubled-byte pixels per 240-byte row horizontally 1:1, rows doubled.
-    REG_BG2PA = 0x100; REG_BG2PB = 0; REG_BG2PC = 0; REG_BG2PD = 0x80; dbg_bg2pd = 0x80;
+    render_resize(profile.view_scale);
+    dbg_bg2pa = (render_width * 512 + 120) / 240;
+    dbg_bg2pd = (render_height * 256 + 80) / 160;
+    REG_BG2PA = dbg_bg2pa; REG_BG2PB = 0; REG_BG2PC = 0; REG_BG2PD = dbg_bg2pd;
     REG_BG2X = 0; REG_BG2Y = 0;
     buf_pend = -1; buf_disp = 0; buf_draw = 1; oam_pend_ready = 0;
 }
@@ -138,7 +181,7 @@ void video_init_menu(const u16 *pal) {
     REG_IME = 1;
     REG_DISPCNT = DCNT_MODE4 | DCNT_BG2;
     REG_BG2CNT = 3;
-    REG_BG2PA = 0x100; REG_BG2PB = 0; REG_BG2PC = 0; REG_BG2PD = 0x100; dbg_bg2pd = 0x100;
+    REG_BG2PA = 0x100; REG_BG2PB = 0; REG_BG2PC = 0; REG_BG2PD = 0x100; dbg_bg2pd = dbg_bg2pa = 0x100;
     REG_BG2X = 0; REG_BG2Y = 0;
     buf_disp = 0;
     for (int i = 0; i < 256; i++) PAL_BG[i] = pal[i];
@@ -157,8 +200,9 @@ void oam_commit(void);
 
 void video_flip(void) {
     while (buf_pend >= 0) video_wait_vblank();     // previous frame not shown yet (> 60 fps)
-    if (oam_ready) { dma3_copy32(oam_pend, oam_shadow, 256); oam_ready = 0; oam_pend_ready = 1; }
+    if (oam_ready) { dma3_copy32(oam_pend, oam_shadow, 256); hud_queue(); oam_ready = 0; oam_pend_ready = 1; }
     int free_buf = 3 - buf_disp - buf_draw;        // nothing queued, so buf_disp is stable here
+    __asm__ volatile("" ::: "memory");
     buf_pend = buf_draw;
     buf_draw = free_buf;
 }
@@ -259,6 +303,7 @@ int main(void) {
     profile_load();
     setup.suicide_penalty = profile.suicide_penalty;   // the saved Quick Battle choice
     setup.ladders = profile.ladders;
+    setup.pistol_auto = profile.pistol_auto;
     void controls_sensors(void);
     controls_sensors();              // opt-in sensor probe for the saved settings (motion aim / rumble)
     render_init();
