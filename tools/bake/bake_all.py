@@ -8,6 +8,7 @@ Invader's tag layouts; see sources.py. Nothing retail-derived leaves
 assets-local/ (git-ignored). Player sheets use the owned multiplayer model and
 weapon-class animation graph; the profile changes only source armor-mask pixels.
 """
+import os
 import sys
 import time
 from pathlib import Path
@@ -18,11 +19,17 @@ sys.dont_write_bytecode = True
 
 import sources  # noqa: E402
 
-STAGES = ['viewmodels', 'melee', 'soldier_weapons', 'soldier_seated', 'player_palette', 'pickups', 'effects2', 'vehicle_fx', 'streaks', 'flame', 'powerfx', 'impacts', 'supercombine', 'decals', 'tuning', 'hud', 'vehicle_hud', 'font_small', 'menu', 'map_cards', 'sky', 'world', 'water', 'scenery']
+STAGES = ['viewmodels', 'melee', 'soldier_weapons', 'soldier_seated', 'player_palette', 'pickups', 'effects2', 'vehicle_fx', 'streaks', 'flame', 'powerfx', 'impacts', 'supercombine', 'decals', 'tuning', 'hud', 'vehicle_hud', 'font_small', 'menu', 'map_cards', 'sky', 'world', 'scenery']
 
 
 def main(argv):
-    wanted = [a for a in argv if a in STAGES + ['preview', 'check']] or STAGES + ['preview', 'check']
+    if 'water' in argv:
+        print('The authored water tint is not a source bake. Use water_preview explicitly for developer inspection.')
+        return 2
+    wanted = [a for a in argv if a in STAGES + ['preview', 'check', 'water_preview']] or STAGES + ['preview', 'check']
+    if 'water_preview' in wanted and os.environ.get('HCE_GBA_REQUIRE_BAKED') == '1':
+        print('Installer builds keep the owned water material; authored water previews are disabled.')
+        return 2
     missing = sources.check()
     if missing and any(s in wanted for s in STAGES):
         print('Owned source data not found:')
@@ -118,10 +125,10 @@ def main(argv):
         print('== world (Battle Creek BSP materials, vertex lightmap colours, glowing powerups)')
         import bake_world
         bake_world.main()
-    if 'water' in wanted:
-        print('== water (Battle Creek creek material + animated frames; after world)')
+    if 'water_preview' in wanted:
+        print('== developer water preview (authored tint and animation; replaces source water only by explicit request)')
         import bake_water
-        bake_water.main()
+        bake_water.main(allow_preview=True)
     if 'scenery' in wanted:
         print('== scenery (placed scenario objects -> HFXMESH1)')
         import bake_scenery

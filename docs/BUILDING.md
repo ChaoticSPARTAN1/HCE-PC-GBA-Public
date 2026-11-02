@@ -38,16 +38,17 @@ On Options, choose **Tested build (optional)**, or pass
 `--reference-build <folder>`. The separate folder must contain exactly one
 `.gba` and one `.elf`. Keep the Build ROM stage enabled. The installer hashes
 these reference files, runs independent comparison after compilation, and
-checks the resulting report against the current ROM hash before reporting
-success or copying to a card. A missing/stale report, changed reference or any
+shows a separate verification stage after compilation, and checks the report
+against the current ROM hash before reporting success or copying to a card.
+After a successful match, the Done page can open the local report folder. A missing/stale report, changed reference or any
 unexplained ROM difference stops completion and copying. Only the cartridge
 title and its header checksum may differ.
 
 Leave the field empty for an ordinary build. A mismatch records a difference;
 it does not decide which version is more faithful. Investigate the source
 recipes and version deliberately. Do not replace freshly extracted graphics or
-audio with old bakes just to force equality. The optional GUI field and a full
-fresh installation must be tested separately from command-planning unit tests.
+audio with old bakes just to force equality. The GUI field/navigation has been observed; successful final verification and
+a full fresh installation remain separate from command-planning unit tests.
 
 ## Rebuild
 
@@ -73,6 +74,12 @@ interface code remain in source; protected hand-drawn title/character generator
 scripts are excluded. No extracted image, sample, mesh or generated ROM table
 is committed. Source and output guards must pass; a missing required owned bake
 is an installation failure, not permission to substitute preview art or silence.
+
+The normal pipeline retains owned-source water materials and does not run the
+stylized water preview. That developer preview requires its explicit flag and
+is refused in strict installer mode. Source-material checks reject both its
+new marker and the older cached-preview note; regenerate affected world
+materials from the owned files rather than accepting the preview as an install.
 
 ## Developer checks
 

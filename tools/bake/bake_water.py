@@ -1,4 +1,4 @@
-"""Battle Creek water: re-bake the swat material (world/mat_63.png) as deep blue-violet
+"""Developer-only water preview: re-bake world/mat_63.png as deep blue-violet
 water with rippling lavender-white crests, plus animated frames.
 
 Runs after bake_world.py and rewrites the water texture + its materials.json entry in
@@ -9,10 +9,14 @@ map) gives the crest pattern, scrolled per frame along the tag's four ripple lay
 (animation angle / velocity / contribution). Palette (hand-chosen, see PALETTE) replaces
 the source's flat blue tint; the view tint in materials.json becomes deep blue-violet.
 
-    python -B tools/bake/bake_water.py
+This is an authored preview, not the owned material used by the installer.
+
+    python -B tools/bake/bake_water.py --preview-stylized-water
 """
+import argparse
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -128,7 +132,9 @@ def bake_frame(flow, normals, nw, nh, layers, t):
     return out
 
 
-def main():
+def main(allow_preview=False):
+    if not allow_preview or os.environ.get('HCE_GBA_REQUIRE_BAKED') == '1':
+        raise ValueError('Authored water styling requires an explicit developer preview outside installer mode')
     mats_path = OUT / 'world' / 'materials.json'
     data = json.loads(mats_path.read_text())
     mats = data['materials'] if isinstance(data, dict) else data
@@ -153,6 +159,7 @@ def main():
     entry['frames'] = names
     entry['frame_rate_hz'] = FRAME_RATE_HZ
     entry['palette_colours'] = len(pal)
+    entry['developer_preview'] = 'authored-water-style-v1'
     entry['note'] = ('water re-baked by bake_water.py: deep blue-violet depth ramp from the source flow map, '
                      'lavender-white crests from the ripple normal map scrolled along the tag\'s ripple layers; '
                      'banks as authored. frames loop at frame_rate_hz; mat_%02d.png = frame 0.' % index)
@@ -172,4 +179,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--preview-stylized-water', action='store_true', required=True)
+    args=parser.parse_args()
+    main(allow_preview=args.preview_stylized_water)

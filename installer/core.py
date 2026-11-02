@@ -459,9 +459,9 @@ def steps(s, report):
             [s['make'],'MAPS='+' '.join(order)],
             [py,'-B','tools/verify_install_outputs.py','--phase','built','--maps',*order]]))
         if report.get('reference_build'):
-            out[-1][2].append([py,'-B','tools/verify_install_parity.py',
+            out.append(('verify','Compare installed ROM with the tested build',[[py,'-B','tools/verify_install_parity.py',
                 '--reference',report['reference_build']['folder'],'--candidate',str(ROOT/'build'),
-                '--allow-header-title','--report',str(ROOT/'build/gen/install-parity.json')])
+                '--allow-header-title','--report',str(ROOT/'build/gen/install-parity.json')]]))
     return out
 
 

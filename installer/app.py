@@ -194,8 +194,9 @@ class App:
         sf = ttk.Frame(self.body)
         sf.pack(fill='x', pady=6)
         extra=[('prepare','Prepare retail PC converter inputs')] if self.report and self.report.get('normalization') else []
-        for k, label in extra + STAGE_LABELS + [('sd', 'Copy to SD')]:
-            if k=='prepare':
+        verification=[('verify','Compare against the tested build')] if self.s.get('reference_build') else []
+        for k, label in extra + STAGE_LABELS + verification + [('sd', 'Copy to SD')]:
+            if k in ('prepare','verify'):
                 lbl=ttk.Label(sf,text='   '+label,style='Sub.TLabel');lbl.pack(anchor='w');self.step_labels[k]=(lbl,label)
                 continue
             if (k == 'sd' and not self.s.get('sd_copy')) or (k != 'sd' and not self.s['stages'].get(k)):
@@ -225,6 +226,7 @@ class App:
                 ttk.Label(self.body, text=line,wraplength=700).pack(anchor='w')
             if r.get('reference_verification'):
                 ttk.Label(self.body,text='Matches the tested build (cartridge label may differ).',style='Ok.TLabel').pack(anchor='w',pady=(6,0))
+                ttk.Button(self.body,text='Open verification report folder',command=lambda:core.open_folder(r['reference_verification']['report'])).pack(anchor='w')
             if r.get('sd'):
                 ttk.Label(self.body, text='Copied to %s (read back OK)' % r['sd']['path'], style='Ok.TLabel',wraplength=700).pack(anchor='w', pady=(6, 0))
                 for m in r['sd']['moved']:

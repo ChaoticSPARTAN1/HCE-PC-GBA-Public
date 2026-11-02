@@ -6,6 +6,11 @@ ROOT=Path(__file__).resolve().parents[1];BAKED=ROOT/'assets-local/baked';GEN=ROO
 
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 
+def verify_source_materials(folder,name):
+    materials=json.loads((Path(folder)/'materials.json').read_text())['materials']
+    if any(row.get('developer_preview') or str(row.get('note','')).startswith('water re-baked by bake_water.py:') for row in materials):
+        raise ValueError('Authored water preview is not a source install; rebake world materials: '+name)
+
 def verify_armor_mask(file,digest,shades=False):
     if Path(file).name!=file:raise ValueError('Invalid first-person mask filename')
     keys={(255,0,255):1,(192,0,192):2,(128,0,128):3}
@@ -163,6 +168,8 @@ def verify(phase,maps):
     for path in required:
         if not path.is_file():raise FileNotFoundError('Missing prepared source asset: '+str(path.relative_to(ROOT)))
     for name in maps:
+        world=BAKED/'world' if name=='beavercreek' else BAKED/'maps'/name/'world'
+        verify_source_materials(world,name)
         c=read_cook(name)
         fx_palette.validate(c['pal'],c['meta'],protected_profile)
         if palette_recipe is not None:
