@@ -1,4 +1,4 @@
-"""World soldier sheet (sprites/soldier.png): 8 facings x 5 rows of 24x32 cells,
+"""World soldier sheet (sprites/spartan.png): 8 facings x 5 rows of 24x32 cells,
 <= 32 colours including the three exact team keys, rendered from the original
 soldier model in soldier.py with the shared normal-lit rasterizer.
 """
@@ -57,7 +57,7 @@ def main():
         sheet = Image.new('RGBA', (CELL[0] * 8, CELL[1] * 5), (0, 0, 0, 0))
         for i, im in enumerate(quant):
             sheet.paste(im, ((i % 8) * CELL[0], (i // 8) * CELL[1]))
-        pixel.save(sheet, out_path('sprites/soldier.png'))
+        pixel.save(sheet, out_path('sprites/spartan.png'))
     return dict(colours=len(pixel.opaque_colours(sheet)), keys_present=all(k in pixel.opaque_colours(sheet) for k in KEYS))
 
 

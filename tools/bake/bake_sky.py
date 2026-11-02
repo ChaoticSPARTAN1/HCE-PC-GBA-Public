@@ -288,4 +288,4 @@ def main(name='beavercreek'):
 
 
 if __name__ == '__main__':
-    main(*sys.argv[1:2])                 # exit 0: main() returns the colour count, not a status
+    sys.exit(main(*sys.argv[1:2]))

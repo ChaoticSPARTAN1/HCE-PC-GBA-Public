@@ -35,10 +35,16 @@ def verify_pickups(folder):
             raise ValueError('Stale source pickup bounds: '+str(index))
 
 def verify(phase,maps):
+    import cook_art
     import cook_vehicles
     import fx_palette
     import mortar_glow
     from pack_maps import read_cook
+    baked_art_inputs=cook_art.require_baked_inputs(maps)
+    palette_recipe=None
+    if os.environ.get('HCE_GBA_REQUIRE_BAKED')=='1':
+        import palette_basis
+        palette_recipe=palette_basis.certificate(cook_art,palette_basis.images(cook_art))
     required=[]
     protected_profile=fx_palette.source(BAKED)
     source_glow=mortar_glow.load(BAKED)
@@ -159,6 +165,10 @@ def verify(phase,maps):
     for name in maps:
         c=read_cook(name)
         fx_palette.validate(c['pal'],c['meta'],protected_profile)
+        if palette_recipe is not None:
+            recorded=c['meta'].get('palette_basis',{})
+            if any(recorded.get(key)!=value for key,value in palette_recipe.items()):
+                raise ValueError('Missing or stale world palette source recipe: '+name)
         if c['defs'].get('WORLD_MATERIAL_BITS')!=10:raise ValueError('Legacy world material packing: '+name)
         if c['stats'].get('collision_vertices_out_of_range'):
             clipping=c['stats'].get('collision_range_clip',{})
@@ -179,8 +189,20 @@ def verify(phase,maps):
             raise ValueError('Fallback sky lacks its owned ring plate: '+name)
         if not c['defs'].get('WORLD_SKY') or (c['defs'].get('WORLD_SKY_W'),c['defs'].get('WORLD_SKY_H'),c['defs'].get('WORLD_SKY_HORIZON'))!=(sky_meta['width'],sky_meta['height'],sky_meta['horizon_row']):
             raise ValueError('Cooked sky missing or stale: '+name)
-    result=dict(schema='hce-gba-installer-output-v4',phase=phase,maps=maps,prepared_files=len(required))
+    result=dict(schema='hce-gba-installer-output-v4',phase=phase,maps=maps,prepared_files=len(required),
+                baked_art_inputs_verified=True,required_art_files=len(baked_art_inputs['files']))
     if phase=='built':
+        art_report=json.loads((GEN/'art_report.json').read_text())
+        if any(art_report.get(name) is not True for name in ('hud','font','title','menu_bg','map_preview')) or art_report.get('menu_anim_frames')!=16:
+            raise ValueError('Cooked art contains a placeholder or missing source animation')
+        inputs_path=GEN/'art_inputs.json'
+        if cook_art.require_baked() and not inputs_path.is_file():
+            raise ValueError('Missing strict baked-art input receipt')
+        if inputs_path.is_file():
+            inventory=json.loads(inputs_path.read_text())
+            expected=cook_art.require_baked_inputs()
+            if inventory!=expected:
+                raise ValueError('Cooked source-art input hashes changed; recook the art')
         glow_report=json.loads((GEN/'mortar_glow.json').read_text())
         if (glow_report['source']['png_sha256']!=source_glow['proof']['source']['png_sha256'] or
             glow_report['indices_sha256']!=source_glow['proof']['indices_sha256'] or glow_report['classes']!=32):

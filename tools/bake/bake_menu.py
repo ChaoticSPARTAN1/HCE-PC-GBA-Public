@@ -227,25 +227,25 @@ def shadow_text(base, text_im, pos):
     return composite_opaque(base, text_im, pos)
 
 
-def title_text(cache, frame_im):
-    """Text-only "HCE+PC GBA" title in the project's original 5x7 font
-    (font8_glyphs.py), scaled 2x and centred over a soft dark band."""
-    sheet = bake_font8()
-    text, scale, colour = 'HCE+PC GBA', 2, (240, 246, 255)
-    mark = Image.new('RGBA', (len(text) * 8 * scale, 8 * scale), colour + (0,))
-    for i, ch in enumerate(text):
-        code = ord(ch)
-        sx, sy = ((code - 32) % 16) * 8, ((code - 32) // 16) * 8
-        cell = sheet.crop((sx, sy, sx + 8, sy + 8)).resize((8 * scale, 8 * scale), Image.Resampling.NEAREST)
-        glyph = Image.new('RGBA', cell.size, colour + (255,))
-        glyph.putalpha(cell.split()[3])
-        mark.alpha_composite(glyph, (i * 8 * scale, 0))
+def title_wordmark(cache, frame_im):
+    logo = cache.image(cache.tag('bitm', 'ui\\shell\\main_menu\\halo_logo')).convert('RGBA')
+    # the widget shows the bitmap 1:1 on the 640-wide screen at y=28; the wordmark sits in x 60..590, y 90..175
+    logo = logo.crop((0, 0, 640, 256))
+    # scale 640x480 -> 240x160 : x 0.375, y 0.3333 (keep source aspect by using 0.36 both ways)
+    w = 150
+    scale = w / 530.0
+    crop = logo.crop((55, 85, 595, 185))
+    mark = crop.resize((int(540 * scale), int(100 * scale)), Image.Resampling.BOX)
+    # the logo alpha is soft; harden the outer glow a little so it survives quantisation
+    a = mark.split()[3].point(lambda v: min(255, int(v * 1.35)))
+    mark.putalpha(a)
     x = (SCREEN[0] - mark.width) // 2
-    y = 24
+    y = 14
+    # soft dark band behind the wordmark so it reads over the bright ring surface
     band = Image.new('L', frame_im.size, 0)
     bp = band.load()
     for yy in range(frame_im.height):
-        d = abs(yy - (y + mark.height // 2)) / 26.0
+        d = abs(yy - (y + mark.height // 2 + 6)) / 34.0
         v = int(max(0.0, 1.0 - d * d) * 150)
         for xx in range(frame_im.width):
             bp[xx, yy] = v
@@ -253,6 +253,11 @@ def title_text(cache, frame_im):
     shade.putalpha(band)
     out = composite_opaque(frame_im, shade, (0, 0))
     out = shadow_text(out, mark, (x, y))
+    font = SourceFont(cache)
+    sub = font.render('COMBAT EVOLVED', scale=1.0, color=(240, 246, 255), spacing=2)
+    out = shadow_text(out, sub, ((SCREEN[0] - sub.width) // 2, y + mark.height - 1))
+    gba = font.render('GBA', scale=0.5, color=(255, 255, 255))
+    out = shadow_text(out, gba, (SCREEN[0] - gba.width - 6, SCREEN[1] - gba.height - 3))
     return out, dict(x=x, y=y, w=mark.width, h=mark.height)
 
 
@@ -359,11 +364,13 @@ def read_layout(cache, title_box):
     item_w = item['bounds'][3] - item['bounds'][1]
     a, r, g, b = item['text_color']
     text = [int(round(c * 255)) for c in (r, g, b)]
+    logo_child = next((c for c in menu['children'] if c['tag'] and 'halo_logo' in c['tag']), None)
     layout = {
         'screen': list(SCREEN),
         'frames': FRAMES,
-        'source': 'ui.map main_menu, main_menu_select_list and main_menu_item_load_camp widgets, scaled 640x480->240x160',
-        'title': dict(title_box, note='original text title placed by this baker'),
+        'source': 'ui.map DeLa ui\\shell\\main_menu\\{main_menu,main_menu_select_list,main_menu_item_load_camp,halo_logo} scaled 640x480->240x160',
+        'title': dict(title_box, source_y_640x480=logo_child['vertical'] if logo_child else 28,
+                      note='wordmark crop of ui\\shell\\main_menu\\halo_logo, placed by this baker'),
         'items': {
             'x': int(round(rows[0]['horizontal'] * sx)),
             'y': int(round(rows[0]['vertical'] * sy)),
@@ -412,7 +419,7 @@ def main(frames=FRAMES, quick=False):
             pixel.save(q, out_path('menu/main_anim_%02d.png' % i))
     report['anim'] = dict(frames=frames, colours=len(pal))
     with Timer('title_bg'):
-        title, box = title_text(cache, images[0])
+        title, box = title_wordmark(cache, images[0])
         (tq,), tpal = pixel.quantise([title], 200)
         pixel.save(tq, out_path('menu/title_bg.png'))
         report['title_bg'] = len(tpal)

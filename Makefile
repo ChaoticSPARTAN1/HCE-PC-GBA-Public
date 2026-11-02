@@ -61,7 +61,7 @@ all: $(TARGET).gba
 # Sprite sheets that are not world palette inputs (cook_art.py world_sprite_images): a new one
 # must not re-cook every world.
 NOT_PALETTE := assets-local/baked/sprites/soldier_seated.png assets-local/baked/sprites/mortar_core.png
-COOK_DEPS := tools/cook_map.py tools/cook_battle_creek.py tools/collision_geometry.py tools/cook_art.py tools/pvs_battle_creek.py tools/fx_palette.py
+COOK_DEPS := tools/cook_map.py tools/cook_battle_creek.py tools/collision_geometry.py tools/cook_art.py tools/pvs_battle_creek.py tools/fx_palette.py tools/palette_basis.py
 world_dir = $(if $(filter beavercreek,$(1)),assets-local/baked/world,assets-local/baked/maps/$(1)/world)
 
 .SECONDEXPANSION:
@@ -114,7 +114,7 @@ $(OBJ)/music.o: $(GEN)/music.s $(GEN)/music.bin | $(OBJ)
 	$(CC) $(ARCH) -c $< -o $@
 
 $(OBJ)/audio.o: $(GEN)/music.h $(GEN)/sfx_data.h
-$(OBJ)/game.o $(OBJ)/text_sound.o $(OBJ)/menu.o: $(GEN)/sfx_data.h
+$(OBJ)/text_sound.o $(OBJ)/menu.o $(OBJ)/game.o: $(GEN)/sfx_data.h
 
 # Game sound effects baked from the owned disc (tools/bake/audio), mixed at runtime.
 $(GEN)/sfx.bin $(GEN)/sfx.s $(GEN)/sfx_data.h &: tools/cook_sfx.py tools/bake/audio/engine_contract.py tools/bake/audio/xbox_sound.py $(wildcard assets-local/baked/audio/*.wav assets-local/baked/audio/*.json)

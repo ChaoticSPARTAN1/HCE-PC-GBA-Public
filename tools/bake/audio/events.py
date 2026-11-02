@@ -103,7 +103,7 @@ EVENTS = [
      'lsnd sound\\sfx\\ui\\shield_low loop track (3.62 s steady warning hum, source peak -14.5 dBFS). One autocorrelation period (0.5043 s) cut from 0.6 s in, 30 ms crossfade; loop the whole file',
      {'loop': dict(offset=0.6, seconds=0.5043, crossfade=0.03)}),
     ('hit_flesh', BC, I + 'impacts\\fleshhit', 0, 'impact', 0.3, 'proj bullet material response 11 (flesh) default effect'),
-    ('death', BC, '', 0, 'feedback', None, 'Resolved from multiplayer unit dialogue by bindings.resolve'),
+    ('death', BC, 'sound\\dialog\\chief\\deathquiet', 3, 'feedback', 0.9, 'player death grunt; permutation 3 (1.2 s) - permutations 0-2 are sub-0.5 s gasps'),
 
     ('pickup_weapon', BC, W + 'weapon_pickup_ammo\\ar_ammo', 0, 'ui', None, 'weap assault rifle "pickup sound" field (CE has no separate weapon-pickup cue)'),
     ('pickup_ammo', BC, W + 'weapon_pickup_ammo\\pistol_ammo', 0, 'ui', None, 'eqip pistol ammo "pickup sound"'),

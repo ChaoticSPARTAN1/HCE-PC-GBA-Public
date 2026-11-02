@@ -12,11 +12,11 @@ static const char *const row_names[CR_ROWS] = {
     "CALIBRATE", "BUTTON GUIDE" };
 static const char *const motion_names[MOTION_MODES] = { "OFF", "GYRO TURN", "TILT LOOK", "TILT FULL" };
 static const char *const assist_names[ASSIST_LEVELS] = { "OFF", "LOW", "NORMAL", "HIGH", "MAX" };
-static const char *const layout_names[LAYOUTS] = { "HCE", "CLASSIC" };
+static const char *const layout_names[LAYOUTS] = { "HALO", "CLASSIC" };
 
-// Simulated sensor modifier: L in CLASSIC; A + B together in HCE (L throws there).
+// Simulated sensor modifier: L in CLASSIC; A + B together in HALO (L throws there).
 int controls_sim_modifier(u16 k) {
-    return profile.layout == LAYOUT_HCE ? (k & KEY_A) && (k & KEY_B) : (k & KEY_L) && !(k & KEY_R);
+    return profile.layout == LAYOUT_HALO ? (k & KEY_A) && (k & KEY_B) : (k & KEY_L) && !(k & KEY_R);
 }
 
 const char *controls_label(int row) { return row >= 0 && row < CR_ROWS ? row_names[row] : ""; }
@@ -28,7 +28,7 @@ void controls_value(int row, char *out) {
     switch (row) {
     case CR_LAYOUT: copy(out, layout_names[p->layout]); break;
     case CR_MOTION: copy(out, motion_names[p->motion_mode]); break;
-    case CR_SENSOR: copy(out, !p->motion_sim ? "REAL" : p->layout == LAYOUT_HCE ? "SIM A+B+PAD" : "SIM L+DPAD"); break;
+    case CR_SENSOR: copy(out, !p->motion_sim ? "REAL" : p->layout == LAYOUT_HALO ? "SIM A+B+PAD" : "SIM L+DPAD"); break;
     case CR_SENS: fmt_int(out, p->motion_sens); break;
     case CR_INVERT: copy(out, p->invert_y ? "ON" : "OFF"); break;
     case CR_ASSIST: copy(out, assist_names[p->aim_assist]); break;
@@ -72,7 +72,7 @@ void controls_status(char l[3][32]) {
     l[0][0] = l[1][0] = l[2][0] = 0;
     if (profile.motion_sim) {
         copy(l[0], "SIMULATED SENSOR:");
-        copy(l[1], profile.layout == LAYOUT_HCE ? "HOLD A+B + D-PAD TO TILT" : "HOLD L + D-PAD TO TILT");
+        copy(l[1], profile.layout == LAYOUT_HALO ? "HOLD A+B + D-PAD TO TILT" : "HOLD L + D-PAD TO TILT");
         return;
     }
     if (motion.injected) { copy(l[0], "SENSORS: TEST INPUT"); return; }
@@ -122,7 +122,7 @@ void controls_readout(char *o) {
 
 // Button guide (both pages): "KEYS  ACTION" (two spaces split the columns),
 // at most 27 characters so the menu font fits.
-static const char *const guide_hce[CONTROLS_GUIDE_LINES] = {
+static const char *const guide_halo[CONTROLS_GUIDE_LINES] = {
     "D-PAD UP/DN  MOVE", "D-PAD L/R    TURN", "HOLD A + L/R  STRAFE", "R            FIRE",
     "L            GRENADE", "B            MELEE", "A            JUMP", "SELECT       SWAP/HOLD MENU",
     "START        RELOAD/PICK UP", "HOLD START   SCOREBOARD", "START+SELECT  PAUSE", "GYRO AIM     L/R STRAFES" };
@@ -130,4 +130,4 @@ static const char *const guide_classic[CONTROLS_GUIDE_LINES] = {
     "D-PAD UP/DN  MOVE", "D-PAD L/R    TURN", "L / R        STRAFE", "A            FIRE / MELEE",
     "B            JUMP", "L + R        GRENADE", "TAP SELECT   SWAP WEAPON", "HOLD SELECT  QUICK MENU",
     "START        PAUSE", "TILT/GYRO    AIM", "SIM SENSOR   HOLD L+D-PAD", "" };
-const char *const *controls_guide(void) { return profile.layout == LAYOUT_HCE ? guide_hce : guide_classic; }
+const char *const *controls_guide(void) { return profile.layout == LAYOUT_HALO ? guide_halo : guide_classic; }

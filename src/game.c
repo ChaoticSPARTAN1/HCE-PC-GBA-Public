@@ -1095,7 +1095,7 @@ static void try_fire(Actor *a, int hit, int held, int smart) {
     }
     if (!((w == W_PISTOL ? setup.pistol_auto : d->automatic) ? held : hit)) return;
     if (a->overheat) return;
-    // smart melee when someone is in your face (CLASSIC layout and bots; HCE melees on B)
+    // smart melee when someone is in your face (CLASSIC layout and bots; HALO melees on B)
     if (hit && smart && do_melee(a, 0)) return;
     if (a->mag[a->cur] <= 0) {
         if (begin_reload(a)) return;
@@ -2991,7 +2991,7 @@ static u8 radial_disabled(const Actor *a) {
 //         8 fire pressed; 9 jump; 10-13 action (radial wedge, swap, grenade
 //         throw, melee, use); 14 pitch change sign. "Pressed" without "held"
 //         (which no layout sends otherwise) means pressed + held with no
-//         point-blank smart melee: the HCE layout melees on its own button.
+//         point-blank smart melee: the HALO layout melees on its own button.
 //   high: 3-10 turn (bit 10 sign, 3-9 magnitude 0..126); 11-14 pitch change magnitude 0..15
 // Turn and pitch change are analog, piecewise linear: fine steps for slow aim,
 // coarse ones for fast turns. Everything that shapes them (D-pad turn
@@ -3028,13 +3028,13 @@ static u32 pitch_bits(s32 want) {
 }
 
 static u8 ui_fire_latch, ui_pending;          // local console only
-// HCE layout, local: START held ticks, START+SELECT combo latch (no tap
+// HALO layout, local: START held ticks, START+SELECT combo latch (no tap
 // action or swap until both are released), scoreboard peek while START is held.
 #define START_TAP_TICKS  6                    // released sooner: reload / pick up
 #define START_PEEK_TICKS 12                   // held this long: scoreboard
 static u8 st_t, st_combo, score_peek;
 static int pause_pressed(void) {
-    if (profile.layout != LAYOUT_HCE) return (key_hit & KEY_START) != 0;
+    if (profile.layout != LAYOUT_HALO) return (key_hit & KEY_START) != 0;
     u16 k = key_held, h = key_hit;
     if ((key_chords & INPUT_CHORD_ST) || ((k & KEY_START) && (k & KEY_SELECT) && (h & (KEY_START | KEY_SELECT)))) {
         st_combo = 1; radial_cancel(); score_peek = 0;
@@ -3159,8 +3159,8 @@ static u32 build_word(Actor *a, u32 t) {
     int tdir, act = ACT_NONE, use = 0;
     if (simtilt) tdir = 0;
     else w |= W_FWD((k & KEY_UP) ? 1 : (k & KEY_DOWN) ? 2 : 0);
-    if (profile.layout == LAYOUT_HCE) {
-        // HCE: R fire, L grenade, B melee, A jump; with A held (after the
+    if (profile.layout == LAYOUT_HALO) {
+        // HALO: R fire, L grenade, B melee, A jump; with A held (after the
         // jump) or when the sensor turns, D-pad left/right strafes.
         int lr = simtilt ? 0 : (k & KEY_RIGHT) ? 1 : (k & KEY_LEFT) ? -1 : 0;
         int sensor_turns = profile.motion_mode == MOTION_GYRO_TURN || profile.motion_mode == MOTION_TILT_FULL;
@@ -4246,7 +4246,7 @@ static void draw_hud(void) {
         pl[n++] = HUD_C_GOLD;
         for (const char *s = wdefs[pick[pi].kind].name; *s; s++) pl[n++] = *s;
         pl[n++] = HUD_C_BLUE;
-        for (const char *s = profile.layout == LAYOUT_HCE ? "  PRESS START" : "  SELECT+DOWN-LEFT"; *s; s++) pl[n++] = *s;
+        for (const char *s = profile.layout == LAYOUT_HALO ? "  PRESS START" : "  SELECT+DOWN-LEFT"; *s; s++) pl[n++] = *s;
         pl[n] = 0;
         hud_text_center(104, pl);
     }

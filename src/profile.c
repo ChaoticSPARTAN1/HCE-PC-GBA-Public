@@ -15,7 +15,7 @@ const u8 armor_rgb[ARMOR_COLOURS][3] = {
     {40, 150, 40}, {240, 120, 190}, {120, 40, 170}, {60, 200, 220}, {50, 90, 160}, {240, 120, 30},
     {20, 130, 120}, {120, 150, 100}, {110, 70, 40}, {200, 170, 120}, {120, 20, 40}, {240, 140, 120} };
 
-PlayerProfile profile = { 2, "PLAYER", MOTION_OFF, 5, 0, ASSIST_HIGH, 1, 1, 1, 0, LAYOUT_HCE, 1, LADDERS_LIFT, 1, 0, 1, 1, 0 };
+PlayerProfile profile = { 2, "PLAYER", MOTION_OFF, 5, 0, ASSIST_HIGH, 1, 1, 1, 0, LAYOUT_HALO, 1, LADDERS_LIFT, 1, 0, 1, 1, 0 };
 
 // SRAM layout v2 lives at 0x1000: the tilt sensor's registers alias SRAM
 // offsets 0x0000..0x0500 on plain SRAM carts, so nothing is stored there.
@@ -46,7 +46,7 @@ void profile_load(void) {
         profile.auto_pitch = SRAM[P2 + 22] & 1;
         profile.rumble = SRAM[P2 + 23] & 1;
         profile.motion_sim = SRAM[P2 + 24] & 1;
-        profile.layout = SRAM[P2 + 25] == LAYOUT_CLASSIC ? LAYOUT_CLASSIC : LAYOUT_HCE;   // older saves: HCE (the default)
+        profile.layout = SRAM[P2 + 25] == LAYOUT_CLASSIC ? LAYOUT_CLASSIC : LAYOUT_HALO;   // older saves: HALO (the default)
         profile.suicide_penalty = SRAM[P2 + 26] != 2;    // stored 1 on / 2 off; older saves (0, 0xFF): on, the CE default
         profile.ladders = SRAM[P2 + 27] == 2 ? LADDERS_CLASSIC : LADDERS_LIFT;   // stored 1 lift / 2 classic; older saves: lift
         profile.pistol_auto = SRAM[P2 + 28] != 1;     // 1 semi, 2 auto; older saves retain tag default AUTO

@@ -3,9 +3,12 @@
 World sprites use the world palette written by cook_battle_creek.py. HUD,
 font and viewmodels become 4bpp OBJ tiles with their own 16-colour banks.
 Menu backgrounds become 8bpp Mode 4 bitmaps with their own palettes.
-Missing art files fall back to simple placeholders so the ROM still builds.
+Installer builds require the generated baked inputs. Standalone developer
+previews may use authored art and placeholders when strict mode is not set.
 """
+import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -38,13 +41,116 @@ WEAPONS = ['pistol', 'assault_rifle', 'sniper_rifle', 'rocket_launcher', 'needle
 MENU_TEXT = [(255, 255, 255), (120, 220, 255), (150, 160, 170), (20, 30, 45), (255, 220, 90), (255, 90, 80)]
 
 
+def require_baked():
+    """The GUI and CLI installer set this for every production tool process."""
+    return os.environ.get('HCE_GBA_REQUIRE_BAKED') == '1'
+
+
+def require_baked_inputs(maps=()):
+    """Reject missing source output before any placeholder path can be used.
+
+    This validates files consumed by the common art cooker, including metadata
+    whose absence previously selected default colours, static menus or fonts.
+    Existing source-specific player, pickup and vehicle guards remain separate.
+    """
+    images = {
+        'menu/title_bg.png': (240, 160), 'menu/menu_bg.png': (240, 160),
+        'menu/map_battle_creek.png': (96, 64), 'menu/font8.png': (128, 48),
+        'sprites/pickups.png': (384, 24), 'sprites/vehicle_fx.png': (128, 64),
+        'sprites/effects2.png': (128, 48), 'sprites/powerups.png': (64, 16),
+        'sprites/effects.png': (128, 64), 'sprites/powerups_glow.png': (192, 24),
+        'sprites/powerfx.png': (256, 144), 'sprites/impacts.png': (256, 288),
+        'sprites/supercombine.png': (256, 48), 'sprites/decals.png': (256, 112),
+        'sprites/soldier_seated.png': (768, 768),
+        'weapons/assault_rifle_digits.png': (60, 7),
+        'weapons/assault_rifle_arrow.png': (64, 8),
+    }
+    for weapon in WEAPONS:
+        images['hud/weapon_icon_%s.png' % weapon] = (32, 8)
+    for name in maps:
+        if not name.isalnum():
+            raise ValueError('Invalid map-card name')
+        if name != 'beavercreek':
+            images['menu/map_%s.png' % name] = (96, 64)
+    for path in (BAKED / 'menu').glob('map_*.png'):
+        images[path.relative_to(BAKED).as_posix()] = (96, 64)
+    metadata = {}
+    required_json = ('menu/layout.json', 'hud/hud.json', 'hud/font_small.json',
+                     'hud/shield_colors.json', 'sprites/streaks.json',
+                     'sprites/powerfx.json', 'sprites/decals.json',
+                     'sprites/impacts.json', 'sprites/soldier_seated.json',
+                     'weapons/assault_rifle_screen.json')
+    files = {}
+    for relative in required_json:
+        path = BAKED / relative
+        if not path.is_file():
+            raise ValueError('Missing required baked metadata: ' + relative)
+        value = json.loads(path.read_text())
+        if not isinstance(value, dict) or not value:
+            raise ValueError('Invalid required baked metadata: ' + relative)
+        metadata[relative] = value
+        files[relative] = {'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+    menu = metadata['menu/layout.json']
+    if (menu.get('screen') != [240, 160] or menu.get('frames') != 16 or
+            not isinstance(menu.get('title'), dict) or 'source_y_640x480' not in menu['title']):
+        raise ValueError('Source menu layout or animation contract missing')
+    images.update({'menu/main_anim_%02d.png' % i: (240, 160) for i in range(menu['frames'])})
+    extra_frames = set((BAKED / 'menu').glob('main_anim_[0-9][0-9].png')) - {
+        BAKED / ('menu/main_anim_%02d.png' % i) for i in range(menu['frames'])}
+    if extra_frames:
+        raise ValueError('Unexpected source menu animation frame')
+    hud = metadata['hud/hud.json']
+    if not isinstance(hud.get('elements', hud), dict):
+        raise ValueError('Invalid baked HUD layout')
+    small = metadata['hud/font_small.json']
+    if not isinstance(small.get('glyphs'), dict) or not small['glyphs'] or small.get('cell_height') != 6:
+        raise ValueError('Missing baked small-font glyphs')
+    for relative, keys in {
+        'sprites/streaks.json': ('streaks',),
+        'sprites/decals.json': ('cells', 'decals'),
+        'sprites/impacts.json': ('cells', 'sequences'),
+        'sprites/soldier_seated.json': ('rows',),
+        'weapons/assault_rifle_screen.json': ('frames',),
+    }.items():
+        if any(not metadata[relative].get(key) for key in keys):
+            raise ValueError('Incomplete required baked metadata: ' + relative)
+    if not metadata['sprites/powerfx.json'].get('camo', {}).get('tint'):
+        raise ValueError('Missing source camo tint')
+    if not metadata['hud/shield_colors.json'].get('hud', {}).get('cyborg_mp', {}).get('flash', {}).get('background_flashing', {}).get('rgb'):
+        raise ValueError('Missing source shield flash colour')
+    images['hud/font_small.png'] = None  # proportional width is defined by glyph extents
+    images['hud/hud.png'] = None  # sourced sheet may grow downwards
+    for relative, expected in images.items():
+        path = BAKED / relative
+        if not path.is_file():
+            raise ValueError('Missing required baked image: ' + relative)
+        with Image.open(path) as image:
+            image.load()
+            size = image.size
+            if expected is not None and size != expected:
+                raise ValueError('Invalid required baked image dimensions: ' + relative)
+            if relative == 'hud/hud.png' and (size[0] != 128 or size[1] not in (64, 96, 112, 128)):
+                raise ValueError('Invalid baked HUD dimensions')
+            if relative == 'hud/font_small.png' and (size[1] != small['cell_height'] or any(
+                    type(g.get(k)) is not int for g in small['glyphs'].values() for k in ('x', 'w', 'advance')) or any(
+                    (g['x'] < 0 or g['w'] <= 0 or g['x'] + g['w'] > size[0])
+                    for character, g in small['glyphs'].items() if character != ' ')):
+                raise ValueError('Small-font glyphs leave the baked image')
+        files[relative] = {'sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'dimensions': list(size)}
+    return {'schema': 'hce-gba-required-art-inputs-v1', 'files': files}
+
+
 def load(path, size, placeholder):
-    p = BAKED / path if (BAKED / path).is_file() else ART / path
+    p = BAKED / path if require_baked() or (BAKED / path).is_file() else ART / path
     if p.is_file():
         im = Image.open(p).convert('RGBA')
         if im.size == size:
             return im, True
+        if require_baked():
+            raise ValueError('Invalid required baked image dimensions: ' + path)
         print('warning: %s is %s, expected %s; using placeholder' % (path, im.size, size))
+    if require_baked():
+        raise ValueError('Missing required baked image: ' + path)
     im = Image.new('RGBA', size, (0, 0, 0, 0))
     placeholder(ImageDraw.Draw(im), size)
     return im, False
@@ -116,8 +222,8 @@ def ph_bg(colour):
 
 
 def find(path):
-    """Baked file wins over authored art; None if neither exists."""
-    for root in (BAKED, ART):
+    """Installer inputs are baked-only; previews may consult authored art."""
+    for root in ((BAKED,) if require_baked() else (BAKED, ART)):
         if (root / path).is_file():
             return Image.open(root / path).convert('RGBA')
     return None
@@ -155,6 +261,8 @@ def sized(path, size, cols, old_size, old_cell):
     im = find(path)
     if im is not None and im.size == size:
         return im
+    if require_baked():
+        raise ValueError('Missing or invalid required baked image: ' + path)
     if im is not None and im.size == old_size:
         return regrid(im, cols, 1, old_cell[0], old_cell[1], size[0] // cols, size[1])
     return Image.new('RGBA', size, (0, 0, 0, 0))
@@ -166,6 +274,8 @@ def pickups_sheet():
     im = find('sprites/pickups.png')
     if im is not None and im.size == (384, 24):
         return im
+    if require_baked():
+        raise ValueError('Missing or invalid source pickup sheet')
     out = Image.new('RGBA', (384, 24), (0, 0, 0, 0))
     if im is not None and im.size == (256, 24):
         out.paste(im, (0, 0))
@@ -178,6 +288,8 @@ def world_sprite_images():
     """(name, image) pairs of world-space sprites, used for palette sampling."""
     out = [('soldier_' + w, soldier_sheet(w)) for w in WEAPONS]
     eff2 = find('sprites/effects2.png')
+    if require_baked() and (eff2 is None or eff2.size != (128, 48)):
+        raise ValueError('Missing or invalid source effects2 sheet')
     out += [
         ('pickups', pickups_sheet()),
         ('vehicle_fx', required_vehicle_fx()),
@@ -528,12 +640,15 @@ def ar_screen(w):
         print('ar screen: %dx%d digits, %d arrow rotations %dx%d' % (dw, dh, nrot, aw, ah))
         return True
     except (ValueError, KeyError, TypeError, IndexError) as e:
+        if require_baked():
+            raise ValueError('Invalid required assault rifle screen source') from e
         w.define('AR_SCREEN', 0)
         print('ar screen: off (%s)' % e)
         return False
 
 
 def main():
+    required_inputs = require_baked_inputs() if require_baked() else None
     OUT.mkdir(parents=True, exist_ok=True)
     w = CWriter()
     report = {}
@@ -1183,7 +1298,7 @@ def main():
         if 'highlight' in lay:
             text_cols[3] = tuple(lay['highlight']['color'])
     if anim and (BAKED / 'menu' / 'title_bg.png').is_file() and 'title' in lay:
-        # Lift the title text off the baked title card (where it differs from frame 0)
+        # Lift the logo off the baked title card (where it differs from frame 0)
         # and stamp it on every frame, as the Xbox menu keeps it on screen.
         t = Image.open(BAKED / 'menu' / 'title_bg.png').convert('RGB'); f0 = anim[0].convert('RGB')
         r = lay['title']; x0, y0 = max(0, r['x'] - 6), max(0, r['y'] - 6)
@@ -1195,7 +1310,7 @@ def main():
             px = im.load()
             for x, y in mask:
                 px[x, y] = tp[x, y] + (255,)
-        report['title_pixels'] = len(mask)
+        report['logo_pixels'] = len(mask)
     if anim:
         apal, adata = bitmap_8bpp(anim, [tuple(c) for c in text_cols])
     else:
@@ -1230,6 +1345,8 @@ def main():
     (OUT / 'art_data.c').write_text('#include "art_data.h"\n' + '\n'.join(w.parts) + '\n')
     (OUT / 'art_data.h').write_text('#pragma once\n' + '\n'.join(w.header) + '\n')
     (OUT / 'art_report.json').write_text(json.dumps(report, indent=2))
+    if required_inputs is not None:
+        (OUT / 'art_inputs.json').write_text(json.dumps(required_inputs, indent=2) + '\n')
     baked = sorted(str(p.relative_to(BAKED)) for p in BAKED.rglob('*.png')) if BAKED.is_dir() else []
     print('art: real files', sum(1 for v in report.values() if v), 'of', len(report), json.dumps(report), 'baked:', len(baked))
 

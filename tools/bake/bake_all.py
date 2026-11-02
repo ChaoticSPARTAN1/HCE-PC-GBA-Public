@@ -103,7 +103,7 @@ def main(argv):
         import bake_font_small
         bake_font_small.main()
     if 'menu' in wanted:
-        print('== menu (ui.map ring scene, title, fonts, map card, layout)')
+        print('== menu (ui.map ring scene, logo, fonts, map card, layout)')
         import bake_menu
         bake_menu.main()
     if 'map_cards' in wanted:

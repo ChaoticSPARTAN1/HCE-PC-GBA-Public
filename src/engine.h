@@ -139,7 +139,7 @@ typedef struct {
     u8 sandbox_radial;                  // solo-only testing: radial pause wedge cycles weapon with source starting ammo
 } PlayerProfile;
 enum { LADDERS_LIFT, LADDERS_CLASSIC };
-enum { LAYOUT_HCE, LAYOUT_CLASSIC, LAYOUTS };
+enum { LAYOUT_HALO, LAYOUT_CLASSIC, LAYOUTS };
 extern PlayerProfile profile;
 extern const char *const armor_names[ARMOR_COLOURS];
 extern const u8 armor_rgb[ARMOR_COLOURS][3];

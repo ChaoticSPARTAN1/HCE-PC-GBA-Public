@@ -404,7 +404,7 @@ static const char *const credit_lines[] = {
     "HCE+PC GBA", "BY CHAOTICSPARTAN1", "AND CONTRIBUTORS", "A FREE FAN PROJECT", "",
     "LINK: GBA-LINK-CONNECTION", "- MIT, (C) RODRIGO ALFONSO", "",
     "MAP DATA FROM YOUR OWN", "LEGALLY OBTAINED COPIES", "",
-    "NOT AFFILIATED WITH", "MICROSOFT OR NINTENDO" };
+    "NOT AFFILIATED WITH", "MICROSOFT" };
 #define CREDIT_LINES ((int)(sizeof(credit_lines) / sizeof(credit_lines[0])))
 #define CREDIT_ROWS 9
 EWRAM_BSS volatile u16 dbg_credits_top;      // harness: first line shown (read back)
@@ -609,7 +609,7 @@ static void copy_bg(u16 *pg, const u8 *src) {
 
 enum { LS_ROSTER, LS_WL_MENU, LS_WL_SCAN, LS_WL_ROOMS, LS_WL_JOIN };
 
-// The animated background carries the title in rows ~16-56: content goes below it.
+// The animated background carries the logo in rows ~16-56: content goes below it.
 static void lobby_header(u16 *pg, const char *mode) {
     text_draw(pg, 8, 4, "SYSTEM LINK", C_YELLOW);
     text_draw(pg, 232 - text_width(mode), 4, mode, C_CYAN);

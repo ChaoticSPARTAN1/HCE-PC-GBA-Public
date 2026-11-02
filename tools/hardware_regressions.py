@@ -48,7 +48,7 @@ class UI:
     def __init__(self,s):
         self.s=s;self.main=1;self.settings=0;self.quick=11
         h.title_past(s)
-        s.layout='HCE' if u8(s,s.sym['profile']+PROFILE_LAYOUT)==0 else 'CLASSIC'
+        s.layout='HALO' if u8(s,s.sym['profile']+PROFILE_LAYOUT)==0 else 'CLASSIC'
 
     def tap(self,key,count=1):
         for _ in range(count):self.s.tap(key,hold=.12,after=.15)
@@ -65,7 +65,7 @@ class UI:
 
     def layout(self,name):
         self.settings_page(1)
-        want=0 if name=='HCE' else 1
+        want=0 if name=='HALO' else 1
         if u8(self.s,self.s.sym['profile']+PROFILE_LAYOUT)!=want:self.tap('RIGHT')
         if u8(self.s,self.s.sym['profile']+PROFILE_LAYOUT)!=want:raise AssertionError('Controls layout did not change through UI')
         self.settings_back();self.s.layout=name
@@ -169,7 +169,7 @@ def custom_telemetry(s):
 def custom(maps):
     s=h.Session();out={};ok=True
     try:
-        ui=UI(s);ui.layout('HCE');ui.open_quick()
+        ui=UI(s);ui.layout('HALO');ui.open_quick()
         keys=map_keys();ui.map(keys.index('bloodgulch'),len(keys));ui.custom_one_each()
         # Leave and re-enter setup before launching: settings must survive real flow.
         ui.tap('B');ui.open_quick();saved=ui.vehicle_settings()
@@ -281,7 +281,7 @@ def clear_inventory_pose(s,map_name='beavercreek'):
 def ammo(weapons):
     s=h.Session();out={};ok=True
     try:
-        ui=UI(s);ui.layout('HCE');ui.open_quick();keys=map_keys();ui.map(keys.index('beavercreek'),len(keys));ui.launch()
+        ui=UI(s);ui.layout('HALO');ui.open_quick();keys=map_keys();ui.map(keys.index('beavercreek'),len(keys));ui.launch()
         s.u16('dbg_passive',1)  # fixture isolates ammo from enemy target acquisition
         fixture_pose=clear_inventory_pose(s)
         for weapon in weapons:
@@ -322,7 +322,7 @@ def reloadframes():
     s=h.Session();out={};ok=True
     try:
         if 'vm_shotgun_reload_frames' not in s.sym:raise AssertionError('This candidate has no source shotgun reload frames')
-        ui=UI(s);ui.layout('HCE');ui.open_quick();maps=map_keys();ui.map(maps.index('beavercreek'),len(maps));ui.weapon(6);ui.launch();s.u16('dbg_passive',1);fixture_pose=clear_inventory_pose(s)
+        ui=UI(s);ui.layout('HALO');ui.open_quick();maps=map_keys();ui.map(maps.index('beavercreek'),len(maps));ui.weapon(6);ui.launch();s.u16('dbg_passive',1);fixture_pose=clear_inventory_pose(s)
         sources=shotgun_frame_sources(s)
         for label,mag,exit_phase,exit_frames in (('empty',0,3,range(19,23)),('partial',3,4,range(23,27))):
             boundary_inventory(s,6,mag,2)
@@ -352,7 +352,7 @@ def interrupts():
     s=h.Session();out={};ok=True
     try:
         if 'audio_play_owner' not in s.sym:raise AssertionError('This candidate lacks owner-tagged reload cancellation; run this mode after that fix')
-        ui=UI(s);ui.layout('HCE');ui.open_quick();maps=map_keys();ui.map(maps.index('beavercreek'),len(maps));ui.launch();s.u16('dbg_passive',1);fixture_pose=clear_inventory_pose(s)
+        ui=UI(s);ui.layout('HALO');ui.open_quick();maps=map_keys();ui.map(maps.index('beavercreek'),len(maps));ui.launch();s.u16('dbg_passive',1);fixture_pose=clear_inventory_pose(s)
         events=list(json.loads((h.GEN/'sfx_report.json').read_text())['events'])
         for weapon in (1,6):
             reload_event=events.index('reload_'+WEAPONS[weapon])
@@ -429,7 +429,7 @@ def settings_table(s):
 def radial():
     s=h.Session();out={};ok=True
     try:
-        ui=UI(s);ui.layout('HCE')
+        ui=UI(s);ui.layout('HALO')
         labels=settings_table(s);out['settings_labels']=labels
         if labels!=['PLAYER PROFILE','CONTROLS','PERFORMANCE','SANDBOX']:raise AssertionError('Settings has wrong entries or duplicate Credits')
         ui.settings_page(3)
@@ -472,7 +472,7 @@ def board_with_input(s,index):
     px,py,pz=h.vehicle_local8(s,v,h.VEH_ENTER[v['type']][0])
     h.place(s,0,px,py+.3,pz,v['yaw'],3);s.run(.6);h.unplace(s,0)
     if not player(s)['alive']:raise AssertionError('Player died before real boarding input')
-    if s.layout=='HCE':h.tick_tap(s,'START',2,after=.5)
+    if s.layout=='HALO':h.tick_tap(s,'START',2,after=.5)
     else:radial_action(s,('DOWN','LEFT'))
     actual=h.riding(s);seat=u8(s,s.sym['actor_seat'])
     if actual!=index or seat!=0:raise AssertionError('Use input did not board requested driver seat: '+json.dumps(dict(requested=index,actual=actual,seat=seat)))
@@ -480,7 +480,7 @@ def board_with_input(s,index):
 
 def tankmg():
     out={};ok=True
-    for layout,keys in (('HCE',('L',)),('CLASSIC',('L','R'))):
+    for layout,keys in (('HALO',('L',)),('CLASSIC',('L','R'))):
         s=h.Session()
         try:
             ui=UI(s);ui.layout(layout);ui.open_quick()

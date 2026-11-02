@@ -69,7 +69,8 @@ def write_refresh(out, state):
         old_header,count=re.subn(expression,lambda m:line,old_header,flags=re.M)
         if not count:old_header+='\n'+line
     metadata=dict(sky=state['sky_slots'],tex0=state['TEX0'],saturated=state['sat_slots'],water=state['water_slots'],
-                  water_solid=state['water_solid'],texl=state['TEXL'],veh_keys=state['veh_key_slots'],protected_fx=state['protected_fx'])
+                  water_solid=state['water_solid'],texl=state['TEXL'],veh_keys=state['veh_key_slots'],protected_fx=state['protected_fx'],
+                  palette_basis=state['palette_basis_proof'])
     source.write_text(current);header.write_text(old_header)
     (out/'texture_layout.json').write_text(json.dumps([None if t<0 else list(state['tex_images'][t][1:]) for t in state['mat_tex']]))
     (out/'world_palette.json').write_text(json.dumps(palette))

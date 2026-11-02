@@ -588,7 +588,9 @@ def main():
     # --- art sprites share the world palette
     sys.path.insert(0, str(ROOT / 'tools'))
     import cook_art
-    world_sprites = cook_art.world_sprite_images()   # list of (name, RGBA image)
+    import palette_basis
+    world_sprites = palette_basis.images(cook_art)
+    palette_basis_proof = palette_basis.certificate(cook_art, world_sprites)
 
     # --- palette: median cut over texels at several light factors
     samples = []
@@ -629,7 +631,7 @@ def main():
     # just those pixels. They are unlit (identity colormap rows, like the sky);
     # textures and shading never map onto them, sprites can.
     sat_px = []
-    for name, im in world_sprites + [('streaks', cook_art.streak_swatches())]:
+    for name, im in world_sprites + [('streaks', palette_basis.streak_swatches(cook_art))]:
         if name.startswith('soldier_'):
             im = im.crop((0, 10 * 96, im.width, 14 * 96))   # source firing cycle
         for r, g, b, a in im.getdata():
@@ -654,7 +656,7 @@ def main():
             merged.append(c)
     sat_cols = sorted(merged)
     streak_keys = []
-    for sp in cook_art.streak_specs()[0].values():
+    for sp in palette_basis.streak_specs(cook_art).values():
         for c in (tuple(sp['head']), tuple(sp['tail'][0])):
             mx, mn = max(c), min(c)
             if not ((mx >= 150 and (mx - mn) * 100 >= 55 * mx) or mx >= 240):
@@ -664,10 +666,7 @@ def main():
     sat_cols = sat_cols + streak_keys
     import fx_palette
     mounted_profile=fx_palette.source(cook_art.BAKED)
-    sat_cols,mounted_bindings=fx_palette.protect(sat_cols,mounted_profile,
-        keep=range(len(sat_cols)-len(streak_keys),len(sat_cols)))
     sat_slots = list(range(TEX0, TEX0 + len(sat_cols)))
-    protected_fx=fx_palette.certificate(mounted_profile,sat_slots,mounted_bindings)
     reserved += sat_cols
     # Water block right after it: cut from the water texels of every frame,
     # sorted dark -> bright so the crest threshold is one compare.
@@ -770,6 +769,20 @@ def main():
             if i != water_mat:
                 t = -1
         mat_rec += [t if t >= 0 else 255, flags, colour, 0]
+
+    # Protect mounted source hues only after every palette-indexed world
+    # material/texture is known. Source world references and exact streak keys
+    # keep their existing entries; no map-specific colour table is embedded.
+    world_used = set(mat_rec[2::4]) | set(tex_data) | set(tex_rom)
+    for image in water_frames:
+        world_used.update(water_idx(image))
+    keep = set(range(len(sat_cols) - len(streak_keys), len(sat_cols)))
+    keep.update(index for index, slot in enumerate(sat_slots) if slot in world_used)
+    sat_cols, mounted_bindings = fx_palette.protect(sat_cols, mounted_profile, keep=keep)
+    for slot, color in zip(sat_slots, sat_cols):
+        palette[slot] = color
+    protected_fx = fx_palette.certificate(mounted_profile, sat_slots, mounted_bindings)
+    palette_basis_proof['retained_world_fx_slots'] = sorted(world_used & set(sat_slots))
 
     if TEXTURES_ONLY:
         from refresh_world_textures import write_refresh
@@ -1141,7 +1154,8 @@ def main():
     # Which entries are unlit sky and where texture colours start (sprite cookers
     # that map into the world palette can skip the sky range).
     (OUT / 'world_palette_meta.json').write_text(json.dumps(dict(sky=sky_slots, tex0=TEX0, saturated=sat_slots, water=water_slots,
-                                                               water_solid=water_solid, texl=TEXL, veh_keys=veh_key_slots,protected_fx=protected_fx)))
+                                                               water_solid=water_solid, texl=TEXL, veh_keys=veh_key_slots,protected_fx=protected_fx,
+                                                               palette_basis=palette_basis_proof)))
     (OUT / 'world_data.c').write_text('#include "world_data.h"\n' + '\n'.join(w.parts) + '\n')
     (OUT / 'world_data.h').write_text('#pragma once\n' + '\n'.join(w.header) + '\n')
     # debug preview of the palette and textures

@@ -9,7 +9,7 @@ rebuild screenshots (Mode 4 BG2 + 4bpp OBJ) and sample the profiler.
     python tools/mgba_harness.py determinism  # record matches, replay each twice, compare hash sequences
     python tools/mgba_harness.py determinism 900 --selftest   # must catch an injected divergence
     python tools/mgba_harness.py poses        # fixed-pose render benchmark (route-independent A/B)
-    python tools/mgba_harness.py layouttest   # HCE and CLASSIC button layouts: every action scripted, Controls page shots
+    python tools/mgba_harness.py layouttest   # HALO and CLASSIC button layouts: every action scripted, Controls page shots
     python tools/mgba_harness.py streakcost   # streak draw cycles per frame with many streaks on screen
     python tools/mgba_harness.py fxshots      # streaks, tracers, muzzle flashes, creek water screenshots (fx-*.png)
     python tools/mgba_harness.py showcase     # new weapons, pickups, soldiers at distance, scenery screenshots
@@ -353,7 +353,7 @@ def smoke():
     try:
         s.run(2.5); s.shot('01-title')
         s.tap('START', after=0.6); s.shot('02-main-menu')
-        set_layout(s, 'HCE')                  # the default layout
+        set_layout(s, 'HALO')                  # the default layout
         s.tap('A', after=0.6); pick_map(s); s.run(0.2)
         s.shot('03-quick-battle'); s.real_shot('03-quick-battle')
         s.tap('RIGHT'); s.tap('RIGHT'); s.shot('04-quick-battle-heroic')
@@ -462,7 +462,7 @@ def viewmodeltest():
         print(label, results[label], flush=True)
         s.shot('viewmodel-' + label)
     try:
-        boot_to_menu(s, 'HCE')
+        boot_to_menu(s, 'HALO')
         for weapon, name in enumerate(names):
             if not start_match(s, map_name='beavercreek', loadout=[weapon, (weapon + 1) % 10], bots=0):
                 raise RuntimeError('Could not start viewmodel test')
@@ -744,9 +744,9 @@ def actor(s, k):
 
 
 def layouttest():
-    """Button layouts: scripted presses for every action in HCE and CLASSIC
+    """Button layouts: scripted presses for every action in HALO and CLASSIC
     (fire, grenade, melee on a held bot, jump, strafe, turn, swap, radial,
-    and HCE's START tap / hold / START+SELECT), plus the Controls page and
+    and HALO's START tap / hold / START+SELECT), plus the Controls page and
     button guide screenshots. Fails (exit 1) when an action does not happen."""
     s = Session()
     cx, cy, cz = 15.79, -0.22, 14.4
@@ -781,23 +781,23 @@ def layouttest():
         if not all(grounded):raise RuntimeError('Layout melee fixture did not land: '+str([actor(s,k) for k in (0,1)]))
 
     try:
-        boot_to_menu(s, 'HCE')
-        for L in ('HCE', 'CLASSIC'):
+        boot_to_menu(s, 'HALO')
+        for L in ('HALO', 'CLASSIC'):
             p = L.lower()
             fresh(L)
             F = fire_key(s)
-            # fire at a held bot point-blank: HCE shoots (no smart melee), CLASSIC melees
+            # fire at a held bot point-blank: HALO shoots (no smart melee), CLASSIC melees
             b0, q0 = actor(s, 1), seq()
             s.tap(F, hold=0.12, after=0.3)
             b1, q1 = actor(s, 1), seq()
             hurt = (b0['shield'] + b0['health']) - (b1['shield'] + b1['health'])
-            if L == 'HCE':
+            if L == 'HALO':
                 check(p + '-fire-pointblank', q1 > q0, dict(shots=q1 - q0, damage=hurt))
             else:
                 check(p + '-fire-smart-melee', q1 == q0 and hurt >= 60, dict(shots=q1 - q0, damage=hurt))
             s.run(2.0)
-            # melee: HCE B
-            if L == 'HCE':
+            # melee: HALO B
+            if L == 'HALO':
                 b0, q0 = actor(s, 1), seq()
                 s.tap('B', hold=0.12, after=0.3)
                 b1 = actor(s, 1)
@@ -810,7 +810,7 @@ def layouttest():
             s.shot('lay-%s-fire' % p)
             # grenade
             f0 = actor(s, 0)['frags']
-            if L == 'HCE':
+            if L == 'HALO':
                 s.tap('L', hold=0.12, after=0.5)
             else:
                 s.keys(['L', 'R']); s.run(0.12); s.keys([]); s.run(0.5)
@@ -820,7 +820,7 @@ def layouttest():
             place(s, 1, 40, 5, 40, 0, 1); unplace(s, 0); s.run(0.6)
             # jump
             a0 = actor(s, 0); peak = a0['y']
-            s.keys(['A' if L == 'HCE' else 'B']); s.run(0.15); s.keys([])   # (runs under ~0.1 s may not reach a tick)
+            s.keys(['A' if L == 'HALO' else 'B']); s.run(0.15); s.keys([])   # (runs under ~0.1 s may not reach a tick)
             for _ in range(6):
                 s.run(0.1); peak = max(peak, actor(s, 0)['y'])
             check(p + '-jump', peak - a0['y'] > 0.15, dict(rise=round(peak - a0['y'], 3)))
@@ -830,10 +830,10 @@ def layouttest():
             s.hold(['RIGHT'], 0.4); s.run(0.1)
             a1 = actor(s, 0)
             check(p + '-turn', a1['yaw'] != a0['yaw'], dict(yaw=[a0['yaw'], a1['yaw']]))
-            # strafe right: HCE A held + RIGHT (after the jump lands), CLASSIC R
+            # strafe right: HALO A held + RIGHT (after the jump lands), CLASSIC R
             s.run(0.5)
             a0 = actor(s, 0)
-            if L == 'HCE':                  # A jumps on its press: with the CE jump (39 ticks of air, weak air control) wait for the landing
+            if L == 'HALO':                  # A jumps on its press: with the CE jump (39 ticks of air, weak air control) wait for the landing
                 s.keys(['A']); s.run(1.6); s.keys(['A', 'RIGHT']); s.run(0.7); s.keys([])
             else:
                 s.hold(['R'], 0.7)
@@ -854,7 +854,7 @@ def layouttest():
             check(p + '-select-hold-radial', s.u16('radial_open') != 0 if False else s.g.read(s.sym['radial_open'], 1)[0] == 1, {})
             s.shot('lay-%s-radial' % p)
             s.keys([]); s.run(0.5)
-            if L == 'HCE':
+            if L == 'HALO':
                 # START tap: reload (fire a few rounds first)
                 if actor(s, 0)['cur'] != 0: tick_tap(s, 'SELECT', 3, after=0.8)   # back to the AR
                 s.hold(['R'], 0.4); s.run(0.3)
@@ -867,13 +867,13 @@ def layouttest():
                 # START hold: scoreboard peek, no reload, no pause
                 s.keys(['START']); s.run(0.7)
                 peek = u8('score_peek')
-                s.shot('lay-hce-start-hold-score')
+                s.shot('lay-halo-start-hold-score')
                 s.keys([]); s.run(0.4)
                 check(p + '-start-hold-score', peek == 1 and u8('paused') == 0, dict(score_peek=peek))
                 # START + SELECT: pause, never swap / reload / radial
                 c0, m0 = actor(s, 0)['cur'], actor(s, 0)['mag']
                 s.keys(['START']); s.run(0.08); s.keys(['START', 'SELECT']); s.run(0.15)
-                paused = u8('paused'); s.shot('lay-hce-pause-combo')
+                paused = u8('paused'); s.shot('lay-halo-pause-combo')
                 s.keys([]); s.run(0.4)
                 s.tap('START', after=0.6)                     # resume
                 a = actor(s, 0)
@@ -969,7 +969,7 @@ def flickercheck(frames=40):
         print(tag, result[tag])
 
     try:
-        boot_to_menu(s, 'HCE')
+        boot_to_menu(s, 'HALO')
         set_loadout(s, 1, 0)
         s.tap('A', after=0.6); s.keys(['START']); s.run(0.12); s.keys([])     # Quick Battle -> START: capture the match start
         analyse('start', frames_at('start', frames))
@@ -1033,7 +1033,7 @@ def skysweep(step=2048):
         return exp, wrap
 
     try:
-        boot_to_menu(s, 'HCE'); set_loadout(s, 1, 0); set_profile(s,view_scale=0)
+        boot_to_menu(s, 'HALO'); set_loadout(s, 1, 0); set_profile(s,view_scale=0)
         start_quick_battle(s)
         place(s, 1, 40, 5, 40, 0, 1)
         # viewpoints with sky in view: south end of the creek (level / down / zoomed), blue base (looking up across the wrap)
@@ -1114,7 +1114,7 @@ def grenadetest():
     def nades(f, p):
         s.g.write(s.sym['act'] + 51, bytes([f, p]))
     try:
-        boot_to_menu(s, 'HCE'); set_loadout(s, 1, 0)
+        boot_to_menu(s, 'HALO'); set_loadout(s, 1, 0)
         start_quick_battle(s)
         place(s, 0, cx, cy + 0.4, cz, 16384); place(s, 1, cx + 0.75, cy + 1.5, cz, 49152)
         s.run(1.0)
@@ -1172,7 +1172,7 @@ def audiotap(seconds=10, tag='audiotap'):
     data = bytearray()
     seq = []                                   # per chunk: samples so far, current forest / stream permutation, start counters
     try:
-        boot_to_menu(s, 'HCE'); set_loadout(s, 1, 0)
+        boot_to_menu(s, 'HALO'); set_loadout(s, 1, 0)
         start_quick_battle(s)
         place(s, 0, 14.0, -0.3, 12.0, 0, 3); place(s, 1, 40, 5, 40, 0, 1)   # on the creek bank, near the stream emitters
         s.run(2.5)                                                             # past the ambience fade-in
@@ -1362,11 +1362,11 @@ def rep_info(s):
     return dict(zip(REP_KEYS, s.u32s('rep_info', len(REP_KEYS))))
 
 
-# Button layouts (profile.layout): HCE (default) R fire, START+SELECT pause;
+# Button layouts (profile.layout): HALO (default) R fire, START+SELECT pause;
 # CLASSIC A fire, START pause. Legacy modes pin CLASSIC so their scripts stay valid.
 def set_layout(s, name):
     s.layout = name
-    s.g.write(s.sym['profile'] + PROFILE_OFF['layout'], bytes([0 if name == 'HCE' else 1]))
+    s.g.write(s.sym['profile'] + PROFILE_OFF['layout'], bytes([0 if name == 'HALO' else 1]))
 
 
 def tick_tap(s, name, ticks, after=0.5):
@@ -1389,11 +1389,11 @@ def tick_tap(s, name, ticks, after=0.5):
 
 
 def fire_key(s):
-    return 'R' if getattr(s, 'layout', 'HCE') == 'HCE' else 'A'
+    return 'R' if getattr(s, 'layout', 'HALO') == 'HALO' else 'A'
 
 
 def open_pause(s):
-    if getattr(s, 'layout', 'HCE') == 'HCE':
+    if getattr(s, 'layout', 'HALO') == 'HALO':
         s.keys(['START']); s.run(0.08); s.keys(['START', 'SELECT']); s.run(0.15); s.keys([]); s.run(0.4)
     else:
         s.tap('START', after=0.4)
@@ -1727,7 +1727,7 @@ def powertest():
         out[tag] = dict(ok=bool(cond), **info); ok = ok and bool(cond)
         print('%-26s %s %s' % (tag, 'OK ' if cond else 'FAIL', info))
     try:
-        boot_to_menu(s, 'HCE'); set_loadout(s, 1, 0)
+        boot_to_menu(s, 'HALO'); set_loadout(s, 1, 0)
         start_quick_battle(s)
         off = act_off(s)
         check('actor-size', off['size'] == ACTOR_SIZE, dict(size=off['size'], harness=ACTOR_SIZE))
@@ -1831,7 +1831,7 @@ def suicidetest():
     s = Session()
     out, ok = {}, True
     try:
-        boot_to_menu(s, 'HCE')
+        boot_to_menu(s, 'HALO')
         for want in (1, 0):
             s.tap('A', after=0.6)                          # Quick Battle setup
             cur = s.g.read(s.sym['setup'] + 7, 1)[0]
@@ -1880,7 +1880,7 @@ def loadouttest(maps=None):
     s = Session()
     fails, rows = [], {}
     try:
-        boot_to_menu(s, 'HCE')
+        boot_to_menu(s, 'HALO')
         for m in maps:
             mi = map_index(m); key = pack[mi]; rows[key] = []
             for w in range(10):
@@ -1934,7 +1934,7 @@ def weapontest():
         out[tag] = dict(ok=bool(cond), **info); ok = ok and bool(cond)
         print('%-24s %s %s' % (tag, 'OK ' if cond else 'FAIL', info))
     try:
-        boot_to_menu(s, 'HCE'); set_loadout(s, 0, 1)
+        boot_to_menu(s, 'HALO'); set_loadout(s, 0, 1)
         start_quick_battle(s)
         off = act_off(s)
         af = lambda k, n: actor_field(s, off, k, n)
@@ -2032,7 +2032,7 @@ def decaltest():
         out[tag] = dict(ok=bool(cond), **info); ok = ok and bool(cond)
         print('%-22s %s %s' % (tag, 'OK ' if cond else 'FAIL', info))
     try:
-        boot_to_menu(s, 'HCE'); set_loadout(s, 1, 5)
+        boot_to_menu(s, 'HALO'); set_loadout(s, 1, 5)
         start_quick_battle(s)
         place(s, 0, cx, cy + 0.4, cz, 16384); place(s, 1, 40, 5, 40, 0, 1)
         s.run(1.0)
@@ -2289,7 +2289,7 @@ def vehicle_local8(s,v,local):
 
 def board(s, i, seat=0, side=None):
     """Walk-free boarding: drop the player at the seat's entry point (vehicle.c enter8, the
-    CE entry test is 1.0 wu from it or the seat marker), then START tap (HCE: use); up to 3 tries."""
+    CE entry test is 1.0 wu from it or the seat marker), then START tap (HALO: use); up to 3 tries."""
     attempts=[]
     for _ in range(3):
         v = vehicle(s, i)
@@ -2319,7 +2319,7 @@ def vehicletest():
     s = Session()
     res = {}
     try:
-        boot_to_menu(s, 'HCE')
+        boot_to_menu(s, 'HALO')
         set_loadout(s, 1, 0, bots=1)
         start_quick_battle(s)
         s.run(1.0)
@@ -2450,7 +2450,7 @@ def bansheetest():
     s = Session()
     res = {}
     try:
-        boot_to_menu(s, 'HCE')
+        boot_to_menu(s, 'HALO')
         set_loadout(s, 1, 0, bots=1)
         start_quick_battle(s)
         s.run(1.0)
@@ -2513,7 +2513,7 @@ def wraithshots():
     s = Session()
     res = {}
     try:
-        boot_to_menu(s, 'HCE')
+        boot_to_menu(s, 'HALO')
         set_loadout(s, 1, 0, bots=1)
         start_quick_battle(s)
         s.run(1.0)
@@ -2556,7 +2556,7 @@ def vehwatch():
     os.environ.setdefault('HCE_MAP', 'bloodgulch')
     s = Session()
     try:
-        boot_to_menu(s, 'HCE')
+        boot_to_menu(s, 'HALO')
         set_loadout(s, 1, 0, bots=1)
         start_quick_battle(s)
         for k in range(16):
@@ -2577,7 +2577,7 @@ def vehspawn():
     for name, red, blue, counts in cases:
         s = Session()
         try:
-            boot_to_menu(s, 'HCE')
+            boot_to_menu(s, 'HALO')
             set_loadout(s, 1, 0, bots=1)
             set_vehicle_options(s, red, blue, counts)
             start_quick_battle(s)
@@ -2839,7 +2839,7 @@ def vehmaps():
         for cname, red, blue, counts in cases:
             s = session_wait()
             try:
-                boot_to_menu(s, 'HCE')
+                boot_to_menu(s, 'HALO')
                 set_loadout(s, 1, 0, bots=1)              # one bot: held still, seated only for the rider shots
                 set_vehicle_options(s, red, blue, counts)
                 start_quick_battle(s)
@@ -2994,7 +2994,7 @@ def ammotest():
     s = Session()
     out, ok = {}, True
     try:
-        boot_to_menu(s, 'HCE')
+        boot_to_menu(s, 'HALO')
         for w in range(10):
             energy = tw['TW_RESMAX_%d' % w] < 0
             want = (tw['TW_MAG_%d' % w], 0 if energy else tw['TW_RESSTART_%d' % w])
@@ -3058,7 +3058,7 @@ def jumptest():
     s = Session()
     out, ok = {}, True
     try:
-        boot_to_menu(s, 'HCE')
+        boot_to_menu(s, 'HALO')
         for m in ('wizard', 'beavercreek', 'prisoner'):
             rep = reach_report(m)
             links = [l for l in rep['links'] if l['kind'] == 'jump' and not l.get('escape')]
@@ -3104,7 +3104,7 @@ def teleporttest(maps=None):
     s = Session()
     out, ok = {}, True
     try:
-        boot_to_menu(s, 'HCE')
+        boot_to_menu(s, 'HALO')
         for m in maps:
             rep = reach_report(m)
             tps = [t for t in rep['teleporters'] if t.get('exit')]
@@ -3189,7 +3189,7 @@ def laddertest(maps=None):
     s = Session()
     out, ok = {}, True
     try:
-        boot_to_menu(s, 'HCE')
+        boot_to_menu(s, 'HALO')
         for m in maps:
             rep = reach_report(m)
             lads = [l for l in rep['ladders'] if not l.get('skipped')]
@@ -3260,7 +3260,7 @@ def reachtest(maps=None, per_map=3, timeout=60):
     table, ok = {}, True
     s = Session()
     try:
-        boot_to_menu(s, 'HCE')
+        boot_to_menu(s, 'HALO')
         for m in maps:
             rep = reach_report(m)
             items = rep['items']
@@ -3343,7 +3343,7 @@ def creditstest():
     s = Session()
     ok = True
     try:
-        boot_to_menu(s, 'HCE')
+        boot_to_menu(s, 'HALO')
         for _ in range(4):
             tick_tap(s, 'DOWN', 2, after=0.3)                                 # MULTIPLAYER -> ... -> CREDITS
         s.shot('credits-menu')

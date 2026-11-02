@@ -345,6 +345,7 @@ def tool_env(s,report=None):
     env['PYTHONUNBUFFERED'] = '1'
     env['PYTHONIOENCODING'] = 'utf-8'
     env['HCE_GBA_MUSIC_SOURCE'] = 'cache'
+    env['HCE_GBA_REQUIRE_BAKED'] = '1'
     env['HCE_GBA_INSTALLER_CONFIG'] = str(SETTINGS)
     for key, var in (('xbox_maps', 'HCE_GBA_XBOX_MAPS'), ('pc_v5_maps', 'HCE_GBA_PC_V5_MAPS'),
                      ('pc_maps', 'HCE_GBA_PC_MAPS'), ('pc_hek_tags', 'HCE_GBA_PC_HEK_TAGS'),
