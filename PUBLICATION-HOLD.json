@@ -2,13 +2,13 @@
   "schema": "HCE-PUBLICATION-HOLD-2",
   "project": "HCE+PC GBA",
   "repository": "HCE-PC-GBA-Public",
-  "recorded_utc": "2026-11-02T22:14:53+00:00",
+  "recorded_utc": "2026-11-03T15:52:50+00:00",
   "push_allowed": true,
   "source_pushed": false,
   "remote_created": false,
   "intended_visibility": "private",
-  "preparation_label": "026-content-installer-ramfix",
-  "reason": "Owner approved reviewed source-only publication to both existing private repositories with unresolved content-authorization findings acknowledged. Required technical gates passed; normal source/privacy/no-IP/notice/history checks remain mandatory. No game assets or ROMs are authorized.",
+  "preparation_label": "028-final-performance",
+  "reason": "Owner approved reviewed source-only publication to both existing private repositories with unresolved content-authorization findings acknowledged. Required preview technical and normal source/privacy/no-IP/notice/history checks remain mandatory; no game assets or ROMs are authorized.",
   "lift_requires": [
     "explicit owner source-only approval and acknowledgement of unresolved findings",
     "reviewed technical validation complete",
@@ -22,9 +22,11 @@
   "owner_acknowledged_unresolved_findings": true,
   "legal_authorization_cleared": false,
   "technical_validation_complete": true,
-  "technical_validation_recorded_utc": "2026-11-02T22:20:34.972233+00:00",
-  "reviewed_game_source_sha256": "ab35a996dd90394725dcffa8e06ff45ed34f772c98585dfce318ad0602f921c5",
-  "reviewed_render_source_sha256": "1f3f6bd97ce88b2fd35ee8481ac2add5b9d7c5f1741c022fc7a82d15598d17b5",
-  "reviewed_reference_rom_sha256": "0100f292a943e5c795245063ac5af720237d713634ab8f59259b3ac601874204",
-  "technical_validation_scope": "Host and native RAM ownership/canary/frame parity, rocket route and deterministic replay gates; older cold-GUI recovery guards. No physical QA, completed FPS/AI pass or untouched latest-source cold-install claim."
+  "technical_validation_recorded_utc": "2026-11-03T15:54:53.229257+00:00",
+  "reviewed_game_source_sha256": "751df9f6f85cf85c34c332aa463ce611b8a06130f3488cdbddb8876bcf419701",
+  "reviewed_render_source_sha256": "4c48035fa4b99ba47676b8f359901f3987860105a5ffdedde6b664cf5df724dc",
+  "reviewed_reference_rom_sha256": "674a287e525b3fc7c5a3bd03b7bafbe59f224c146a18153958f4386a8aaf3715",
+  "reviewed_compiled_source_manifest_sha256": "c34be82be8a944e7f578fd1f09581867f2893d257f6721ebefc44cf3a455a1d5",
+  "reviewed_native_acceptance_sha256": "b6470d418797e331d55c68a980759679178ecfd6be6694c936c64ed74ae8d15b",
+  "technical_validation_scope": "Native functionally qualified test preview: fresh changed third-person color tests and exact-runtime/data-bound gameplay/render/link results; source/asset guards and hardware memory limits pass. Performance targets, physical audio/cable and full strict fresh-installer palette certification remain incomplete."
 }

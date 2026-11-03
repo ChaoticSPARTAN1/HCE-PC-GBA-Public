@@ -46,8 +46,20 @@ class RowDictionary:
                     raise ValueError('Player frame margin round-trip mismatch')
         self.raw_bytes += len(data)
         self.header_bytes += len(headers) * 4
-        self.reference_bytes = len(self.references) * 4 + self.header_bytes
+        self.reference_bytes = len(self.references) * 3 + self.header_bytes
         return headers
 
     def pixels(self):
         return bytes(self.data)
+
+    def packed_references(self):
+        """Exact little-endian U24 byte offsets; frame headers keep logical indices."""
+        packed = bytearray()
+        for offset in self.references:
+            if not 0 <= offset < (1 << 24) or offset + 2 > len(self.data):
+                raise ValueError('Player row offset cannot be encoded losslessly')
+            packed.extend(offset.to_bytes(3, 'little'))
+        if any(int.from_bytes(packed[i*3:i*3+3], 'little') != offset
+               for i, offset in enumerate(self.references)):
+            raise ValueError('Player reference U24 round-trip mismatch')
+        return bytes(packed)

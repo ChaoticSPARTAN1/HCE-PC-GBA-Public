@@ -58,17 +58,17 @@ def execute(a,work):
     def stage_identity(label,command):
         phase,_,key=label.partition('-')
         # Sheet stage names have two words; retain the complete vehicle key.
-        for prefix in ('detail-sheet-','tyre-sheet-'):
+        for prefix in ('detail-sheet-','tyre-sheet-','near-extensions-','extension-sheet-'):
             if label.startswith(prefix):phase=prefix[:-1];key=label[len(prefix):]
-        if phase not in ('tiers','sprites','details','tyres','sheet','detail-sheet','tyre-sheet'):
+        if phase not in ('tiers','sprites','details','tyres','sheet','detail-sheet','tyre-sheet','near-extensions','extension-sheet'):
             return identity
         files=[]
         for folder in ('work/src','work/cinematic','params'):
             files += list((work/folder).glob(key+'.*'))+list((work/folder).glob(key+'_*'))
         files += list((work/'out').glob(key+'_cinematic.json'))
-        if phase in ('details','detail-sheet'):
+        if phase in ('details','detail-sheet','near-extensions','extension-sheet'):
             files += list((work/'work/detail_source').glob(key+'.*'))+list((work/'work/detail_source').glob(key+'_*'))
-        for folder in ('work/src',)+(('work/detail_source',) if phase in ('details','detail-sheet') else ()):
+        for folder in ('work/src',)+(('work/detail_source',) if phase in ('details','detail-sheet','near-extensions','extension-sheet') else ()):
             manifest=work/folder/(key+'.json')
             if manifest.is_file():
                 for base in json.loads(manifest.read_text()).get('bases',[]):
@@ -78,12 +78,12 @@ def execute(a,work):
                             path.resolve().relative_to((work/folder).resolve())
                             if not path.is_file():raise ValueError('Missing vehicle source texture: '+str(path))
                             files.append(path)
-        if phase in ('sheet','detail-sheet','tyre-sheet'):
-            folder={'sheet':'work/sprites/'+key,'detail-sheet':'work/detail_sprites/'+key,'tyre-sheet':'work/sprites/'+key+'_tyre'}[phase]
+        if phase in ('sheet','detail-sheet','tyre-sheet','extension-sheet'):
+            folder={'sheet':'work/sprites/'+key,'detail-sheet':'work/detail_sprites/'+key,'tyre-sheet':'work/sprites/'+key+'_tyre','extension-sheet':'work/detail_extension_sprites/'+key}[phase]
             files += [p for p in (work/folder).rglob('*') if p.is_file()]
         recipe=dict(render_recipe)
         # Sheet assemblers run outside Blender and have their own source closure.
-        if phase in ('sheet','detail-sheet','tyre-sheet'):
+        if phase in ('sheet','detail-sheet','tyre-sheet','extension-sheet'):
             for p in vehicle_cache.recipe_files(ROOT,[Path(command[4])]):recipe[str(p)]=digest(p)
         recipe['inputs']={str(p):digest(p) for p in sorted(set(files)) if p.is_file()}
         return hashlib.sha256(json.dumps(recipe,sort_keys=True).encode()).hexdigest()
@@ -103,7 +103,7 @@ def execute(a,work):
         if label.startswith('detail-source-'):
             key=label[len('detail-source-'):]
             return [work/'work/detail_source'/(key+'.json')]+[p for p in (work/'work/detail_source').glob(key+'*') if p.is_file()]
-        for prefix,folder in (('sprites-','work/sprites'),('details-','work/detail_sprites'),('tyres-','work/sprites')):
+        for prefix,folder in (('sprites-','work/sprites'),('details-','work/detail_sprites'),('tyres-','work/sprites'),('near-extensions-','work/detail_extension_sprites')):
             if label.startswith(prefix):
                 key=label[len(prefix):];name=key+('_tyre' if prefix=='tyres-' else '')
                 paths=[p for p in (work/folder/name).rglob('*') if p.is_file()]
@@ -128,7 +128,7 @@ def execute(a,work):
                 if digest(scene)!=record['sha256']:raise ValueError('Saved tier scene hash changed: '+str(scene))
                 paths += [receipt,scene]
             return paths
-        for prefix,stem,review in (('sheet-','far','sprites'),('detail-sheet-','near',None),('tyre-sheet-','tyre','tyres')):
+        for prefix,stem,review in (('sheet-','far','sprites'),('detail-sheet-','near',None),('tyre-sheet-','tyre','tyres'),('extension-sheet-','near',None)):
             if label.startswith(prefix):
                 key=label[len(prefix):];paths=[p for p in (work/'sprites').glob(key+'_'+stem+'*') if p.is_file()]
                 if review:paths.append(work/'review'/(key+'_'+review+'.png'))
@@ -173,6 +173,8 @@ def execute(a,work):
             py('detail-source-'+key,PIPE/'detail_source.py',key)
             bpy('details-'+key,'details',key)
             py('detail-sheet-'+key,PIPE/'detail_sheet.py',key)
+            bpy('near-extensions-'+key,'near-extensions',key)
+            py('extension-sheet-'+key,ROOT/'tools/extend_vehicle_near.py',key)
             if key in ('warthog','rwarthog'):
                 bpy('tyres-'+key,'tyres',key);py('tyre-sheet-'+key,PIPE/'tyre_sheet.py',key)
         with ThreadPoolExecutor(max_workers=a.jobs) as pool:

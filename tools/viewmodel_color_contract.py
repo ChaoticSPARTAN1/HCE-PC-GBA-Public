@@ -24,6 +24,8 @@ def validate(baked, weapon):
     meta = json.loads(meta_path.read_text())
     if meta.get('color_palette_revision') != REVISION:
         raise ValueError('Stale first-person source material colors: ' + weapon)
+    if meta.get('source_color_role_revision')!='owned-body-blue-and-emission-v2':
+        raise ValueError('Stale body-blue/emission color roles: '+weapon)
     sources = meta.get('source_reflections', [])
     if not sources:
         raise ValueError('Missing owned first-person reflection provenance: ' + weapon)
@@ -78,8 +80,17 @@ def validate(baked, weapon):
     raw_hash = hashlib.sha256(raw.tobytes()).hexdigest()
     if raw_hash != proof.get('source_image_rgba_sha256') or hashlib.sha256(mask.tobytes()).hexdigest() != proof.get('source_mask_pixels_sha256'):
         raise ValueError('Source material proof payload does not match its receipt: ' + weapon)
+    if weapon=='needler':
+        import sys
+        bake_tools=str(Path(__file__).resolve().parent/'bake')
+        if bake_tools not in sys.path:sys.path.insert(0,bake_tools)
+        import needler_source,common
+        expected=needler_source.glow_source(common.weapon_cache('needler'))
+        if meta.get('source_emissive')!=[expected]:raise ValueError('Needler emission source changed or missing')
+        by_shader[expected['shader']]=dict(perpendicular_tint=expected['emission_hue'])
     anchors = meta.get('source_color_anchors', [])
-    if not 1 <= len(anchors) <= 2:
+    roles={'base-blue','base-cyan'} if weapon=='plasma_pistol' else {'reflection-body','source-emission'}
+    if len(anchors)!=2 or {row.get('color_role') for row in anchors}!=roles:
         raise ValueError('Missing source-native body color representative: ' + weapon)
     for row in anchors:
         rgb = row.get('rgb', [])
@@ -88,7 +99,7 @@ def validate(baked, weapon):
         if (len(rgb) != 3 or any(type(v) is not int or not 0 <= v <= 255 for v in rgb) or
                 tuple(rgb) in TEAM or len(position) != 2 or any(type(v) is not int for v in position) or
                 not 0 <= position[0] < 240 or not 0 <= position[1] < 160 or source is None or
-                row.get('source_perpendicular_tint') != source['perpendicular_tint'] or
+                row.get('source_emission_hue' if row.get('color_role')=='source-emission' else 'source_perpendicular_tint') != source['perpendicular_tint'] or
                 row.get('source_image_rgba_sha256') != raw_hash or row.get('eligible_source_pixels', 0) <= 0):
             raise ValueError('Invalid source body color representative: ' + weapon)
         at = tuple(position)
@@ -99,7 +110,18 @@ def validate(baked, weapon):
         major = [i for i, value in enumerate(tint) if value >= hi - (hi - lo) * .2]
         minor = [i for i in range(3) if i not in major]
         native = [value >> 3 for value in rgb]
-        if not minor or min(native[i] for i in major) <= max(native[i] for i in minor):
+        role=row['color_role']
+        if role=='base-blue':valid=native[2]>native[0] and native[2]>native[1]
+        elif role=='base-cyan':valid=native[2]>=native[1] and native[1]>native[0]
+        else:valid=bool(minor and min(native[i] for i in major)>max(native[i] for i in minor))
+        if not valid:
             raise ValueError('Source body hue would be lost in native color precision: ' + weapon)
+    melee=json.loads((folder/'melee.json').read_text())['weapons'][weapon]
+    if melee.get('source_color_role_revision')!='owned-body-blue-and-emission-v2':
+        raise ValueError('Stale source-colored melee poses: '+weapon)
+    if weapon=='needler' and melee.get('source_emissive')!=meta['source_emissive']:
+        raise ValueError('Needler melee still has old grayscale emission')
+    for name,digest in melee.get('outputs_sha256',{}).items():
+        if Path(name).name!=name or sha(folder/name)!=digest:raise ValueError('Stale colored melee frame: '+name)
     return dict(files={path.relative_to(Path(baked)).as_posix(): {'sha256': sha(path)} for path in files},
                 anchors=anchors, schema=PROOF)

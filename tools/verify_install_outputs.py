@@ -103,6 +103,11 @@ def verify(phase,maps):
         path=BAKED/'weapons'/file
         if path.parent!=BAKED/'weapons' or sha(path)!=digest:raise ValueError('Stale source reload frame: '+file)
         verify_armor_mask(file,reload_meta['mask_receipts'][file]['mask_sha256'],shades=True)
+    import reload_contract
+    magazine_reloads=reload_contract.load(BAKED)
+    required.append(BAKED/'weapons/reload_magazines.json')
+    for row in magazine_reloads['weapons'].values():
+        required.extend(BAKED/'weapons'/file for file in row.get('files_sha256',{}))
     combat=json.loads((BAKED/'vehicles/combat.json').read_text())
     if combat.get('schema')!='hce-gba-vehicle-combat-v1' or combat.get('tick_hz')!=30:
         raise ValueError('Missing source vehicle combat contract; run tools/bake_vehicle_combat.py')
@@ -227,6 +232,8 @@ def verify(phase,maps):
             if (not row.get('source_indices_bound') or not row.get('pose_source_round_trip') or
                 row.get('pose_source_bindings_checked',0)<=0 or not row.get('near_original_geometry') or
                 row.get('near_native_cell')!=96 or not row.get('palette_audit',{}).get('colors_are_source_pixels') or
+                row.get('near_pitch_max')!=45 or not row.get('lossless_pixel_round_trip') or
+                not 0<row.get('maximum_decoded_cell_bytes',0)<=2560 or not row.get('extension_checkpoint_sha256') or
                 row.get('near_source_sha256')!=sha(folder/(vehicle+'_near.json')) or
                 row.get('source_sha256')!=sha(folder/(vehicle+'_far.json')) or
                 len(row.get('source_cell_ids',[]))!=row.get('cells') or
@@ -244,6 +251,23 @@ def verify(phase,maps):
         if music.get('source')!='cache' or music.get('decoder_revision')!=audio['decoder_revision']:
             raise ValueError('Menu music needs the corrected owned-source decoder')
         rom=ROOT/'build/hce-pc-gba.gba';elf=rom.with_suffix('.elf')
+        player_report=json.loads((GEN/'player_sprite_report.json').read_text())
+        if (player_report.get('row_reference_width')!=3 or not player_report.get('roundtrip') or
+            '#define SPR_PLAYER_ROW_REF_BYTES 3' not in (GEN/'art_data.h').read_text().splitlines()):
+            raise ValueError('Player row references need the lossless U24 source cook')
+        from verify_install_parity import ELF
+        linked=ELF(elf)
+        refs=linked.payload(linked.unique('spr_player_row_refs'))
+        pixels=linked.payload(linked.unique('spr_player_pixels'))
+        if (len(refs)!=3*player_report['logical_references'] or len(pixels)!=player_report['pixel_bytes'] or
+            hashlib.sha256(refs).hexdigest()!=player_report.get('reference_stream_sha256') or
+            hashlib.sha256(pixels).hexdigest()!=player_report.get('pixels_sha256')):
+            raise ValueError('Linked player storage differs from the checked lossless cook')
+        for at in range(0,len(refs),3):
+            offset=int.from_bytes(refs[at:at+3],'little')
+            if (offset+2>len(pixels) or pixels[offset]>pixels[offset+1] or pixels[offset+1]>96 or
+                offset+2+pixels[offset+1]-pixels[offset]>len(pixels)):
+                raise ValueError('Linked player row bounds are invalid')
         if not 192<=rom.stat().st_size<=32*1024*1024:raise ValueError('ROM exceeds the GBA cartridge size limit')
         if rom.read_bytes()[0xB2]!=0x96:raise ValueError('Invalid GBA header')
         for file in ('map_pack.json','overhead_report.json','ground_detail.json'):
@@ -258,16 +282,20 @@ def verify(phase,maps):
                 row.get('mortar_glow_indices_sha256')!=source_glow['proof']['indices_sha256'] for row in packed['maps']):
                 raise ValueError('Missing or stale per-map additive mortar light tables')
         placements=json.loads((GEN/'vehicle_places.json').read_text())
-        from vehicle_spawn_layout import ENABLED
-        if set(placements['maps'])!=set(maps):raise ValueError('Vehicle placement map coverage mismatch')
-        for name,row in placements['maps'].items():
+        from vehicle_spawn_layout import ENABLED,validate_custom_layout
+        if list(placements['maps'])!=maps:raise ValueError('Vehicle placement map order/coverage mismatch')
+        placement_source=(GEN/'vehicle_data.c').read_text()
+        placement_proofs={}
+        for map_index,(name,row) in enumerate(placements['maps'].items()):
             enabled=name in ENABLED
             if row.get('custom_enabled')!=enabled:raise ValueError('Vehicle map policy mismatch: '+name)
             capacities=row.get('custom_capacity',[])
             if len(capacities)!=2 or any(len(side)!=8 for side in capacities):raise ValueError('Missing per-team vehicle limits: '+name)
             for side in capacities:
-                if any(side[t]!=(4 if enabled else 0) for t in (0,1,2,3,4,5,7)):
+                if any((not 1<=side[t]<=4) if enabled else side[t]!=0 for t in (0,1,2,3,4,5,7)):
                     raise ValueError('Incomplete safe custom vehicle placements: '+name)
+            placement_proofs[name]=validate_custom_layout(name,row,BAKED/'vehicles',placement_source,map_index)
+        result['custom_source_proxy_placement_checks']=placement_proofs
         for name in maps:
             overview=json.loads((BAKED/'overheads'/(name+'.json')).read_text())
             if overview.get('style')!='GBA native pixel overview' or not overview.get('full_land_outline'):raise ValueError('Retired loading-screen style: '+name)

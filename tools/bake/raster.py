@@ -398,7 +398,8 @@ def _triangle(a, b, c, pa, pb, pc, W, H, R, G, B, A, Z, NX, NY, NZ, K, E, M, tex
                                 B[idx] = bb * alpha + B[idx] * (1 - alpha)
                                 A[idx] = alpha + A[idx] * (1 - alpha)
                             if source_surface is not None:
-                                source_surface[idx] = int(blend is None and mat.get('palette_anchor_surface', False))
+                                source_surface[idx] = (2 if mat.get('palette_anchor_emission',False) else
+                                    int(blend is None and mat.get('palette_anchor_surface', False)))
                             drawn += 1
             w0 += dw0dx
             w1 += dw1dx

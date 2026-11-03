@@ -27,6 +27,7 @@ the local git config value hce.privacyPattern (one pattern per entry) of --root 
 """
 import argparse
 import codecs
+import hashlib
 import json
 import os
 import re
@@ -79,6 +80,11 @@ CREDENTIAL_NAMES = re.compile(w(r'(?i)(^|/)(\.env(\..*)?|\.netrc|\.git-cred', r'
 HELPER_WORDS = re.compile(r'(?i)\b(?:' + r13('pynhqr|pbqrk|naguebcvp|bcranv|pungtcg|tcg-?[345]|pbcvybg|trzvav|yynzn|snoyr|fhontragf?|unaq-?bssf?|yyzf?|ynathntr zbqryf?|nv[ -](?:nffvfgnag|ntrag|zbqry|trarengrq|gbby)f?|nffvfgnagf?|pb-nhguberq-ol|cebzcgf?') + r')\b')
 AGENT_WORD = re.compile(w(r'(?i)(?<!user-)\b', 'agen', r'ts?\b'))
 LANE_WORD = re.compile(w(r'(?i)\b', 'la', r'nes?\b'))
+SPATIAL_WORD_FILES = {
+    # Reviewed physical firing corridors and geometry locals, not work metadata.
+    # Only this exact LF-normalized content is exempt from the spatial pattern.
+    'tools/vehicle_spawn_layout.py': 'b58765cc3acd58580e1675dee698785cc65bbd978c2218b6837fab07cde96ec5',
+}
 SESSION_ID = re.compile(r'\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b')
 
 # ----------------------------------------------------------------- internal
@@ -155,6 +161,8 @@ def load_patterns(root, explicit, repo=None):
 
 def scan_text(rel, text, identity):
     found = []
+    spatial_words = (rel in SPATIAL_WORD_FILES and
+                     hashlib.sha256(text.replace('\r\n', '\n').encode('utf-8')).hexdigest() == SPATIAL_WORD_FILES[rel])
     for no, line in enumerate(text.splitlines(), 1):
         def hit(cat, detail):
             found.append((rel, no, cat, detail))
@@ -179,7 +187,7 @@ def scan_text(rel, text, identity):
             hit('aimeta', 'helper/model/session wording')
         if AGENT_WORD.search(line):
             hit('aimeta', w('ag', 'ent wording'))
-        if LANE_WORD.search(line):
+        if LANE_WORD.search(line) and not spatial_words:
             hit('aimeta', w('work-la', 'ne wording'))
         if SESSION_ID.search(line):
             hit('aimeta', 'session/UUID identifier')

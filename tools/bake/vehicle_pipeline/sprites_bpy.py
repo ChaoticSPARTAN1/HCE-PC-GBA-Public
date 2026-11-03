@@ -185,7 +185,7 @@ def turret_keys(rec, ob):
         sk.value = 0.0
 
 
-def render(key, limit=0, detail=False):
+def render(key, limit=0, detail=False, detail_pitches=None, detail_extension=False):
     V.reset_scene()
     sc = bpy.context.scene
     # Cycles on the CPU, 1 sample per pixel at SUPER x the cell size with a 0-width pixel
@@ -250,7 +250,7 @@ def render(key, limit=0, detail=False):
     sc.collection.objects.link(cam)
     sc.camera = cam
     from mathutils import Matrix
-    cells = detail_bpy.cells(key,composite) if detail else sprite_cells(key)
+    cells = detail_bpy.cells(key,composite,detail_pitches or (-15,0,15)) if detail else sprite_cells(key)
     # turret cells: same pixels per world unit as the hull cells, sized (multiple of 8) to
     # hold the turret about its pivot at any yaw
     if rec['turret_vertices']:
@@ -262,7 +262,7 @@ def render(key, limit=0, detail=False):
                 c['size'] = int(math.ceil(c['scale_size'] * r_t / radius / 8.0) * 8)
     if limit:
         cells = cells[:limit]
-    od = V.ROOT / 'work' / ('detail_sprites' if detail else 'sprites') / key
+    od = V.ROOT / 'work' / ('detail_extension_sprites' if detail_extension else 'detail_sprites' if detail else 'sprites') / key
     od.mkdir(parents=True, exist_ok=True)
     table = {}
 
@@ -302,7 +302,7 @@ def render(key, limit=0, detail=False):
         # Reusable packed checkpoint; never touches an open GUI scene or the
         # user's preserved master files. The recipe identity gives a new folder.
     from scene_checkpoint import save
-    checkpoint=save(V.VIEW,key+('_details' if detail else '_sprites'))
+    checkpoint=save(V.VIEW,key+('_details_extension' if detail_extension else '_details' if detail else '_sprites'))
     meta['checkpoint']=str(checkpoint)
     (od / 'cells.json').write_text(json.dumps(meta, indent=1))
     print('[sprites] %s: %d cells rendered with %s' % (key, len(cells), sc.render.engine))

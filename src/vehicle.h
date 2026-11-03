@@ -41,8 +41,11 @@ extern const u8 veh_nsph[VEH_TYPES];
 // ---- renderer: one transformed mesh, depth-sorted with the world (render-only)
 typedef struct { const VehMesh *mesh, *far; const u8 *tex; s32 x, y, z; u16 yaw; s16 pitch, roll, turret; } MeshInst;   // Q8 position
 void render_mesh(const MeshInst *m);
-typedef struct { const u8 *pixels; u8 w, h; s16 width8, height8, dx8, dy8; } VehSpriteCell;
-typedef struct { const VehSpriteCell *cells; const u8 *rolls; const u16 *body[2], *turret[2]; u8 pose_bits; } VehSprite;
+// encoding0: raw4bpp. encoding1: u16 stream length + bounded VRAM-safe LZ77.
+typedef struct { const u8 *pixels; u8 w, h; s16 width8, height8, dx8, dy8; u8 encoding; } VehSpriteCell;
+// near_pitch_max uses former padding:0 means the original +15 degree set.
+typedef struct { const VehSpriteCell *cells; const u8 *rolls; const u16 *body[2], *turret[2]; u8 pose_bits, near_pitch_max; } VehSprite;
+_Static_assert(sizeof(VehSpriteCell)==16 && sizeof(VehSprite)==28, "Vehicle sprite padding ABI changed");
 extern const VehSprite veh_sprite[VEH_TYPES];
 extern const u8 veh_sprite_remap[][VEH_TYPES][16];
 int render_vehicle_sprite(const MeshInst *m, int type, int map, int prefer, u8 *far_state);
@@ -118,6 +121,6 @@ void veh_flip_start(Vehicle *v, s32 px8, s32 pz8);   // CE player action 'flip v
 int  veh_idle_tick(Vehicle *v, int empty, s32 respawn_ticks);   // 1 when it returned to its placement
 void veh_reset(Vehicle *v);                      // back at its placement
 void veh_sphere_world(const Vehicle *v, int k, s32 *x, s32 *y, s32 *z);   // Q8
-void veh_draw(int map);                          // queue every live vehicle's mesh (render-only)
+void veh_draw(int map,int preferred_vehicle,const Camera *view); // SUPER LOW prioritizes this console's rider (render-only)
 u32  veh_hash(u32 h);
 extern u16 dbg_veh_cull[2];                      // render-only counters: [0] PVS-culled, [1] drawn (last frame)

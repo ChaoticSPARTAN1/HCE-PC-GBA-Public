@@ -52,7 +52,11 @@ def fp_material_reader(cache, tag):
     # perspective material path explicit to first-person and melee geometry.
     if tag.name.startswith(('weapons\\plasma pistol\\', 'weapons\\needler\\')):
         import fp_reflections
-        return fp_reflections.apply(cache, tag, materials.read_material(cache, tag, target=256))
+        material=fp_reflections.apply(cache, tag, materials.read_material(cache, tag, target=256))
+        if tag.name.startswith('weapons\\needler\\'):
+            import needler_source
+            material=needler_source.apply_fp(cache,tag,material)
+        return material
     return material_reader(cache, tag)
 
 
@@ -550,7 +554,8 @@ def bake_weapon(cache, asset, stem):
     has_meter = meter_outputs(frames, images, names, asset, stem, meters)
     import viewmodel_palette
     reflection_sources = [part['material']['reflection_source'] for part in parts if part['material'].get('reflection_source')]
-    palette_anchors = viewmodel_palette.anchors(images[0], getattr(f_idle, 'palette_color_capture', None), reflection_sources)
+    emission_sources=[part['material']['emissive_source'] for part in parts if part['material'].get('emissive_source')]
+    palette_anchors = viewmodel_palette.anchors(images[0], getattr(f_idle, 'palette_color_capture', None), reflection_sources+emission_sources)
     if stem in ('plasma pistol','needler') and not palette_anchors:
         raise ValueError('No visible original material hue survived source sampling: ' + asset)
     quantised, pal = viewmodel_palette.quantise(images, 11 if has_meter else 15, TEAM_KEYS, key_maps, palette_anchors)
@@ -573,8 +578,10 @@ def bake_weapon(cache, asset, stem):
                 meter=has_meter, hands=fp_hands.receipt(cache), model=mt.name, graph=graph.name, armor_mask_exact=True,
                 source_armor_masks_sha256=mask_receipts,
                 source_reflections=reflection_sources,
+                source_emissive=emission_sources,
                 source_color_anchors=palette_anchors,
                 color_palette_revision=viewmodel_palette.REVISION,
+                source_color_role_revision='owned-body-blue-and-emission-v2' if stem in ('plasma pistol','needler') else None,
                 visible_armor_pixels=[sum(bool(k) for k in keys) for keys in key_maps],
                 outputs_sha256={Path(name).name:hashlib.sha256(out_path(name).read_bytes()).hexdigest() for name in names},
                 camera=dict(horizontal_fov_degrees=70, screen=list(SCREEN), source_origin=[0,0,0]))
@@ -609,11 +616,14 @@ def refresh_color_proof(asset):
                              NO_SPILL if stem == 'needler' else .3, track_reflection_colors=True)
     image, _ = downsample_keys(frame)
     reflections = [p['material']['reflection_source'] for p in parts if p['material'].get('reflection_source')]
-    selected = viewmodel_palette.anchors(image, frame.palette_color_capture, reflections)
+    emissions=[p['material']['emissive_source'] for p in parts if p['material'].get('emissive_source')]
+    selected = viewmodel_palette.anchors(image, frame.palette_color_capture, reflections+emissions)
     if not selected:
         raise ValueError('Source material proof has no actual visible body color')
     meta['source_reflections'] = reflections
+    meta['source_emissive'] = emissions
     meta['source_color_anchors'] = selected
+    meta['source_color_role_revision']='owned-body-blue-and-emission-v2'
     meta['source_palette_proof'] = viewmodel_palette.proof(image,frame.palette_color_capture,selected,
         out_path('weapons/' + asset + '.png'),out_path)
     path.write_text(json.dumps(meta,indent=2)+'\n')

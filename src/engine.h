@@ -126,6 +126,13 @@ typedef struct { u8 bots; u8 difficulty; u8 score_limit; u8 time_limit_min; u8 l
 // Player profile + control settings (profile.c, SRAM).
 enum { MOTION_OFF, MOTION_GYRO_TURN, MOTION_TILT_LOOK, MOTION_TILT_FULL, MOTION_MODES };
 enum { ASSIST_OFF, ASSIST_LOW, ASSIST_NORMAL, ASSIST_HIGH, ASSIST_MAX, ASSIST_LEVELS };
+
+// Local presentation only: never included in match rules or lockstep commands.
+enum { VEH_DETAIL_CINEMATIC, VEH_DETAIL_HIGH, VEH_DETAIL_MEDIUM, VEH_DETAIL_LOW,
+       VEH_DETAIL_SUPER_LOW, VEH_DETAIL_LEVELS };
+enum { PRESENT_OFF, PRESENT_NEAR, PRESENT_FULL, PRESENT_LEVELS };
+enum { QUALITY_SUPER_LOW, QUALITY_LOW, QUALITY_MEDIUM, QUALITY_HIGH,
+       QUALITY_EPIC, QUALITY_CINEMATIC, QUALITY_PRESETS, QUALITY_CUSTOM = QUALITY_PRESETS };
 typedef struct {
     u8 armor; char name[12];            // name: 11 chars + NUL
     u8 motion_mode, motion_sens;        // sens 1..10
@@ -136,10 +143,11 @@ typedef struct {
     u8 suicide_penalty;                 // Quick Battle default: 1 = suicide -1 kill (CE), 0 = off
     u8 ladders;                         // Quick Battle LADDERS: LADDERS_LIFT (default, user design) / LADDERS_CLASSIC (CE)
     u8 pistol_auto;                     // tag default: held trigger repeats; optional SEMI variant
-    u8 vehicle_detail;                  // local render tier: cinematic / high / medium / sprites
+    u8 vehicle_detail;                  // VEH_DETAIL_*; existing SRAM values 0..3 retain their meaning
     u8 ground_detail;                   // local source texture detail; mip-filtered nearby
     u8 view_scale;                      // quality / balanced / performance world resolution
     u8 sandbox_radial;                  // solo-only testing: radial pause wedge cycles weapon with source starting ammo
+    u8 effects_quality, decal_quality;  // PRESENT_*; decorative render submission only, not simulation
 } PlayerProfile;
 enum { LADDERS_LIFT, LADDERS_CLASSIC };
 enum { LAYOUT_HALO, LAYOUT_CLASSIC, LAYOUTS };
@@ -148,6 +156,9 @@ extern const char *const armor_names[ARMOR_COLOURS];
 extern const u8 armor_rgb[ARMOR_COLOURS][3];
 void profile_load(void);
 void profile_save(void);
+extern const char *const quality_names[QUALITY_PRESETS + 1];
+int profile_quality_current(void);       // exact match, otherwise CUSTOM; never modifies profile
+int profile_quality_apply(int quality);  // apply a named presentation preset; CUSTOM/invalid returns 0
 void armor_ramp(int colour, vu16 *dst);
 void armor_assign(u8 *out, int nslots, const u8 *human_colours, int nhumans);
 extern MatchSetup setup;

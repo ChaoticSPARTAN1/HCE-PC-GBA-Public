@@ -3,7 +3,7 @@
     python -m installer                      # GUI wizard
     python -m installer --xbox-maps <drive>:\\backup\\maps [--pc-v5-maps ...] [--pc-maps ...] [--pc-hek-tags ...]
                         [--definitions ...] [--maps beavercreek,bloodgulch|all] [--rom-map beavercreek]
-                        [--skip extract,bake,audio,cook,make] [--sd-folder <drive>:\\GBASYS\\games\\GBA]
+                        [--skip extract,bake,audio,cook,make] [--sd-folder "<drive>:\\GBASYS\\games\\GBA\\4 Homebrew"]
                         (--validate | --plan | --build)
 
 Settings persist in assets-local/installer.json (ignored). Options given here

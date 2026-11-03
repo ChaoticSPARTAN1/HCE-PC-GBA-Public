@@ -168,7 +168,7 @@ static const char *const gun_names[NUM_WEAPONS + 1] = { "PISTOL", "AR", "SNIPER"
 
 // VEHICLE OPTIONS: Halo PC's game-variant vehicle options, names as in its ui.map.
 static const char *const vset_names[VSET_COUNT] = { "DEFAULT", "NONE", "WARTHOGS", "GHOSTS", "SCORPIONS",
-                                                    "ROCKET WARTHOGS", "BANSHEES", "GUN TURRETS", "CUSTOM" };
+                                                    "ROCKET HOGS", "BANSHEES", "GUN TURRETS", "CUSTOM" };
 static const char *const vset_short[VSET_COUNT] = { "DEF", "NONE", "HOG", "GHOST", "TANK", "RHOG", "BANSH", "TURR", "CUST" };
 static const char *const vtype_names[VCUSTOM_TYPES] = { "WARTHOG:", "GHOST:", "SCORPION:", "ROCKET WARTHOG:", "BANSHEE:", "GUN TURRET:" };
 static const char *const vresp_names[VRESPAWN_OPTS] = { "NEVER", "30 SECONDS", "60 SECONDS", "90 SECONDS", "2 MINUTES", "3 MINUTES", "5 MINUTES" };
@@ -181,10 +181,16 @@ static void veh_summary(char *out, const VehSettings *v) {     // "DEF/DEF"
 }
 // SIDE (red/blue team), its VEHICLE SET, the CUSTOM counts (0..4 each) and
 // VEHICLE RESPAWN TIME. poll runs once a frame (the lobby keeps its link alive).
+// Keep the user's requested counts across map changes, but show/edit only what
+// the current map's actual source-supported parking records can accommodate.
+static int vehicle_option_count(int requested, int capacity) {
+    return requested < capacity ? requested : capacity;
+}
 static void vehicle_options(VehSettings *vs, int map, void (*poll)(void)) {
     int sel = 0, side = 0;
     int enabled = 0;
-    for (int type = 0; type < VEH_TYPES; type++) enabled += veh_custom_capacity(map, 0, type);
+    for (int team = 0; team < 2; team++)
+        for (int type = 0; type < VEH_TYPES; type++) enabled += veh_custom_capacity(map, team, type);
     if (!enabled) {
         // Keep the chosen outdoor settings while showing why they are inactive.
         for (;;) {
@@ -202,8 +208,9 @@ static void vehicle_options(VehSettings *vs, int map, void (*poll)(void)) {
         int custom = vs->vset[side] == VSET_CUSTOM, rows = 3 + (custom ? VCUSTOM_TYPES + 1 : 0);
         int wanted = 0;
         for (int team = 0; team < 2; team++) if (vs->vset[team] == VSET_CUSTOM) {
-            wanted += vs->wraith[team];
-            for (int k = 0; k < VCUSTOM_TYPES; k++) wanted += vs->vcount[team][k];
+            wanted += vehicle_option_count(vs->wraith[team], veh_custom_capacity(map, team, VT_WRAITH));
+            for (int k = 0; k < VCUSTOM_TYPES; k++)
+                wanted += vehicle_option_count(vs->vcount[team][k], veh_custom_capacity(map, team, vset_type[k]));
         }
         u8 counted[2][VEH_TYPES] = { { 0 } };
         for (int i = 0; i < veh_nplaces[map]; i++) if (!(veh_places[map][i].flags & VEH_PLACE_CUSTOM))
@@ -217,22 +224,25 @@ static void vehicle_options(VehSettings *vs, int map, void (*poll)(void)) {
         for (int i = 0; i < rows; i++) {
             int y = 28 + i * 10;
             const char *l, *v;
+            int available = 1;
             if (i == 0) { l = "SIDE:"; v = side ? "BLUE TEAM" : "RED TEAM"; }
             else if (i == 1) { l = "VEHICLE SET:"; v = vset_names[vs->vset[side] % VSET_COUNT]; }
-            else if (i == rows - 1) { l = "VEHICLE RESPAWN TIME:"; v = vresp_names[vs->vresp % VRESPAWN_OPTS]; }
+            else if (i == rows - 1) { l = "RESPAWN TIME:"; v = vresp_names[vs->vresp % VRESPAWN_OPTS]; }
             else {
                 int extra = i == 2 + VCUSTOM_TYPES;
                 int type = extra ? VT_WRAITH : vset_type[i - 2];
-                int count = extra ? vs->wraith[side] : vs->vcount[side][i - 2];
+                int capacity = veh_custom_capacity(map, side, type);
+                int count = vehicle_option_count(extra ? vs->wraith[side] : vs->vcount[side][i - 2], capacity);
+                available = capacity != 0;
                 l = extra ? "WRAITH:" : vtype_names[i - 2];
-                fmt_int(cb, count); cb[1] = '/'; cb[2] = '0' + veh_custom_capacity(map, side, type); cb[3] = 0; v = cb;
+                fmt_int(cb, count); cb[1] = '/'; cb[2] = '0' + capacity; cb[3] = 0; v = cb;
             }
             if (i == sel) fill_rect(pg, 6, y - 2, 228, 11, C_DARK);
-            text_draw(pg, 10, y, l, i == sel ? C_WHITE : C_GREY);
-            text_draw(pg, 140, y, v, C_CYAN);
+            text_draw(pg, 10, y, l, available && i == sel ? C_WHITE : C_GREY);
+            text_draw(pg, 140, y, v, available ? C_CYAN : C_GREY);
         }
         if (custom) {
-            text_draw(pg, 10, 133, wanted > VEH_MAX ? "32 TOTAL LIMIT - RED/BLUE FAIR" : "COUNT / MAP LIMIT - 32 TOTAL", wanted > VEH_MAX ? C_YELLOW : C_GREY);
+            text_draw(pg, 10, 133, wanted > VEH_MAX ? "32 LIMIT - RED/BLUE FAIR" : "COUNT / MAP LIMIT - 32 TOTAL", wanted > VEH_MAX ? C_YELLOW : C_GREY);
         }
         text_draw(pg, 10, 146, "<> CHANGE  A/B DONE", C_GREY);
         menu_show();
@@ -242,12 +252,21 @@ static void vehicle_options(VehSettings *vs, int map, void (*poll)(void)) {
         if (key_hit & KEY_DOWN) { sel = (sel + 1) % rows; sfx(SFX_MENU_MOVE, 0); }
         int d = (key_hit & KEY_RIGHT) ? 1 : (key_hit & KEY_LEFT) ? -1 : 0;
         if (d) {
+            int available = 1;
             if (sel == 0) side ^= 1;
             else if (sel == 1) vs->vset[side] = (vs->vset[side] + d + VSET_COUNT) % VSET_COUNT;
             else if (sel == rows - 1) vs->vresp = (vs->vresp + d + VRESPAWN_OPTS) % VRESPAWN_OPTS;
-            else if (custom && sel == 2 + VCUSTOM_TYPES) { int v = vs->wraith[side] + d; if ((d < 0 || wanted < VEH_MAX) && v >= 0 && v <= veh_custom_capacity(map, side, VT_WRAITH)) vs->wraith[side] = v; }
-            else { int v = vs->vcount[side][sel - 2] + d; if ((d < 0 || wanted < VEH_MAX) && v >= 0 && v <= veh_custom_capacity(map, side, vset_type[sel - 2])) vs->vcount[side][sel - 2] = v; }
-            sfx(SFX_MENU_MOVE, 0);
+            else if (custom) {
+                int extra = sel == 2 + VCUSTOM_TYPES;
+                int type = extra ? VT_WRAITH : vset_type[sel - 2];
+                int capacity = veh_custom_capacity(map, side, type);
+                u8 *count = extra ? &vs->wraith[side] : &vs->vcount[side][sel - 2];
+                available = capacity != 0;
+                int value = vehicle_option_count(*count, capacity) + d;
+                if (available && (d < 0 || wanted < VEH_MAX) && value >= 0 && value <= capacity) *count = value;
+            }
+            if (available) sfx(SFX_MENU_MOVE, 0);
+            else sfx_event(EV_MENU_ERROR, 0, 3);
         }
         if (key_hit & (KEY_A | KEY_B)) { sfx(SFX_MENU_OK, 0); return; }
     }
@@ -480,35 +499,116 @@ __attribute__((noinline)) static void credits_page(void) {
     }
 }
 
+// The label is derived from the actual options; CUSTOM never changes them.
+static void quality_step(int direction) {
+    int quality=profile_quality_current();
+    if (quality==QUALITY_CUSTOM) quality=direction<0 ? QUALITY_CINEMATIC : QUALITY_SUPER_LOW;
+    else quality=(quality+QUALITY_PRESETS+direction)%QUALITY_PRESETS;
+    profile_quality_apply(quality);
+}
+
+EWRAM_BSS u8 dbg_performance_row, dbg_performance_top, dbg_quality_preset, dbg_settings_row;
+
+// Keep the global quality selector first, visible without opening a submenu.
+static int settings_menu(int *selection) {
+    static const char *const items[5]={0,"PLAYER PROFILE","CONTROLS","PERFORMANCE","SANDBOX"};
+    int dirty=0;
+    menu_video(menu_anim_pal);
+    for (;;) {
+        u16 *pg=menu_page();
+        draw_anim(pg);
+        char quality[28]; int at=0;
+        const char *prefix="QUALITY: ", *name=quality_names[profile_quality_current()];
+        while (*prefix) quality[at++]=*prefix++;
+        while (*name) quality[at++]=*name++;
+        quality[at]=0;
+        for (int i=0;i<5;i++) {
+            const char *label=i ? items[i] : quality;
+            int y=MENU_ITEM_Y+i*MENU_ITEM_DY, width=text_width(label)+6;
+            if (width<MENU_HL_W) width=MENU_HL_W;
+            if (i==*selection) fill_rect(pg,MENU_HL_X,y-2,width,MENU_HL_H-1,C_DARK);
+            text_draw(pg,MENU_ITEM_X,y,label,i==*selection ? C_WHITE:C_CYAN);
+        }
+        text_draw_center(pg,146,*selection ? "A SELECT  B BACK" : "<> PRESET  A DETAILS  B BACK",C_GREY);
+        dbg_settings_row=*selection; dbg_quality_preset=profile_quality_current();
+        menu_show(); wait_tick();
+        if (key_hit&KEY_UP) {*selection=(*selection+4)%5; sfx(SFX_MENU_MOVE,0);}
+        if (key_hit&KEY_DOWN) {*selection=(*selection+1)%5; sfx(SFX_MENU_MOVE,0);}
+        if (!*selection && (key_hit&(KEY_LEFT|KEY_RIGHT))) {
+            quality_step(key_hit&KEY_LEFT ? -1:1); dirty=1; sfx(SFX_MENU_MOVE,0);
+        }
+        if (key_hit&KEY_B) {
+            if (dirty) profile_save();
+            sfx_event(EV_MENU_BACK,0,3); return -1;
+        }
+        if (key_hit&(KEY_A|KEY_START)) {
+            if (dirty) profile_save();
+            sfx(SFX_MENU_OK,0); return *selection;
+        }
+    }
+}
+
 __attribute__((noinline)) static void performance_page(void) {
-    static const char *const tiers[4] = { "CINEMATIC", "HIGH", "MEDIUM", "LOW" };
-    static const char *const sizes[3] = { "120 X 80", "108 X 72", "96 X 64" };
-    int dirty = 0, row = 0;
+    enum { PERF_ROWS=6, PERF_VISIBLE=5 };
+    static const char *const labels[PERF_ROWS]={"QUALITY","VEHICLES","WORLD VIEW","SURFACE DETAIL","IMPACT FX","DECALS"};
+    static const char *const tiers[VEH_DETAIL_LEVELS]={"CINEMATIC","HIGH","MEDIUM","LOW","SUPER LOW"};
+    static const char *const sizes[3]={"120 X 80","108 X 72","96 X 64"};
+    static const char *const present[PRESENT_LEVELS]={"OFF","NEAR","FULL"};
+    static const char *const help[PERF_ROWS]={
+        "PRESETS SET EVERY VISUAL OPTION", "SUPER LOW ALWAYS USES SPRITES", "HUD STAYS AT FULL RESOLUTION",
+        "SOURCE GROUND TEXTURE DETAIL", "NEAR: COSMETIC IMPACTS IN 8WU", "NEAR: SURFACE MARKS IN 8WU"};
+    int dirty=0,row=0,top=0,repeat=0;
     menu_video(menu_pal);
     for (;;) {
-        u16 *pg = menu_page();
+        if (row<top) top=row;
+        if (row>=top+PERF_VISIBLE) top=row-PERF_VISIBLE+1;
+        u16 *pg=menu_page();
         menu_background(pg);
-        text_draw(pg, 16, 6, "PERFORMANCE", C_YELLOW);
-        text_draw(pg, 16, 38, "VEHICLES", C_WHITE);
-        text_draw(pg, 130, 38, tiers[profile.vehicle_detail], C_YELLOW);
-        text_draw(pg, 16, 56, "SURFACE DETAIL", C_WHITE);
-        text_draw(pg, 180, 56, profile.ground_detail ? "ON" : "OFF", C_YELLOW);
-        text_draw(pg, 16, 74, "WORLD VIEW", C_WHITE);
-        text_draw(pg, 146, 74, sizes[profile.view_scale], C_YELLOW);
-        text_draw(pg, 6, 38 + row * 18, ">", C_CYAN);
-        text_draw_center(pg, 98, "UP / DOWN: SELECT", C_WHITE);
-        text_draw_center(pg, 110, "LEFT / RIGHT: CHANGE", C_WHITE);
-        text_draw_center(pg, 120, "LOW USES VEHICLE SPRITES", C_GREY);
-        text_draw_center(pg, 144, "B: SAVE AND BACK", C_WHITE);
-        menu_show(); wait_tick();
-        if (key_hit & (KEY_UP | KEY_DOWN)) { row = (row + ((key_hit & KEY_UP) ? 2 : 1)) % 3; sfx(SFX_MENU_MOVE, 0); }
-        if (key_hit & (KEY_LEFT | KEY_RIGHT | KEY_A)) {
-            if (row == 2) profile.view_scale = (profile.view_scale + ((key_hit & KEY_LEFT) ? 2 : 1)) % 3;
-            else if (row == 1) profile.ground_detail ^= 1;
-            else profile.vehicle_detail = (profile.vehicle_detail + ((key_hit & KEY_LEFT) ? 3 : 1)) & 3;
-            dirty = 1; sfx(SFX_MENU_MOVE, 0);
+        text_draw(pg,16,6,"PERFORMANCE",C_YELLOW);
+        fill_rect(pg,16,20,208,1,C_CYAN);
+        const char *values[PERF_ROWS]={quality_names[profile_quality_current()],tiers[profile.vehicle_detail],
+            sizes[profile.view_scale],profile.ground_detail ? "ON":"OFF",
+            present[profile.effects_quality],present[profile.decal_quality]};
+        for (int i=0;i<PERF_VISIBLE && top+i<PERF_ROWS;i++) {
+            int r=top+i,y=32+i*16;
+            if (r==row) fill_rect(pg,6,y-2,222,13,C_DARK);
+            text_draw(pg,8,y,r==row ? ">":" ",C_CYAN);
+            text_draw(pg,18,y,labels[r],r==row ? C_WHITE:C_GREY);
+            text_draw(pg,140,y,values[r],r==row ? C_YELLOW:C_CYAN);
         }
-        if (key_hit & (KEY_B | KEY_START)) { if (dirty) profile_save(); return; }
+        // A small proportional thumb plus arrows shows content above/below.
+        fill_rect(pg,233,30,2,78,C_DARK);
+        fill_rect(pg,233,30+top*78/PERF_ROWS,2,78*PERF_VISIBLE/PERF_ROWS,C_CYAN);
+        if (top) text_draw(pg,222,23,"^",C_CYAN);
+        if (top+PERF_VISIBLE<PERF_ROWS) text_draw(pg,222,105,"v",C_CYAN);
+        text_draw_center(pg,116,help[row],C_GREY);
+        text_draw_center(pg,127,"UP/DOWN SCROLL  L/R PAGE",C_GREY);
+        text_draw_center(pg,144,"<> CHANGE  B SAVE AND BACK",C_WHITE);
+        dbg_performance_row=row; dbg_performance_top=top; dbg_quality_preset=profile_quality_current();
+        menu_show(); wait_tick();
+        int move=0;
+        if (key_hit&(KEY_UP|KEY_DOWN)) {move=key_hit&KEY_DOWN ? 1:-1; repeat=0;}
+        else if (key_held&(KEY_UP|KEY_DOWN)) {
+            if (++repeat>=12 && (repeat-12)%3==0) move=key_held&KEY_DOWN ? 1:-1;
+        } else repeat=0;
+        if (move) {row=(row+PERF_ROWS+move)%PERF_ROWS; sfx(SFX_MENU_MOVE,0);}
+        if (key_hit&(KEY_L|KEY_R)) {
+            row+=key_hit&KEY_L ? -PERF_VISIBLE:PERF_VISIBLE;
+            if (row<0) row=0;
+            if (row>=PERF_ROWS) row=PERF_ROWS-1;
+            sfx(SFX_MENU_MOVE,0);
+        }
+        if (key_hit&(KEY_LEFT|KEY_RIGHT|KEY_A)) {
+            int d=key_hit&KEY_LEFT ? -1:1;
+            if (row==0) quality_step(d);
+            else if (row==1) profile.vehicle_detail=(profile.vehicle_detail+VEH_DETAIL_LEVELS+d)%VEH_DETAIL_LEVELS;
+            else if (row==2) profile.view_scale=(profile.view_scale+3+d)%3;
+            else if (row==3) profile.ground_detail^=1;
+            else if (row==4) profile.effects_quality=(profile.effects_quality+PRESENT_LEVELS+d)%PRESENT_LEVELS;
+            else profile.decal_quality=(profile.decal_quality+PRESENT_LEVELS+d)%PRESENT_LEVELS;
+            dirty=1; sfx(SFX_MENU_MOVE,0);
+        }
+        if (key_hit&(KEY_B|KEY_START)) {if (dirty) profile_save(); return;}
     }
 }
 
@@ -916,15 +1016,14 @@ void menu_run(void) {
         if (r == 1) { if (quick_battle()) { loading_screen(); return; } }
         if (r == 2) { if (system_link()) { loading_screen(); return; } }
         if (r == 3) {
-            static const char *const st[4] = { "PLAYER PROFILE", "CONTROLS", "PERFORMANCE", "SANDBOX" };
             static int ss = 0;
             for (;;) {
-                int k = list_menu("SETTINGS", st, 4, 0, &ss);
+                int k = settings_menu(&ss);
                 if (k < 0) break;
-                if (k == 0) profile_page();
-                if (k == 1) controls_page();
-                if (k == 2) performance_page();
-                if (k == 3) sandbox_page();
+                if (k == 0 || k == 3) performance_page();
+                if (k == 1) profile_page();
+                if (k == 2) controls_page();
+                if (k == 4) sandbox_page();
             }
         }
     }

@@ -571,8 +571,11 @@ void veh_physics(Vehicle *v) {
         } else if (!upending) { v->pitch = approach(v->pitch, 0, 60); v->roll = approach(v->roll, 0, 60); }
     }
     if ((v->y >> 4) < kill_y8) v->alive = 0;             // fell out of the map: gone (back by the idle return, if any)
+    // Pair collision spheres use Q8 origins and the yaw lookup index only.
+    // Suspension pitch/roll and yaw's low six bits cannot change any sphere
+    // center, so they must not discard an otherwise exact negative result.
     if (collision_before.x!=(v->x>>4) || collision_before.y!=(v->y>>4) || collision_before.z!=(v->z>>4) ||
-        (u16)collision_before.yaw!=v->yaw || collision_before.pitch!=v->pitch || collision_before.roll!=v->roll ||
+        ((u16)collision_before.yaw>>6)!=(v->yaw>>6) ||
         collision_before.status!=(u16)(v->type|(v->alive<<8))) veh_pair_forget(vi);
     if (candidate && rest_candidate(v) && rest_matches(&before,v)) {
         rest_pose[vi]=before;rest_mask|=bit;
@@ -583,11 +586,29 @@ EWRAM_BSS u16 dbg_veh_cull[2];
 EWRAM_BSS u32 dbg_veh_drawn;                   // render-only: vehicles drawn, summed over frames (harness)
 EWRAM_BSS static VisCache veh_vis[VEH_MAX];          // render-only
 EWRAM_BSS static u8 veh_far[VEH_MAX];
-void veh_draw(int map) {
+void veh_draw(int map,int preferred_vehicle,const Camera *view) {
     u16 culled = 0, drawn = 0;
-    for (int i = 0; i < nveh; i++) {
+    u32 order[VEH_MAX];int norder=0;
+    for (int i=0;i<nveh;i++) if (veh[i].alive) {
+        u32 key=(u32)i;
+        if (profile.vehicle_detail==4) {
+            const Vehicle *v=&veh[i];
+            int priority=i==preferred_vehicle ? 0 : 2;
+            if (priority) for (int s=0;s<VEH_SEATS;s++) if (v->seat[s]>=0) {priority=1;break;}
+            s32 dx=(v->x>>4)-view->x,dy=(v->y>>4)-view->y,dz=(v->z>>4)-view->z;
+            u32 distance=(dx<0?-dx:dx)+(dy<0?-dy:dy)+(dz<0?-dz:dz);
+            if (distance>0x3FFFF) distance=0x3FFFF;
+            // Source world coordinates are signed Q8: three axis deltas fit
+            // below2^18. Lower five bits preserve the original index at ties.
+            key=(((u32)priority<<18)+distance)*32+(u32)i;
+        }
+        int at=norder++;
+        while (at && order[at-1]>key) {order[at]=order[at-1];at--;}
+        order[at]=key;
+    }
+    for (int item = 0; item < norder; item++) {
+        int i=order[item]&31;
         const Vehicle *v = &veh[i];
-        if (!v->alive) continue;
         if (!render_visible8(v->x >> 4, (v->y >> 4) + 64, v->z >> 4, &veh_vis[i])) { culled++; continue; }
         drawn++;
         MeshInst m = { &veh_mesh[v->type], &veh_mesh_far[v->type], veh_atlas[map][v->type], v->x >> 4, v->y >> 4, v->z >> 4, v->yaw, v->pitch, v->roll, v->turret };

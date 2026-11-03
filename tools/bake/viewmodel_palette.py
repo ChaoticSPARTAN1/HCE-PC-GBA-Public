@@ -13,12 +13,13 @@ def capture(frame, ss):
     eligible = bytearray(width * height)
     for y in range(height):
         for x in range(width):
-            count = 0
+            count = 0;emission=0
             for dy in range(ss):
                 start = (y * ss + dy) * frame.w + x * ss
-                count += sum(frame.source_surface[start + dx] and frame.e[start + dx] <= .001
+                count += sum(frame.source_surface[start + dx]==1 and frame.e[start + dx] <= .001
                              for dx in range(ss))
-            eligible[y * width + x] = count >= (ss * ss + 1) // 2
+                emission += sum(frame.source_surface[start+dx]==2 for dx in range(ss))
+            eligible[y * width + x] = (2 if emission >= (ss*ss+1)//2 else int(count >= (ss * ss + 1) // 2))
     return image, bytes(eligible)
 
 
@@ -30,9 +31,10 @@ def anchors(image, capture_data, sources):
         raise ValueError('Source material palette mask dimensions changed')
     pixels = list(image.convert('RGBA').getdata())
     prior = list(before.convert('RGBA').getdata())
-    rows, seen = [], set()
+    rows, seen = [], set();pp_done=False
     for source in sources:
-        tint = source['perpendicular_tint']
+        emissive='emission_hue' in source
+        tint = source['emission_hue'] if emissive else source['perpendicular_tint']
         lo, hi = min(tint), max(tint)
         if hi <= 0 or hi - lo < hi * .2:
             continue
@@ -40,31 +42,50 @@ def anchors(image, capture_data, sources):
         minor = [i for i in range(3) if i not in major]
         if not minor:
             continue
-        candidates = Counter()
+        base=[]
         for index, (p, old) in enumerate(zip(pixels, prior)):
-            if (not mask[index] or not p[3] or p[:3] in pixel.TEAM_KEYS.values() or
+            if (mask[index]!=(2 if emissive else 1) or not p[3] or p[:3] in pixel.TEAM_KEYS.values() or
                     max(abs(p[i] - old[i]) for i in range(3)) > 1):
                 continue
-            native = tuple(v >> 3 for v in p[:3])
-            if min(native[i] for i in major) > max(native[i] for i in minor):
-                candidates[p[:3]] += 1
-        if not candidates:
-            continue
-        # The medoid is an actual rendered source pixel, never a new tint.
-        def cost(color):
-            return sum(n * sum(w * (a - b) ** 2 for w, a, b in zip((3, 4, 2), color, other))
-                       for other, n in candidates.items()), color
-        color = min(candidates, key=cost)
-        if color in seen:
-            continue
-        seen.add(color)
-        coordinate = next(i for i, p in enumerate(pixels) if mask[i] and p[:3] == color and p[3] and
-                          max(abs(p[k] - prior[i][k]) for k in range(3)) <= 1)
-        rows.append(dict(rgb=list(color), shader=source['shader'],
-                         source_pixel=[coordinate % image.width, coordinate // image.width],
-                         source_perpendicular_tint=list(tint), eligible_source_pixels=sum(candidates.values()),
-                         rule='Visible source reflective body, native hue class; actual rendered weighted medoid; no hand, armor or glow pixels',
-                         source_image_rgba_sha256=hashlib.sha256(image.convert('RGBA').tobytes()).hexdigest()))
+            base.append((index,p))
+        pp=source['shader'].startswith('weapons\\plasma pistol\\')
+        if pp and pp_done:continue
+        roles=('base-blue','base-cyan') if pp else (('source-emission',) if emissive else ('reflection-body',))
+        for role in roles:
+            candidates=Counter()
+            for index,p in base:
+                if role=='base-blue':
+                    valid=p[2]>p[0]*1.15 and p[2]>p[1]*1.08 and p[2]>=48
+                elif role=='base-cyan':
+                    valid=p[2]>=p[1]*.95 and p[1]>p[0]*1.12 and p[2]>p[0]*1.12 and p[1]>=80
+                else:
+                    native = tuple(v >> 3 for v in p[:3])
+                    valid=min(native[i] for i in major)>max(native[i] for i in minor)
+                if valid:candidates[p[:3]]+=1
+            if not candidates:continue
+            if role=='base-cyan':
+                # Preserve the actual bright cyan reflection, rather than a
+                # second mid-blue average. Select its observed upper-luma
+                # quartile; never brighten or tint the chosen source pixel.
+                threshold=sum(candidates.values())*.75;acc=0;cutoff=0
+                for color,n in sorted(candidates.items(),key=lambda row:sum(row[0])):
+                    acc+=n;cutoff=sum(color)
+                    if acc>=threshold:break
+                candidates=Counter({color:n for color,n in candidates.items() if sum(color)>=cutoff})
+            def cost(color):
+                return sum(n*sum(w*(a-b)**2 for w,a,b in zip((3,4,2),color,other)) for other,n in candidates.items()),color
+            color=min(candidates,key=cost)
+            if color in seen:continue
+            seen.add(color)
+            coordinate=next(i for i,p in base if p[:3]==color)
+            row=dict(rgb=list(color),shader=source['shader'],color_role=role,
+                source_pixel=[coordinate%image.width,coordinate//image.width],
+                source_perpendicular_tint=list(tint),eligible_source_pixels=sum(candidates.values()),
+                rule='Actual observed original body/emission pixel retained through GBA quantization; no replacement RGB',
+                source_image_rgba_sha256=hashlib.sha256(image.convert('RGBA').tobytes()).hexdigest())
+            if emissive:row['source_emission_hue']=row.pop('source_perpendicular_tint')
+            rows.append(row)
+        if pp:pp_done=True
     return rows
 
 

@@ -16,4 +16,7 @@ elif phase=='tyres':
 elif phase=='details':
     import detail_bpy
     detail_bpy.render(key)
+elif phase=='near-extensions':
+    import near_extension
+    near_extension.render(key)
 else:raise ValueError('Unknown vehicle stage: '+phase)

@@ -72,7 +72,10 @@ def bake_weapon(asset, stem):
     return dict(clip='first-person melee', kind=kind, frame_count=clip.count, frames_used=frames,
                 view_offset=bv.VIEW_OFFSET.get(stem), files=[n.split('/')[-1] for n in names], ticks_per_frame=[max(1, round((b - a))) for a, b in zip([0] + frames[:-1], frames)],
                 clip_ticks=clip.count, colours=len(union), team_keys=keyed, source=cache.name,
-                hands=fp_hands.receipt(cache),armor_mask_exact=True,source_armor_masks_sha256=mask_receipts)
+                hands=fp_hands.receipt(cache),armor_mask_exact=True,source_armor_masks_sha256=mask_receipts,
+                source_emissive=[p['material']['emissive_source'] for p in parts if p['material'].get('emissive_source')],
+                source_color_role_revision='owned-body-blue-and-emission-v2' if stem in ('plasma pistol','needler') else None,
+                outputs_sha256={Path(name).name:hashlib.sha256(out_path(name).read_bytes()).hexdigest() for name in names})
 
 
 def main(only=None):

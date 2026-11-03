@@ -59,6 +59,14 @@ EWRAM_BSS volatile u16 dbg_vm_uploads, dbg_vm_unsafe_uploads;
 EWRAM_BSS volatile u16 dbg_oam_dropped;
 EWRAM_BSS volatile u32 dbg_vm_last_src;
 EWRAM_BSS volatile u16 dbg_vm_last_words;
+EWRAM_BSS volatile u16 dbg_vm_reload_decodes, dbg_vm_reload_bad, dbg_vm_reload_max_bytes;
+EWRAM_BSS volatile u16 dbg_vm_reload_unsafe_commits;
+EWRAM_BSS volatile u32 dbg_vm_reload_max_cycles, dbg_vm_reload_commit_max_cycles;
+// render_end has finished with its transformed vehicle vertices/triangles.
+// Foreground reload decoding borrows that VRAM until this frame's VBlank DMA;
+// video_flip fences this exceptional frame before the next renderer can reuse it.
+#define VM_RELOAD_STAGE ((u16 *)0x0600EB00)
+_Static_assert(VM_MAX_TILES * 32 <= 0x4B00, "Reload staging leaves renderer VRAM scratch");
 // Snapshot alongside sys.c's queued OAM. The next frame may already be
 // preparing a different weapon when VBlank displays this one.
 EWRAM_BSS static struct {
@@ -157,7 +165,7 @@ static void vm_frame_cells(const HudState *h, int *first, int *count, int *id) {
     if (h->weapon == VM_STATE_WEAPON && f < 3) {
         int r = h->mag < 0 ? 0 : h->mag >= VM_STATE_ROUNDS ? VM_STATE_ROUNDS - 1 : h->mag;
         int k = vm_state_of_rounds[r] * 2 + (f ? 1 : 0);
-        *first = vm_state_first[k]; *count = vm_state_count[k]; *id = 16 + k;
+        *first = vm_state_first[k]; *count = vm_state_count[k]; *id = VM_ANIM_FRAMES + k;
         return;
     }
 #endif
@@ -167,9 +175,59 @@ static void vm_frame_cells(const HudState *h, int *first, int *count, int *id) {
 }
 
 // Keep only the shown frame's cells in OBJ VRAM; swap when the frame changes.
-static void vm_frame(int id, int first, int count) {
-    if (loaded_weapon < 0 || id == loaded_frame) return;
-    if (!count) { vm_pending = 0; loaded_frame = id; return; }
+static int reload_decode(const u8 *source, u32 expected) {
+    // Interruptible foreground LZ77; VRAM only supports halfword writes.
+    // Distance>=2 guarantees every backreference reads an already-flushed pair.
+    u32 size = source[1] | ((u32)source[2] << 8) | ((u32)source[3] << 16);
+    if (source[0] != 0x10 || size != expected || !size || size > VM_MAX_TILES * 32 || (size & 1)) return 0;
+    const u8 *at = source + 4;
+    volatile u16 *out = VM_RELOAD_STAGE;
+    u32 pos = 0; u16 pair = 0;
+    while (pos < size) {
+        u8 flags = *at++;
+        for (int bit = 7; bit >= 0 && pos < size; bit--) {
+            u32 length = 1, distance = 0;
+            if (flags & (1 << bit)) {
+                u32 ref = (u32)at[0] * 256 + at[1]; at += 2;
+                length = (ref >> 12) + 3; distance = (ref & 4095) + 1;
+                if (distance < 2 || distance > pos || pos + length > size) return 0;
+            }
+            while (length--) {
+                u8 value;
+                if (distance) {
+                    u32 previous = pos - distance;
+                    value = (u8)(out[previous >> 1] >> ((previous & 1) * 8));
+                } else value = *at++;
+                if (pos & 1) out[pos >> 1] = pair | ((u16)value << 8);
+                else pair = value;
+                pos++;
+            }
+        }
+    }
+    return 1;
+}
+
+static int vm_frame(int id, int first, int count) {
+    if (loaded_weapon < 0 || id == loaded_frame) return 1;
+    if (!count) { vm_pending = 0; loaded_frame = id; return 1; }
+    if (id >= VM_RELOAD_FIRST && id < VM_ANIM_FRAMES) {
+        int index = loaded_weapon * VM_ANIM_FRAMES + id;
+        u32 offset = vm_reload_offsets[index];
+        if (offset != 0xFFFFFFFFu) {
+            // Never overwrite a staging range still referenced by a queued frame.
+            video_flush();
+            u32 start = timer_cycles(), bytes = (u32)vm_reload_words[index] * 4;
+            if (!reload_decode(vm_reload_lz + offset, bytes)) { dbg_vm_reload_bad++; vm_pending = 0; return 0; }
+            u32 elapsed = timer_cycles() - start;
+            if (elapsed > dbg_vm_reload_max_cycles) dbg_vm_reload_max_cycles = elapsed;
+            if (bytes > dbg_vm_reload_max_bytes) dbg_vm_reload_max_bytes = bytes;
+            dbg_vm_reload_decodes++;
+            vm_pending = (const unsigned int *)VM_RELOAD_STAGE;
+            vm_pending_words = vm_reload_words[index];
+            loaded_frame = id;
+            return 1;
+        }
+    }
     const short *cells = vm_cells[loaded_weapon];
     int begin = cells[first * 6 + 4], end = begin;
     for (int i = first; i < first + count; i++) {
@@ -179,6 +237,7 @@ static void vm_frame(int id, int first, int count) {
     vm_pending = vm_tiles[loaded_weapon] + begin * 8;
     vm_pending_words = (end - begin) * 8;
     loaded_frame = id;
+    return 1;
 }
 
 void oam_begin(void) { nobj = 0; oam_ready = 0; if (++txt_frame == 0) txt_frame = 1; }
@@ -369,9 +428,9 @@ void hud_draw(const HudState *h) {
     if (dbg_vm_drawn) {
         int first, n, id;
         vm_frame_cells(h, &first, &n, &id);
-        vm_frame(id, first, n);
+        if (!vm_frame(id, first, n)) n = 0;
         vm_meter_update(h);
-        if (h->weapon == 1 && (h->fire_frame < 3 || h->fire_frame >= 7)) ar_screen_draw(h);
+        if (h->weapon == 1 && (h->fire_frame < 3 || (h->fire_frame >= 7 && h->fire_frame < VM_RELOAD_FIRST))) ar_screen_draw(h);
         const short *c = vm_cells[h->weapon] + first * 6;
         int base_tile = n ? c[4] : 0;
         for (int i = 0; i < n; i++) {
@@ -400,7 +459,11 @@ void hud_queue(void) {
     for (int i = 0; i < 3; i++) queued.ars[i] = ars_shown[i];
 }
 
+int hud_reload_stage_pending(void) { return queued.tiles == (const unsigned int *)VM_RELOAD_STAGE; }
+
 void oam_commit(void) {
+    int staged_reload = hud_reload_stage_pending();
+    u32 reload_started = staged_reload ? timer_cycles() : 0;
     // DMA2 can read cartridge ROM (DMA0 cannot). DMA0 remains reserved for
     // EWRAM -> OAM, DMA1 feeds audio, and main-thread rendering owns DMA3.
     if (REG_VCOUNT < 160) dbg_vm_unsafe_uploads++;
@@ -430,6 +493,12 @@ void oam_commit(void) {
         obj_copy((void *)&OBJ_TILES[(tile - 512) * 8], src, (i < 2 ? AR_DIGIT_TILES : AR_ARROW_TILES) * 8);
     }
 #endif
+    if (staged_reload) {
+        u32 elapsed = timer_cycles() - reload_started;
+        if (elapsed > dbg_vm_reload_commit_max_cycles) dbg_vm_reload_commit_max_cycles = elapsed;
+        if (REG_VCOUNT < 160) dbg_vm_reload_unsafe_commits++;
+    }
+    queued.tiles = 0;
 }
 
 void oam_hide_all(void) {

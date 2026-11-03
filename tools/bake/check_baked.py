@@ -82,6 +82,18 @@ def main():
                 row(weapon+' source material color proof',True)
             except (OSError,ValueError,KeyError,TypeError) as error:
                 row(weapon+' source material color proof',False,str(error))
+        import needler_color_contract
+        try:
+            needler_color_contract.validate(OUT)
+            row('Needler original ARGB and projectile glow',True)
+        except (OSError,ValueError,KeyError,TypeError) as error:
+            row('Needler original ARGB and projectile glow',False,str(error))
+        import needler_world_contract
+        try:
+            needler_world_contract.load(OUT)
+            row('Needler source-visible world blade emission',True)
+        except (OSError,ValueError,KeyError,TypeError) as error:
+            row('Needler source-visible world blade emission',False,str(error))
         import plasma_rifle_flash_contract
         try:
             plasma_rifle_flash_contract.validate(OUT)

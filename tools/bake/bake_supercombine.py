@@ -4,8 +4,8 @@ Source (beavercreek.map): projectile weapons\\needler\\needle
   'super detonation' -> effe weapons\\needler\\effects\\explosion:
       pctl weapons\\needler\\effects\\explosion: type 'c fire' (15 particles, radius 1.5),
         states 'needler burst' / 'needle smoke' / 'death' on plate 'cloud c fire' seq 0
-        (60 greyscale cloud frames, additive blend 3, state colours (1.0,0.87,0.13) ..),
-      particles 'plasma electric bolts' x4-8 (radius 0.5-0.6, additive, tint (1,1,0.11)),
+        (60 greyscale cloud frames, additive blend 3, source pink ColorARGB RGB channels),
+      particles 'plasma electric bolts' x4-8 (radius 0.5-0.6, additive, original red electrical tint),
       light weapons\\needler\\explosion (radius 1.0, red -> (1,0.97,0.34), 30 ticks),
       damage: explosion radius 0.5-1.0 (40-60), shock wave radius 2.0-4.0.
   'effect' (regular detonation) -> effe weapons\\needler\\effects\\needle detonate:
@@ -14,14 +14,15 @@ Source (beavercreek.map): projectile weapons\\needler\\needle
   Embedded needle: projectile model weapons\\needler\\projectile\\projectile, schi
       'needler luminous' on 'needler needles'; spike debris plate for the shard.
 
-The tag tints the supercombine plates yellow-white; the art direction for this port
-asks for the needler's pink/magenta read, so the plates' shapes are kept and run
-through a pink ramp with a white-hot core (declared in the json).
+Original source ColorARGB is decoded as alpha,R,G,B. The burst/smoke are pink;
+alpha must never replace the red channel or discard blue. Source plates,
+separate electrical-bolt tint and timing are retained.
 
 Layout (256x48): row 0 = super_0..7 (32x32); row 1 = pop_0..3 (16x16 at x 0..63),
 shard_0..1 (8x8 at x 64, 72). <= 32 colours, no partial alpha.
 """
 import math
+import hashlib
 import sys
 from pathlib import Path
 
@@ -34,10 +35,6 @@ from bake_pickups import plate_to_cell, composite  # noqa: E402
 
 W, H = 256, 48
 LIMIT = 32
-# pctl 'weapons\\needler\\effects\\explosion' state colours (tag): burst (1.0, 0.87, 0.13) ->
-# smoke (1.0, 0.79, 0.12) -> death (1.0, 0.87, 0.15); 'plasma electric bolts' tint (1, 1, 0.11).
-STATE_C = [(1.0, 0.87, 0.13), (1.0, 0.79, 0.12), (1.0, 0.87, 0.15)]
-BOLT_C = (1.0, 1.0, 0.11)
 PINK_RESERVED = []
 
 
@@ -84,6 +81,8 @@ def bolts_overlay(cache, size, frame, strength):
     w = int(size * 0.9); h = max(4, int(w * plate.height / plate.width))
     small = plate.resize((w, h), Image.Resampling.BOX)
     out = Image.new('RGBA', (size, size), (0, 0, 0, 0))
+    from needler_source import effect_colors
+    bolt_color=effect_colors(cache)['bolts']['rgb']
     sp = small.load(); op = out.load()
     ox, oy = (size - w) // 2, (size - h) // 2
     for y in range(h):
@@ -91,17 +90,19 @@ def bolts_overlay(cache, size, frame, strength):
             r, g, b, a = sp[x, y]
             k = (a / 255.0) * ((r + g + b) / 765.0) * strength
             if k > 0.42:
-                op[ox + x, oy + y] = tuple(min(255, int(255 * min(1.0, k) * c)) for c in BOLT_C) + (255,)
+                op[ox + x, oy + y] = tuple(min(255, int(255 * min(1.0, k) * c)) for c in bolt_color) + (255,)
     return out
 
 
 def super_frames(cache):
+    from needler_source import effect_colors
+    state_colors=[row['rgb'][0] for row in effect_colors(cache)['states']]
     t = cache.tag('bitm', r'effects\particles\energy\bitmaps\cloud c fire')
     frames = cache.sprites(t, 0)
     # expand fast then hang and fade: (plate frame, scale, ramp, gain) per output frame
     # state colour over the sequence (burst -> smoke -> death), applied as the game tints the plate
     def state(i):
-        c = STATE_C[0] if i < 3 else STATE_C[1] if i < 6 else STATE_C[2]
+        c = state_colors[0] if i < 3 else state_colors[1] if i < 6 else state_colors[2]
         return tint_fn(c)
     plan = [(2, 0.45, state(0), 1.6), (6, 0.7, state(1), 1.5), (10, 0.9, state(2), 1.3), (16, 1.0, state(3), 1.15),
             (22, 1.0, state(4), 1.0), (28, 1.0, state(5), 0.9), (33, 0.95, state(6), 0.8), (38, 0.9, state(7), 0.7)]
@@ -155,8 +156,12 @@ def main():
         for i, im in enumerate(quantised[12:14]):
             sheet.alpha_composite(im, (64 + i * 8, 32)); cells['shard_%d' % i] = dict(x=64 + i * 8, y=32, w=8, h=8)
         pixel.save(sheet, out_path('sprites/supercombine.png'))
+        from needler_source import effect_colors
+        source_colors=effect_colors(cache)
         write_json('sprites/supercombine.json', dict(
             image='sprites/supercombine.png', size=[W, H], colours=len(pixel.opaque_colours(sheet)),
+            source_colors=source_colors,
+            png_sha256=hashlib.sha256(out_path('sprites/supercombine.png').read_bytes()).hexdigest(),
             cells=cells,
             sequences=dict(super=['super_%d' % i for i in range(8)], pop=['pop_%d' % i for i in range(4)], shard=['shard_0', 'shard_1']),
             timing=dict(super_frame_ticks=2, pop_frame_ticks=2, shard_pulse_ticks=4, note='30 Hz ticks; super sequence ~16 ticks, pop ~8'),
@@ -165,8 +170,8 @@ def main():
                 super_detonation=dict(effect=r'weapons\needler\effects\explosion',
                                       particle_system=dict(tag=r'weapons\needler\effects\explosion', type='c fire', count=15, radius=1.5,
                                                            plate=r'effects\particles\energy\bitmaps\cloud c fire', sequence=0, frames=60, blend='add',
-                                                           state_colors=[[1.0, 0.87, 0.13], [1.0, 0.79, 0.12], [1.0, 0.87, 0.15]]),
-                                      particles=dict(tag=r'effects\particles\energy\plasma electric bolts', count=[4, 8], radius=[0.5, 0.6], tint=[1.0, 1.0, 0.11], blend='add'),
+                                                           state_colors=[row['rgb'][0] for row in source_colors['states']]),
+                                      particles=dict(tag=r'effects\particles\energy\plasma electric bolts', count=[4, 8], radius=[0.5, 0.6], tint=source_colors['bolts']['rgb'], blend='add'),
                                       light=dict(tag=r'weapons\needler\explosion', radius=1.0, color=[[1.0, 0.0, 0.0], [1.0, 0.97, 0.34]], duration_ticks=30),
                                       damage=dict(explosion=dict(tag=r'weapons\needler\explosion', radius=[0.5, 1.0], damage=[40, 60]),
                                                   shock_wave=dict(tag=r'weapons\needler\shock wave', radius=[2.0, 4.0]))),
@@ -174,7 +179,7 @@ def main():
                                 flash=dict(tag=r'effects\particles\flash\flash h pistol detonate', plate=r'effects\particles\flash\bitmaps\flash h pistol detonate', frames=6, radius=[0.25, 0.275], blend='add'),
                                 debris=dict(tag=r'effects\particles\solid\needler spike debris', count=[5, 8], radius=[0.015, 0.075])),
                 shard=dict(model=r'weapons\needler\projectile\projectile', shader=r'weapons\needler\shaders\needler luminous', plate=r'weapons\needler\bitmaps\needler needles')),
-            colour_note='Plates tinted by the particle-system state colours from the tag (yellow-white) and the electric bolts by their tint (1,1,0.11); nothing recoloured, no drawn core; shard = the projectile model.',
+            colour_note='Original particle-system ColorARGB RGB channels1..3: pink burst/smoke, separate source red electrical bolts; alpha is not red. No replacement tint or drawn core.',
             world_scale=dict(super_radius_units=1.5, pop_radius_units=0.27, note='32 px cell ~= the 1.5 unit burst at the engine\'s 3 m sprite scale; pop cell ~= 0.5 unit'),
         ))
         print('    supercombine: %d colours' % len(pixel.opaque_colours(sheet)))

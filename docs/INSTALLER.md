@@ -11,6 +11,12 @@ The Sources page has **Game files**, **Build tools and optional files**, and
 **PC conversion tools** tabs. Then choose maps, stages and optional SD delivery.
 New settings select all 19 maps. Saved settings keep their previous selection.
 
+SUPER LOW vehicle rendering uses verified original96px near captures, including
+the source +30/+45degree chase-camera views, and all-angle24px distant sprites.
+Lossless bounded cell compression preserves those pixels. Keep original geometry,
+pose-binding, alpha, source checkpoint/palette hashes and extended-coverage checks enabled.
+See [the runtime coverage and limits](SUPER-LOW-VEHICLES.md).
+
 CLI examples, from the project root:
 
 ```powershell
@@ -54,6 +60,8 @@ does not prove the entire clean-install path works; see verification below.
 
 ## Pipeline
 
+Global quality presets and individual visual options are runtime settings shared by normal builds and installer builds; see [QUALITY-PRESETS.md](QUALITY-PRESETS.md). Presets do not select substitute art/audio banks at install time. Keep source asset bakes present so the player can switch quality without reinstalling, and preserve the appended SRAM settings migration in the runtime sources.
+
 1. When prepared PC copies are omitted, derive private converter caches using
    `tools/prepare_pc_maps.py`. It checks source hashes, converts model/shader tag
    formats, normalizes HUD scales and audio codecs, validates each resulting v5
@@ -68,7 +76,8 @@ does not prove the entire clean-install path works; see verification below.
    variants, mounted-weapon HUDs, menu art and effects. Finalize the shared player
    palette using only non-armor colors for non-armor pixels, then audit the exact
    source mask. Profile colors cannot recolor weapon or faceplate pixels. Bake the
-   shotgun's four reload phases with `tools/bake_reload.py`; per-frame hashes and
+   shotgun's four reload phases and six magazine weapons' source empty/full
+   reload cycles with `tools/bake_reload.py`; per-frame hashes and
    exact armor masks bind those images to their source clips and timings. Bake the
    seven additional backward/strafe/crouch-walk source cycles and derive pickup
    world sizes and pivots from each model's bake camera. Bake selected world
@@ -132,7 +141,7 @@ emulator gameplay tests or a physical GBA/link-cable test.
 ## Verification and remaining work
 
 November 2 hardware repairs add full source first-person hands with exact armor
-masks, the shotgun's source reload phases, source vehicle particles/reticles and
+masks, source shotgun and magazine reload phases, source vehicle particles/reticles and
 combat tuning, and source-supported CUSTOM placements on the eight large outdoor
 maps. Indoor/small maps disable vehicle options while retaining outdoor settings.
 Per-map limits and the 32-vehicle total limit are visible in the menu. The solo

@@ -320,6 +320,37 @@ static void reload_visual_finish(Actor *a) {
     cancel_reload(a);
     avis[a - act].reload_phase = empty ? RLV_EXIT_EMPTY : RLV_EXIT_FULL;
 }
+static int weapon_reload_ticks(int weapon) {
+#if defined(VM_MAG_RELOAD_SAMPLES)
+    // Source weapon_magazine_start_reload always times ordinary magazines
+    // from the reload-while-empty animation (slot7). The full clip changes
+    // presentation, not the inventory transfer clock. Shotgun keeps its
+    // separately sourced enter/insert/exit state machine.
+    return weapon==W_SHOTGUN ? wdefs[weapon].reload : vm_reload_timing[weapon*(VM_MAG_RELOAD_SAMPLES+1)*2];
+#else
+    return wdefs[weapon].reload; // explicit old-bake comparison path only
+#endif
+}
+#if defined(VM_MAG_RELOAD_SAMPLES)
+// Source clip samples follow the existing inventory reload clock. This only
+// chooses a displayed frame; magazine/reserve transfers and interrupts stay
+// in begin_reload/tick_reload, independent of rendering frame rate.
+static int mag_reload_frame(int weapon,int empty,int remaining) {
+    const u8 *row=&vm_reload_timing[weapon*(VM_MAG_RELOAD_SAMPLES+1)*2+
+                                  (empty ? 0 : VM_MAG_RELOAD_SAMPLES+1)];
+    int duration=weapon_reload_ticks(weapon);
+    if (!row[0] || !duration) return 0;
+    int elapsed=duration-remaining;
+    if (elapsed<0) elapsed=0;
+    if (elapsed>=duration) elapsed=duration-1;
+    // Active reload values are duration..1. Include both source endpoints
+    // across those ticks, even when a source clip is longer than the inventory
+    // timer; otherwise the last baked pose could never be displayed.
+    int source_age=duration>1 ? elapsed*(row[0]-1)/(duration-1) : row[0]-1,sample=0;
+    while (sample<VM_MAG_RELOAD_SAMPLES-1 && source_age>=row[sample+2]) sample++;
+    return VM_RELOAD_FIRST+(empty ? 0 : VM_MAG_RELOAD_SAMPLES)+sample;
+}
+#endif
 // Ticks the viewmodel fire frame / muzzle flash shows per shot: shorter than
 // the weapon's refire time, so semi-automatics return to idle between shots.
 static const u8 fire_vis_ticks[NUM_W] = { 2, 1, 4, 5, 2, 2, 4, 3, 5, 1 };
@@ -1049,10 +1080,12 @@ static int begin_reload(Actor *a) {
     int w = a->weapon[a->cur];
     if (w >= NUM_W || a->reload > 0) return 0;
     const WeaponDef *d = &wdefs[w];
-    if (d->energy || d->reload == 0 || a->reserve[a->cur] <= 0 || a->mag[a->cur] >= d->mag) return 0;
-    a->reload = w == W_SHOTGUN ? SHOTGUN_RELOAD_ENTER_TICKS : d->reload;
+    int reload_ticks=weapon_reload_ticks(w);
+    if (d->energy || reload_ticks == 0 || a->reserve[a->cur] <= 0 || a->mag[a->cur] >= d->mag) return 0;
+    a->reload = w == W_SHOTGUN ? SHOTGUN_RELOAD_ENTER_TICKS : reload_ticks;
     weapon_action_cancel(a);
     if (w == W_SHOTGUN) reload_visual_enter(a);
+    else avis[a-act].reload_empty=a->mag[a->cur]==0;
     a->zoom = 0; a->charge = 0; a->fire_anim = 0;
     actor_reload_sound(a, weapon_reload_ev(w), 2);
     return 1;
@@ -2107,8 +2140,42 @@ static void ride_actor(Actor *a, const Cmd *c) {
     veh_snap(a);
 }
 
+// Conservative bounds of the source collision spheres. Their world transform
+// rotates x/z only; |x|+|z| bounds either rotated component at every source yaw.
+// The extra Q8 unit covers negative fixed-point rounding. Build once per match,
+// then reject actors outside the whole hull before transforming every sphere.
+EWRAM_BSS static s16 veh_actor_bound[VEH_TYPES][3]; // horizontal radius, lowest y, highest y
+EWRAM_BSS volatile u16 dbg_veh_touch_off; // bit0: bounds off, bit1: squared rejection off (A/B only)
+EWRAM_BSS volatile u32 dbg_veh_touch[3]; // queries, whole-hull rejections, sphere square roots
+static void veh_actor_bounds_init(void) {
+    for (int type=0;type<VEH_TYPES;type++) {
+        s32 radius=0,lo=32767,hi=-32768;
+        for (int k=0;k<veh_nsph[type];k++) {
+            const VehSphere *s=&veh_sph[type][k];
+            s32 x=s->x<0 ? -s->x : s->x,z=s->z<0 ? -s->z : s->z;
+            s32 r=x+z+s->r+1;
+            if (r>radius) radius=r;
+            if (s->y-s->r<lo) lo=s->y-s->r;
+            if (s->y+s->r>hi) hi=s->y+s->r;
+        }
+        // A future source with larger coordinates falls back to the unchanged
+        // narrow phase instead of truncating a bound and dropping a contact.
+        if (radius>32767 || lo<-32768 || hi>32767) radius=0;
+        veh_actor_bound[type][0]=radius;
+        veh_actor_bound[type][1]=lo;veh_actor_bound[type][2]=hi;
+    }
+}
+
 // Hull contact with an on-foot actor: the deepest collision sphere overlap, or 0.
 static s32 veh_touch(const Vehicle *v, const Actor *t, s32 *nx, s32 *nz) {
+    dbg_veh_touch[0]++;
+    if (!(dbg_veh_touch_off&1)) {
+        const s16 *bounds=veh_actor_bound[v->type];
+        s32 dx=x8(t)-(v->x>>4),dz=z8(t)-(v->z>>4),y=y8(t)-(v->y>>4),r=bounds[0]+RADIUS8;
+        if (bounds[0] && (dx>r || dx<-r || dz>r || dz<-r || y>bounds[2] || y+HEIGHT8<bounds[1])) {
+            dbg_veh_touch[1]++;return 0;
+        }
+    }
     s32 best = 0;
     for (int k = 0; k < veh_nsph[v->type]; k++) {
         s32 sx, sy, sz;
@@ -2117,7 +2184,13 @@ static s32 veh_touch(const Vehicle *v, const Actor *t, s32 *nx, s32 *nz) {
         if (y8(t) > sy + r || y8(t) + HEIGHT8 < sy - r) continue;
         s32 dx = x8(t) - sx, dz = z8(t) - sz, rr = r + RADIUS8;
         if (dx > rr || dx < -rr || dz > rr || dz < -rr) continue;
-        s32 l = (s32)isqrt((u32)(dx * dx + dz * dz));
+        u32 squared=(u32)(dx*dx+dz*dz);
+        s32 limit=rr-best;
+        // floor(sqrt(d2)) cannot improve the deepest overlap when d2 >=
+        // (R-best)^2. Equal contacts retain the original first-sphere tie.
+        if (!(dbg_veh_touch_off&2) && (limit<=0 || squared>=(u32)limit*limit)) continue;
+        dbg_veh_touch[2]++;
+        s32 l = (s32)isqrt(squared);
         if (l >= rr || rr - l <= best) continue;
         best = rr - l;
         if (l) { *nx = (dx << 12) / l; *nz = (dz << 12) / l; } else { *nx = fsin(v->yaw) >> 2; *nz = fcos(v->yaw) >> 2; }
@@ -2133,7 +2206,134 @@ static s32 veh_touch(const Vehicle *v, const Actor *t, s32 *nx, s32 *nz) {
 EWRAM_BSS volatile u16 dbg_veh_sphere_off; // bit 0: transforms uncached; any nonzero: negative memo/squared guard off
 EWRAM_BSS volatile u32 dbg_veh_phases[3]; // physics, hull pairs, riders/bipeds
 EWRAM_BSS volatile u32 dbg_veh_spheres[2]; // world transforms, cached lookups
+EWRAM_BSS volatile u16 dbg_veh_pairbounds_off; // A/B: disable the exact source-sphere whole-hull bound
+EWRAM_BSS volatile u32 dbg_veh_pairbounds[3]; // eligible queries, disjoint hull rejections, prepare cycles
 extern volatile u32 dbg_veh_pairmemo[2];
+extern u16 nav_open[];
+
+// Pathfinding and vehicle-world collision have returned before this phase.
+// Reuse at most3840 bytes of their6KB scratch for source-sphere relative AABBs
+// and centers (384+3456), then
+// stop reading it before riders/projectile collision/pathfinding can run.
+// Sphere transforms use yaw only. Pair contacts translate a hull but never
+// rotate/change its type, so relative bounds remain valid after every push.
+#define VEH_PAIR_BOUNDS_U16 (VEH_MAX*6)
+#define VEH_PAIR_SPHERE_CAP 18
+#define VEH_PAIR_CACHE_U16 (VEH_PAIR_BOUNDS_U16+VEH_MAX*VEH_PAIR_SPHERE_CAP*3)
+#define VEH_PAIR_SCRATCH_U16 ((MAP_MAX_NAV_NODES>MAP_MAX_CLUSTERS) ? MAP_MAX_NAV_NODES : MAP_MAX_CLUSTERS)
+__attribute__((target("arm"),noinline)) static u32 veh_pair_bounds_prepare(int i,s16 *bounds,u32 *centers_valid);
+static u32 veh_pair_bounds_prepare(int i,s16 *bounds,u32 *centers_valid) {
+    // Single-map installers can have smaller maximum graphs than the all-map
+    // ROM. Never enlarge their allocation or use more scratch than they own.
+    if (VEH_PAIR_SCRATCH_U16<VEH_PAIR_BOUNDS_U16) return 0;
+    u32 started=timer_cycles();
+    const int center_room=VEH_PAIR_SCRATCH_U16>=VEH_PAIR_CACHE_U16;
+    u32 valid=0;
+    if (veh[i].alive && veh_nsph[veh[i].type]) {
+        const Vehicle *v=&veh[i];
+        s32 sn=fsin(v->yaw),cs=fcos(v->yaw),lx=0x7FFFFFFF,ly=0x7FFFFFFF,lz=0x7FFFFFFF,hx=-0x7FFFFFFF,hy=-0x7FFFFFFF,hz=-0x7FFFFFFF;
+        int center_fit=center_room && veh_nsph[v->type]<=VEH_PAIR_SPHERE_CAP;
+        for (int k=0;k<veh_nsph[v->type];k++) {
+            const VehSphere *s=&veh_sph[v->type][k];
+            s32 x=(s->x*cs+s->z*sn)>>14,y=s->y,z=(s->z*cs-s->x*sn)>>14,r=s->r;
+            if (x-r<lx) lx=x-r;
+            if (x+r>hx) hx=x+r;
+            if (y-r<ly) ly=y-r;
+            if (y+r>hy) hy=y+r;
+            if (z-r<lz) lz=z-r;
+            if (z+r>hz) hz=z+r;
+            if (x<-32768 || x>32767 || y<-32768 || y>32767 || z<-32768 || z>32767) center_fit=0;
+            if (center_fit) {
+                s16 *out=&bounds[VEH_PAIR_BOUNDS_U16+(i*VEH_PAIR_SPHERE_CAP+k)*3];
+                out[0]=x;out[1]=y;out[2]=z;
+            }
+        }
+        if (lx>=-32768 && hx<=32767 && ly>=-32768 && hy<=32767 && lz>=-32768 && hz<=32767) {
+            s16 *out=&bounds[i*6];
+            out[0]=lx;out[1]=hx;out[2]=ly;out[3]=hy;out[4]=lz;out[5]=hz;
+            valid|=1u<<i;
+        }
+        if (center_fit) {*centers_valid|=1u<<i;dbg_veh_spheres[0]+=veh_nsph[v->type];}
+    }
+    dbg_veh_pairbounds[2]+=timer_cycles()-started;
+    return valid;
+}
+static int veh_pair_bounds_clear(int first,int second,const s16 *bounds) {
+    const Vehicle *v=&veh[first],*w=&veh[second];
+    const s16 *a=&bounds[first*6],*b=&bounds[second*6];
+    s32 delta[3]={(w->x>>4)-(v->x>>4),(w->y>>4)-(v->y>>4),(w->z>>4)-(v->z>>4)};
+    for (int axis=0;axis<3;axis++)
+        if (a[axis*2+1]<delta[axis]+b[axis*2] || delta[axis]+b[axis*2+1]<a[axis*2]) return 1;
+    return 0;
+}
+// Exact source-order narrow phase in ROM ARM, retaining the original
+// deepest-contact tie, integer math, debug switches and counter updates.
+__attribute__((target("arm"),noinline)) static s32 veh_pair_contact(const Vehicle *v,const Vehicle *w,int i,int j,const s16 *pair_bounds,u32 pair_bounds_valid,u32 pair_centers_valid,s32 *out_nx,s32 *out_nz);
+static s32 veh_pair_contact(const Vehicle *v,const Vehicle *w,int i,int j,const s16 *pair_bounds,u32 pair_bounds_valid,u32 pair_centers_valid,s32 *out_nx,s32 *out_nz) {
+    int first_type=v->type,second_type=w->type,first_count=veh_nsph[first_type];
+    const VehSphere *first_spheres=veh_sph[first_type],*second_spheres=veh_sph[second_type];
+    int bounds_ok=(pair_bounds_valid>>j)&1;
+    s32 wx0=0,wx1=0,wy0=0,wy1=0,wz0=0,wz1=0;
+    if (bounds_ok) {
+        const s16 *b=&pair_bounds[j*6];
+        s32 x=w->x>>4,y=w->y>>4,z=w->z>>4;
+        wx0=x+b[0];wx1=x+b[1];wy0=y+b[2];wy1=y+b[3];wz0=z+b[4];wz1=z+b[5];
+    }
+    // Neither hull moves during the narrow phase. Transform each of
+    // the second hull's sphere centers once, rather than once for
+    // every sphere of the first hull. Oversized future source models
+    // retain the original uncached path; no collision shape is dropped.
+    V3 centers[18];
+    int count=veh_nsph[second_type], cached=!(dbg_veh_sphere_off&1) && count<=18;
+    if (cached) {
+        if (pair_centers_valid&(1u<<j)) {
+            const s16 *offset=&pair_bounds[VEH_PAIR_BOUNDS_U16+j*VEH_PAIR_SPHERE_CAP*3];
+            for (int c=0;c<count;c++) centers[c]=(V3){(w->x>>4)+offset[c*3],(w->y>>4)+offset[c*3+1],(w->z>>4)+offset[c*3+2]};
+            dbg_veh_spheres[1]+=count;
+        } else {
+            for (int c=0;c<count;c++) veh_sphere_world(w,c,&centers[c].x,&centers[c].y,&centers[c].z);
+            dbg_veh_spheres[0]+=count;
+        }
+        dbg_veh_spheres[1]+=count*first_count;
+    } else dbg_veh_spheres[0]+=count*first_count;
+    s32 deep = 0, nx = 0, nz = 0;
+    for (int a = 0; a < first_count; a++) {
+        s32 ax, ay, az;
+        if (!(dbg_veh_sphere_off&1) && (pair_centers_valid&(1u<<i))) {
+            const s16 *offset=&pair_bounds[VEH_PAIR_BOUNDS_U16+(i*VEH_PAIR_SPHERE_CAP+a)*3];
+            ax=(v->x>>4)+offset[0];ay=(v->y>>4)+offset[1];az=(v->z>>4)+offset[2];
+            dbg_veh_spheres[1]++;
+        } else veh_sphere_world(v, a, &ax, &ay, &az);
+        s32 ar=first_spheres[a].r;
+        // Every second-hull sphere lies inside this exact union AABB.
+        // If the first center is separated by (ar-deep) on one axis,
+        // floor(distance) >= ar+br-deep for every source sphere, so none
+        // can beat the current deepest contact. Equality keeps first ties.
+        s32 improve=ar-deep;
+        if (bounds_ok && (ax+improve<=wx0 || ax-improve>=wx1 ||
+                          ay+improve<=wy0 || ay-improve>=wy1 ||
+                          az+improve<=wz0 || az-improve>=wz1)) continue;
+        for (int c = 0; c < count; c++) {
+            s32 cx, cy, cz;
+            if (cached) { cx=centers[c].x;cy=centers[c].y;cz=centers[c].z; }
+            else veh_sphere_world(w,c,&cx,&cy,&cz);
+            s32 rr = ar + second_spheres[c].r, ex = cx - ax, ey = cy - ay, ez = cz - az;
+            if (ex > rr || ex < -rr || ey > rr || ey < -rr || ez > rr || ez < -rr) continue;
+            // floor(sqrt(d2)) >= R iff d2 >= R*R. A pair that
+            // cannot improve the deepest contact needs no square root.
+            s32 limit=rr-deep;
+            u32 squared=(u32)(ex*ex+ey*ey+ez*ez);
+            if (!dbg_veh_sphere_off && (limit<=0 || squared>=(u32)limit*limit)) continue;
+            s32 l = (s32)isqrt(squared);
+            if (l >= rr || rr - l <= deep) continue;
+            s32 lh = (s32)isqrt((u32)(ex * ex + ez * ez));
+            deep = rr - l;
+            if (lh) { nx = (ex << 12) / lh; nz = (ez << 12) / lh; } else { nx = 4096; nz = 0; }
+        }
+    }
+    *out_nx=nx;*out_nz=nz;return deep;
+}
+
 static void veh_tick(void) {
     if (!nveh) return;
     u32 phase=timer_cycles();
@@ -2152,6 +2352,8 @@ static void veh_tick(void) {
         }
     }
     dbg_veh_phases[0]+=timer_cycles()-phase;phase=timer_cycles();
+    s16 *pair_bounds=(s16 *)nav_open;
+    u32 pair_prepared=0,pair_centers_valid=0,pair_bounds_valid=0;
     for (int i = 0; i < nveh; i++) {                      // vehicle vs vehicle: collision spheres pushed apart
         Vehicle *v = &veh[i];
         if (!v->alive) continue;
@@ -2161,38 +2363,30 @@ static void veh_tick(void) {
             s32 dx = (w->x - v->x) >> 4, dz = (w->z - v->z) >> 4, b = veh_bound8[v->type] + veh_bound8[w->type];
             if (dx > b || dx < -b || dz > b || dz < -b) continue;
             if (!dbg_veh_sphere_off && veh_pair_known_clear(i,j)) { dbg_veh_pairmemo[1]++;continue; }
-            dbg_veh_pairmemo[0]++;
-            // Neither hull moves during the narrow phase. Transform each of
-            // the second hull's sphere centers once, rather than once for
-            // every sphere of the first hull. Oversized future source models
-            // retain the original uncached path; no collision shape is dropped.
-            V3 centers[18];
-            int count=veh_nsph[w->type], cached=!(dbg_veh_sphere_off&1) && count<=18;
-            if (cached) {
-                for (int c=0;c<count;c++) veh_sphere_world(w,c,&centers[c].x,&centers[c].y,&centers[c].z);
-                dbg_veh_spheres[0]+=count;dbg_veh_spheres[1]+=count*veh_nsph[v->type];
-            } else dbg_veh_spheres[0]+=count*veh_nsph[v->type];
-            s32 deep = 0, nx = 0, nz = 0;
-            for (int a = 0; a < veh_nsph[v->type]; a++) {
-                s32 ax, ay, az; veh_sphere_world(v, a, &ax, &ay, &az);
-                for (int c = 0; c < veh_nsph[w->type]; c++) {
-                    s32 cx, cy, cz;
-                    if (cached) { cx=centers[c].x;cy=centers[c].y;cz=centers[c].z; }
-                    else veh_sphere_world(w,c,&cx,&cy,&cz);
-                    s32 rr = veh_sph[v->type][a].r + veh_sph[w->type][c].r, ex = cx - ax, ey = cy - ay, ez = cz - az;
-                    if (ex > rr || ex < -rr || ey > rr || ey < -rr || ez > rr || ez < -rr) continue;
-                    // floor(sqrt(d2)) >= R iff d2 >= R*R. A pair that
-                    // cannot improve the deepest contact needs no square root.
-                    s32 limit=rr-deep;
-                    u32 squared=(u32)(ex*ex+ey*ey+ez*ez);
-                    if (!dbg_veh_sphere_off && (limit<=0 || squared>=(u32)limit*limit)) continue;
-                    s32 l = (s32)isqrt(squared);
-                    if (l >= rr || rr - l <= deep) continue;
-                    s32 lh = (s32)isqrt((u32)(ex * ex + ez * ez));
-                    deep = rr - l;
-                    if (lh) { nx = (ex << 12) / lh; nz = (ez << 12) / lh; } else { nx = 4096; nz = 0; }
+            // No work for distant or already-proven empty pairs. The first
+            // real query prepares each hull once; pair translations retain
+            // the same relative geometry for the rest of this phase.
+            if (!dbg_veh_pairbounds_off) {
+                if (!(pair_prepared&(1u<<i))) {
+                    pair_bounds_valid|=veh_pair_bounds_prepare(i,pair_bounds,&pair_centers_valid);
+                    pair_prepared|=1u<<i;
+                }
+                if (!(pair_prepared&(1u<<j))) {
+                    pair_bounds_valid|=veh_pair_bounds_prepare(j,pair_bounds,&pair_centers_valid);
+                    pair_prepared|=1u<<j;
                 }
             }
+            if ((pair_bounds_valid&(1u<<i)) && (pair_bounds_valid&(1u<<j))) {
+                dbg_veh_pairbounds[0]++;
+                if (veh_pair_bounds_clear(i,j,pair_bounds)) {
+                    dbg_veh_pairbounds[1]++;
+                    if (!dbg_veh_sphere_off) veh_pair_remember_clear(i,j);
+                    continue;
+                }
+            }
+            dbg_veh_pairmemo[0]++;
+            s32 nx=0,nz=0;
+            s32 deep=veh_pair_contact(v,w,i,j,pair_bounds,pair_bounds_valid,pair_centers_valid,&nx,&nz);
             if (!deep) { if (!dbg_veh_sphere_off) veh_pair_remember_clear(i,j);continue; }
             int sv = v->type != VT_TURRET, sw = w->type != VT_TURRET, n = sv + sw;
             if (!n) continue;
@@ -3499,6 +3693,7 @@ static void match_init(void) {
         for (int i = 0; i < COL_VERTS; i++) if (col_verts[i * 3 + 1] < lo) lo = col_verts[i * 3 + 1];
         kill_y = lo - 256;
     }
+    veh_actor_bounds_init();
     veh_init(map_id, kill_y, &setup.veh, GT_SLAYER);         // this slice's game type is slayer
     veh_respawn_ticks = vrespawn_secs[setup.veh.vresp < VRESPAWN_OPTS ? setup.veh.vresp : 0] * 30;
     for (int i = 0; i < MAX_ACTORS; i++) { actor_veh[i] = -1; actor_seat[i] = 0; veh_wait[i] = 0; actor_lastveh[i] = -1; }
@@ -3878,7 +4073,23 @@ static void draw_tracers(void) {
 // of a frame at worst.
 #define DECAL_DRAW 6
 #define DECAL_PX   300
+// Local presentation settings never change an FX slot, lifetime, projectile or
+// simulation hash. NEAR is an optional-detail cutoff, not a gameplay range.
+#define PRESENT_NEAR8 (8*256)
+static int presentation_detail_at(int quality,s32 x,s32 y,s32 z) {
+    if (quality==PRESENT_FULL) return 1;
+    if (quality==PRESENT_OFF) return 0;
+    s32 dx=x-camera.x,dy=y-camera.y,dz=z-camera.z;
+    if (dx>PRESENT_NEAR8 || dx<-PRESENT_NEAR8 || dy>PRESENT_NEAR8 || dy<-PRESENT_NEAR8 || dz>PRESENT_NEAR8 || dz<-PRESENT_NEAR8) return 0;
+    return dx*dx+dy*dy+dz*dz<=PRESENT_NEAR8*PRESENT_NEAR8;
+}
+static int optional_impact_fx(int type) {
+    return type==FX_SPARK || type==FX_SMOKE || type==FX_PELLET ||
+           type==FX_COLUMN || type==FX_CLODS || type==FX_MORTAR_SMOKE ||
+           (type>=FX_IMP && type<FX_VEHICLE_FLASH);
+}
 static void draw_decals(void) {
+    if (profile.decal_quality==PRESENT_OFF) return;
     int room = render_bb_room(), px_left = DECAL_PX;
     s32 cam_fx = fsin(camera.yaw) >> 7, cam_fz = fcos(camera.yaw) >> 7;    // view direction, Q7
     if (room > DECAL_DRAW) room = DECAL_DRAW;
@@ -3888,6 +4099,7 @@ static void draw_decals(void) {
         else { i = decal_next[0] - 1 - (k - MAX_SCORCH); if (i < 0) i += MAX_DECALS; }
         const Decal *d = &decals[i];
         if (d->kind >= DC_KINDS) continue;
+        if (!presentation_detail_at(profile.decal_quality,d->x,d->y,d->z)) continue;
         s32 vx = camera.x - d->x, vy = camera.y - d->y, vz = camera.z - d->z;
         s32 nv = d->nx * vx + d->ny * vy + d->nz * vz;             // normal (Q7) . view (Q8)
         if (nv <= 0) continue;
@@ -3943,7 +4155,7 @@ static void draw_world(void) {
     int riding = p->alive && actor_veh[local_player] >= 0;
     if (riding) veh_camera(p);
     render_begin(&camera, video_backbuffer());
-    veh_draw(map_id);
+    veh_draw(map_id,riding ? actor_veh[local_player] : -1,&camera);
     for (int i = 0; i < nact; i++) {
         Actor *a = &act[i];
         if (i == local_player && (!riding || veh_fp_seat(local_player))) continue;   // first-person seat: no own sprite
@@ -3966,7 +4178,7 @@ static void draw_world(void) {
         else if (avis[i].body_fire || flash) b.frame_y = player_frame(wpn, PLAYER_FIRE, player_anim[(wpn * 8 + PLAYER_FIRE) * 3 + 2] - avis[i].body_fire, 0);
         else if (a->reload) {
             const u8 *seq = &player_anim[(wpn * 8 + PLAYER_RELOAD) * 3];
-            int duration = wdefs[wpn].reload, remaining = a->reload;
+            int duration = weapon_reload_ticks(wpn), remaining = a->reload;
             if (remaining > duration) remaining = duration;
             b.frame_y = seq[0] + (duration ? (duration - remaining) * seq[1] / duration : 0);
         } else if (!a->on_ground) b.frame_y = player_frame(wpn, PLAYER_AIR, a->vy > 0 ? 0 : 255, 0);
@@ -4105,6 +4317,7 @@ static void draw_world(void) {
     for (int i = 0; i < MAX_FX; i++) {
         Fx *f = &fx[i];
         if (!f->active) continue;
+        if (optional_impact_fx(f->type) && !presentation_detail_at(profile.effects_quality,f->x,f->y,f->z)) continue;
         if (f->type==FX_FLAME_FP || f->type==FX_FLAME_WORLD) {draw_flame_fx(f);continue;}
         if (f->type==FX_MORTAR_BLAST && f->timer<vehicle_flare_params[2]) {
             int cell=vehicle_flare_params[0]+f->timer*vehicle_flare_params[1]/vehicle_flare_params[2];
@@ -4439,9 +4652,16 @@ static void draw_hud(void) {
         while (sample < 3 && v->reload_age >= samples[sample + 1]) sample++;
         h.fire_frame = VM_RELOAD_FIRST + (v->reload_phase - 1) * 4 + sample;
     }
+#if defined(VM_MAG_RELOAD_SAMPLES)
+    else if (w<NUM_W && w!=W_SHOTGUN && p->reload>0 && !fired && !avis[local_player].melee)
+        h.fire_frame=mag_reload_frame(w,avis[local_player].reload_empty,p->reload);
+#endif
     s32 bob = p->walk_phase ? fsin((u16)(p->walk_phase * 24)) : 0;
     h.bob_x = (bob * 3) >> 14;
-    h.bob_y = ((bob < 0 ? -bob : bob) * 3 >> 14) + (p->reload && w != W_SHOTGUN ? 10 : 0) + (fired ? 2 : 0);
+    h.bob_y = ((bob < 0 ? -bob : bob) * 3 >> 14) + (fired ? 2 : 0);
+#if !defined(VM_MAG_RELOAD_SAMPLES)
+    h.bob_y += p->reload && w!=W_SHOTGUN ? 10 : 0; // preserved old-bake comparison path
+#endif
     h.ndots = 0;
     s32 sn = fsin(p->yaw), cs = fcos(p->yaw);
     for (int i = 0; i < nact && h.ndots < 4; i++) {
@@ -4696,7 +4916,7 @@ static void pose_bench(void) {
             render_begin(&c, video_backbuffer());
             prof_acc.avg_bb = 0;
             u32 t0 = timer_cycles();
-            if (dbg_pose_veh) veh_draw(map_id);
+            if (dbg_pose_veh) veh_draw(map_id,-1,&camera);
             render_end();
             u32 dt = timer_cycles() - t0;
             if (dt < best) { best = dt; bt = prof.tris_drawn; bp = prof.pixels; bb = prof_acc.avg_bb; bx = prof.transform; }

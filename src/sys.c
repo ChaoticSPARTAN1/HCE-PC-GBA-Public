@@ -197,14 +197,20 @@ void video_flush(void) {
 }
 
 void oam_commit(void);
+int hud_reload_stage_pending(void);
 
 void video_flip(void) {
     while (buf_pend >= 0) video_wait_vblank();     // previous frame not shown yet (> 60 fps)
     if (oam_ready) { dma3_copy32(oam_pend, oam_shadow, 256); hud_queue(); oam_ready = 0; oam_pend_ready = 1; }
+    int reload_staged = hud_reload_stage_pending();
     int free_buf = 3 - buf_disp - buf_draw;        // nothing queued, so buf_disp is stable here
     __asm__ volatile("" ::: "memory");
     buf_pend = buf_draw;
     buf_draw = free_buf;
+    // Only a changed reload pose borrows renderer VRAM as an upload staging
+    // range. Consume its normal VBlank DMA before the next render reuses dtv/dtri.
+    // Ordinary idle/fire/melee frames retain the original asynchronous pipeline.
+    while (reload_staged && buf_pend >= 0) video_wait_vblank();
 }
 
 // ---- math

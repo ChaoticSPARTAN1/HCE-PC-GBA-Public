@@ -5,10 +5,10 @@ import numpy as np
 import sprites_bpy as S
 import vehremesh as V
 
-def cells(key,composite):
+def cells(key,composite,pitches=(-15,0,15)):
     result=[]
     for part in (('hull','turret') if composite else ('full',)):
-        for pitch in (-15,0,15):
+        for pitch in pitches:
             for yaw in range(16):
                 result.append(dict(index=len(result),size=96,yaw=yaw*22.5,pitch=pitch,roll=0,turret_yaw=0,part=part,set='original-highest-near'))
     return result

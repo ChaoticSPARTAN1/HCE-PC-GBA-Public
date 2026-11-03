@@ -9,11 +9,14 @@ previews may use authored art and placeholders when strict mode is not set.
 import hashlib
 import json
 import os
+import struct
 import sys
 from pathlib import Path
 
 from PIL import Image, ImageDraw
 import gba_lz
+import reload_contract
+import reload_obj
 from sprite_rows import RowDictionary
 
 sys.dont_write_bytecode = True
@@ -150,6 +153,10 @@ def require_baked_inputs(maps=()):
         files.update(plasma_rifle_flash_contract.validate(BAKED)['files'])
         import world_pistol_flash_contract
         files.update(world_pistol_flash_contract.validate(BAKED)['files'])
+        import needler_color_contract
+        files.update(needler_color_contract.validate(BAKED)['files'])
+        import needler_world_contract
+        files.update(needler_world_contract.load(BAKED)['files'])
     return {'schema': 'hce-gba-required-art-inputs-v1', 'files': files}
 
 
@@ -765,6 +772,10 @@ def main():
                              'limitations': flame_meta['limitations']}
 
     player_rows = RowDictionary()
+    import needler_world_contract
+    needle_emission = needler_world_contract.load(BAKED) if require_baked() or (BAKED/'players/needler_world_emission.json').is_file() else None
+    needle_slots = needler_world_contract.palette_slots(palette,palette_meta) if needle_emission else []
+    needle_indices = {}
     for name, im in world_sprite_images():
         data = []
         for pixel,(r, g, b, a) in enumerate(im.getdata()):
@@ -772,6 +783,10 @@ def main():
                 data.append(0)
             elif (r, g, b) in TEAM_KEYS:
                 data.append(TEAM_KEYS[(r, g, b)])
+            elif name=='soldier_needler' and needle_emission and needle_emission['mask'][pixel]:
+                rgb=needle_emission['rgb'][pixel*3:pixel*3+3]
+                index=needler_world_contract.index(rgb,palette,needle_slots)
+                data.append(index);needle_indices[index]=needle_indices.get(index,0)+1
             elif name=='vehicle_fx' and (pixel//im.width//mounted_profile['cell'][1])*mounted_profile['columns']+(pixel%im.width//mounted_profile['cell'][0]) in mounted_unlit_cells:
                 data.append(fx_palette.nearest((r,g,b),palette,palette_meta))
             else:
@@ -782,6 +797,12 @@ def main():
         else:
             w.array('unsigned char', 'spr_' + name, data, 32)
         w.define('SPR_%s_W' % name.upper(), im.width)
+    if needle_emission:
+        if sum(needle_indices.values())!=needle_emission['total']:
+            raise ValueError('Source-visible Needler world pixels lost before packing')
+        report['needler_world_emission']=dict(revision='source-visible-world-needler-v1',source_pixels=needle_emission['total'],
+            index_counts=needle_indices,palette_slots=needle_slots,
+            source_meta_sha256=hashlib.sha256((BAKED/'players/needler_world_emission.json').read_bytes()).hexdigest())
     vehicle_fx=json.loads((BAKED/'sprites/vehicle_fx.json').read_text())
     if vehicle_fx.get('schema')!='hce-gba-mounted-particles-v1' or len(vehicle_fx.get('params',[]))!=6:
         raise ValueError('Source mounted particle parameters missing')
@@ -811,12 +832,17 @@ def main():
     data = [0 if not a else TEAM_KEYS[(r, g, b)] if (r, g, b) in TEAM_KEYS else nearest((r, g, b)) for r, g, b, a in seated.getdata()]
     w.array('unsigned int', 'spr_soldier_seated', player_rows.pack(data, seated.width, seated.height), 24)
     w.array('unsigned char', 'spr_player_pixels', player_rows.pixels(), 32)
-    w.array('unsigned int', 'spr_player_row_refs', player_rows.references, 24)
+    w.define('SPR_PLAYER_ROW_REF_BYTES', 3)
+    player_reference_stream = player_rows.packed_references()
+    w.array('unsigned char', 'spr_player_row_refs', player_reference_stream, 36)
     print('player rows: %d -> %d bytes; all source rows round-trip verified' %
           (player_rows.raw_bytes, len(player_rows.pixels()) + player_rows.reference_bytes))
     (OUT / 'player_sprite_report.json').write_text(json.dumps(dict(
         raw_bytes=player_rows.raw_bytes, pixel_bytes=len(player_rows.pixels()),
         reference_bytes=player_rows.reference_bytes, unique_rows=len(player_rows.rows),
+        row_reference_width=3, logical_references=len(player_rows.references),
+        reference_stream_sha256=hashlib.sha256(player_reference_stream).hexdigest(),
+        pixels_sha256=hashlib.sha256(player_rows.pixels()).hexdigest(),
         roundtrip=True), indent=2) + '\n')
     sequences = []
     for weapon in WEAPONS:
@@ -1158,6 +1184,9 @@ def main():
     if (reload_meta.get('schema') != 'hce-gba-fp-reload-v1' or not reload_meta.get('armor_mask_exact') or
         tuple(row['phase'] for row in reload_meta['phases']) != reload_phases):
         raise ValueError('Missing source shotgun reload phases; run tools/bake_reload.py')
+    magazine_reloads = reload_contract.load(BAKED)
+    reload_lz, reload_streams, reload_offsets, reload_words, reload_timing = bytearray(), {}, [], [], []
+    reload_proof = []
     melee_timings = []
     firsts, counts, ptr_lines = [], [], []
     meter_info = []
@@ -1201,14 +1230,27 @@ def main():
                 frames.append(Image.alpha_composite(layer,recoil))
             else:
                 frames.append(frames[1])
-        # Reload phases use the same source weapon/hand camera and the same
-        # final OBJ palette as idle/fire/melee. Only the shown frame is resident.
+        # Keep the previous palette histogram exactly: new reload poses map
+        # into that existing bank instead of recoloring corrected idle/fire art.
+        palette_frames = list(frames)
         for row in reload_meta['phases']:
             for file in row['files']:
-                image = find('weapons/'+file) if name == 'shotgun' else frames[0]
+                palette_frames.append(find('weapons/'+file) if name == 'shotgun' else frames[0])
+        reload_source = magazine_reloads['weapons'][name]
+        phase_files = ([file for row in reload_meta['phases'] for file in row['files']] if name == 'shotgun' else
+                       [file for row in reload_source['phases'] for file in row['files']] if reload_source['supported'] else
+                       [None] * 16)
+        for file in phase_files:
+                image = find('weapons/'+file) if file else frames[0]
                 if image is None or image.size != (240,160):
-                    raise ValueError('Missing source shotgun reload frame: '+file)
+                    raise ValueError('Missing source reload frame: '+str(file))
                 frames.append(image)
+        if len(frames) != 27:raise ValueError('Reload frame layout changed: '+name)
+        phase_timing = ([v for row in reload_source['phases'] for v in [int(row['ticks'])]+[int(x) for x in row['frames']]]
+                        if reload_source['supported'] else [0] * 18)
+        reload_timing.extend(phase_timing)
+        weapon_reload_offsets = [0xFFFFFFFF] * 27
+        weapon_reload_words = [0] * 27
         # Heat / battery / charge meter (optional bake): weapons/<name>_meter.png,
         # red channel = band 1..4 aligned to the viewmodel. Those pixels take
         # bank entries 12..15 (hud.c recolours them live); the gun keeps 1..11.
@@ -1246,7 +1288,7 @@ def main():
             if state_imgs:
                 state_of = [distinct.index(v) for v in sfr]
         bank_images = []
-        for image in frames + state_imgs:
+        for image in palette_frames + state_imgs:
             clean = image.copy()
             clean.putdata([(0, 0, 0, 0) if px[:3] in TEAM_KEYS else px for px in image.getdata()])
             bank_images.append(clean)
@@ -1264,7 +1306,7 @@ def main():
                 continue
             if 7 <= fi < 11 and name != 'assault_rifle':
                 fr_first.append(fr_first[1]); fr_count.append(fr_count[1]); continue
-            if 11 <= fi < len(frames) and name != 'shotgun':
+            if 11 <= fi < len(frames) and name != 'shotgun' and not reload_source['supported']:
                 fr_first.append(fr_first[0]); fr_count.append(fr_count[0]); continue
             if fi == 2 and name != 'plasma_pistol':
                 # Only this weapon has a charged pose. Other weapons never
@@ -1275,6 +1317,16 @@ def main():
             mpad = meters[fi] if fi < len(meters) else None
             pad = Image.new('RGBA', (256, 160), (0, 0, 0, 0)); pad.paste(f, (16, 0))   # x0 may be -16
             cells = viewmodel_cells(pad)
+            if 11 <= fi < len(frames):
+                reload_blocks={}
+                def reload_block(cell):
+                    if cell not in reload_blocks:
+                        x0,y0,cw,ch,_,_=cell
+                        reload_blocks[cell]=tuple(tiles_4bpp(pad,bank,x0+16,y0,cw,ch,mpad,team_keys=True))
+                    return reload_blocks[cell]
+                compacted=reload_obj.compact(cells,reload_block)
+                if compacted is None:raise ValueError('Source reload pose exceeds fixed OBJ tile/OAM budget: '+name+' '+str(fi))
+                cells=compacted
             if fi >= len(frames):
                 state_first.append(len(cells_xy) // 6); state_count.append(len(cells))
             else:
@@ -1282,19 +1334,35 @@ def main():
             max_cells = max(max_cells, len(cells))
             frame_tiles = 0
             frame_blocks = {}
+            compressed_reload = 11 <= fi < len(frames)
+            frame_words = [] if compressed_reload else words
             for x0, y0, cw, ch, shape, size in cells:
                 tile_count = cw * ch // 64
                 block = tiles_4bpp(pad, bank, x0 + 16, y0, cw, ch, mpad, team_keys=True)
                 identity = (cw, ch, tuple(block))
                 if identity not in frame_blocks:
-                    frame_blocks[identity] = len(words) // 8
-                    words += block
+                    frame_blocks[identity] = len(frame_words) // 8
+                    frame_words += block
                     frame_tiles += tile_count
                 cells_xy += [x0, y0, shape, size, frame_blocks[identity], tile_count]
             max_tiles = max(max_tiles, frame_tiles)
+            if compressed_reload and frame_words:
+                raw = struct.pack('<%dI' % len(frame_words), *frame_words)
+                packed = gba_lz.compress(raw)
+                if gba_lz.decompress(packed) != raw:
+                    raise ValueError('Reload OBJ tile LZ round trip failed')
+                if raw not in reload_streams:
+                    reload_streams[raw] = len(reload_lz)
+                    reload_lz.extend(packed)
+                weapon_reload_offsets[fi] = reload_streams[raw]
+                weapon_reload_words[fi] = len(frame_words)
+                reload_proof.append(dict(weapon=name,frame=fi,raw_bytes=len(raw),packed_bytes=len(packed),
+                    raw_sha256=hashlib.sha256(raw).hexdigest(),offset=reload_streams[raw],round_trip=True))
         while len(fr_first) < 3:              # no charge frame: show the fire frame
             fr_first.append(fr_first[1]); fr_count.append(fr_count[1])
         firsts += fr_first; counts += fr_count
+        reload_offsets += weapon_reload_offsets
+        reload_words += weapon_reload_words
         if state_of:
             state_weapon = WEAPONS.index(name); state_map = state_of
             print('viewmodel %-16s %d magazine states, cells %s' % (name, len(state_imgs) // 2, state_count))
@@ -1307,6 +1375,15 @@ def main():
     w.array('unsigned char', 'vm_frame_count', counts)
     w.define('VM_ANIM_FRAMES', 27)
     w.define('VM_RELOAD_FIRST', 11)
+    w.define('VM_MAG_RELOAD_SAMPLES', 8)
+    w.array('unsigned char', 'vm_reload_lz', reload_lz or [0], 48)
+    w.array('unsigned int', 'vm_reload_offsets', reload_offsets, 9)
+    w.array('unsigned short', 'vm_reload_words', reload_words, 9)
+    w.array('unsigned char', 'vm_reload_timing', reload_timing, 9)
+    (OUT/'reload_compression.json').write_text(json.dumps(dict(schema='hce-gba-reload-obj-lz-v1',
+        only_reload_compressed=True,ordinary_pose_palette_inputs_unchanged=True,
+        streams=len(reload_streams),packed_bytes=len(reload_lz),frames=reload_proof,
+        maximum_expanded_bytes=max((p['raw_bytes'] for p in reload_proof),default=0)),indent=2)+'\n')
     for row in reload_meta['phases']:
         w.define('SHOTGUN_RELOAD_'+row['phase'].upper()+'_TICKS',int(row['ticks']))
     w.array('unsigned char','vm_shotgun_reload_frames',[int(frame) for row in reload_meta['phases'] for frame in row['frames']],4)

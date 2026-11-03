@@ -4,7 +4,8 @@
 #include "gba.h"
 #include "engine.h"
 
-#define NET_PROTO   7              // held mounted secondary trigger; simulation corrections
+#define NET_PROTO   8              // source first-person animation clock for magazine reloads
+                                   // 7: held mounted secondary trigger; simulation corrections
                                    // 2: two command words per tick (analog turn + pitch), profiles, aim settings
                                    // 3: M_MAP; 4: SETTINGS bit 7 = suicide penalty off
                                    // 5: SETTINGS bit 8 = ladders CLASSIC; teleporters, ladders, CE jump/gravity/air control in the sim

@@ -47,6 +47,7 @@ class UI:
     """Known focus tracked from a fresh boot; never write MatchSetup/profile."""
     def __init__(self,s):
         self.s=s;self.main=1;self.settings=0;self.quick=11
+        self.quality_menu = 'dbg_quality_preset' in s.sym
         h.title_past(s)
         s.layout='HALO' if u8(s,s.sym['profile']+PROFILE_LAYOUT)==0 else 'CLASSIC'
 
@@ -58,7 +59,8 @@ class UI:
 
     def settings_page(self,row):
         self.choose_main(3)
-        self.tap('DOWN',(row-self.settings)%4);self.settings=row;self.tap('A')
+        actual = row + 1 if self.quality_menu else row
+        self.tap('DOWN',(actual-self.settings)%(5 if self.quality_menu else 4));self.settings=actual;self.tap('A')
 
     def settings_back(self):
         self.tap('B');self.tap('B')
@@ -91,7 +93,7 @@ class UI:
             self.tap('RIGHT')
         raise AssertionError('Could not choose weapon through Quick Battle UI')
 
-    def custom_one_each(self):
+    def custom_one_each(self,capture=False):
         self.quick_row(7);self.tap('A')
         # vehicle_options opens at SIDE row 0 / red, and RIGHT changes SIDE.
         for side in range(2):
@@ -104,6 +106,7 @@ class UI:
                 # Counts clamp at zero; no debug writes or source-slot filtering.
                 self.tap('LEFT',4);self.tap('RIGHT')
                 if kind<6:self.tap('DOWN')
+        if capture:self.s.shot('hardware-custom-vehicle-options')
         self.tap('A')
         got=self.vehicle_settings()
         if got!=dict(sets=[8,8],counts=[[1]*6,[1]*6],wraith=[1,1]):
@@ -387,7 +390,16 @@ def interrupts():
                     action_proof=bool(first and first['frags']==request['before']['frags']-1 and new_grenades and
                                       any(row['event']==events.index('frag_throw') for row in result['audio']))
                 elif action=='melee':
-                    action_proof=bool(first and first['melee_visual'] and any(row['event'] in (events.index('melee'),events.index('melee_hit')) for row in result['audio']))
+                    source=json.loads((h.GEN/'sfx_report.json').read_text()).get('weapon_actions')
+                    if source:
+                        binding=source['weapons'][weapon]['actions']['melee'];expected_melee=events.index(binding['event'])
+                        if 'weapon_action_sfx' in s.sym:
+                            compiled=struct.unpack('<h',s.g.read(s.sym['weapon_action_sfx']+(weapon*2+1)*2,2))[0]
+                            if compiled!=expected_melee:raise AssertionError('Compiled per-weapon melee cue differs from frozen source receipt')
+                        expected_melee_events=(expected_melee,)
+                    else:expected_melee_events=(events.index('melee'),events.index('melee_hit'))
+                    result['expected_melee_events']=list(expected_melee_events)
+                    action_proof=bool(first and first['melee_visual'] and any(row['event'] in expected_melee_events for row in result['audio']))
                 else:action_proof=bool(first and first['cur']==1 and request['before']['cur']==0)
                 good=bool(request and first and preserved and silent and action_proof and not result['shots'])
                 result.update(ok=good,request=request,first_accepted=first,ammo_preserved=preserved,owned_reload_stopped=silent,
@@ -419,10 +431,16 @@ def c_string(s,address):
 
 
 def settings_table(s):
+    quality='dbg_quality_preset' in s.sym
     for name,address in s.sym.items():
-        if name.startswith('st.'):
-            values=[c_string(s,pointer) for pointer in struct.unpack('<4I',s.g.read(address,16))]
-            if values[:2]==['PLAYER PROFILE','CONTROLS']:return values
+        if name.startswith(('st.','items.')):
+            count=5 if quality else 4
+            values=[c_string(s,pointer) for pointer in struct.unpack('<%dI'%count,s.g.read(address,count*4))]
+            # New QUALITY row is dynamic; the compiled first pointer is NULL.
+            # Native qualityperf separately verifies its rendered label/value.
+            if quality and values==['','PLAYER PROFILE','CONTROLS','PERFORMANCE','SANDBOX']:
+                return ['QUALITY',*values[1:]]
+            if not quality and values[:2]==['PLAYER PROFILE','CONTROLS']:return values
     raise AssertionError('Cannot locate compiled settings table for duplicate-Credits check')
 
 
@@ -431,7 +449,7 @@ def radial():
     try:
         ui=UI(s);ui.layout('HALO')
         labels=settings_table(s);out['settings_labels']=labels
-        if labels!=['PLAYER PROFILE','CONTROLS','PERFORMANCE','SANDBOX']:raise AssertionError('Settings has wrong entries or duplicate Credits')
+        if labels!=(['QUALITY','PLAYER PROFILE','CONTROLS','PERFORMANCE','SANDBOX'] if ui.quality_menu else ['PLAYER PROFILE','CONTROLS','PERFORMANCE','SANDBOX']):raise AssertionError('Settings has wrong entries or duplicate Credits')
         ui.settings_page(3)
         if not u8(s,s.sym['profile']+PROFILE_SANDBOX):ui.tap('RIGHT')
         ui.settings_back()

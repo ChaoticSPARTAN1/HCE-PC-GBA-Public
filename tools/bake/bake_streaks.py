@@ -165,6 +165,12 @@ def read_type(name, stem, trigger_index):
             out[key] = est[key]
     if 'note' in est:
         out['note'] = est['note']
+    if name=='needle' and src.get('contrail',{}).get('bitmap_tint'):
+        # The original additive contrail supplies the glow hue. Do not replace
+        # it with an authored RGB head or pass alpha through as a color.
+        out['head']=tuple(src['contrail']['bitmap_tint'])
+        out['note']='Needle head uses the original additive contrail bitmap hue; source state alpha remains opacity.'
+        out['source_color_revision']='owned-needle-contrail-rgb-v1'
     if out['head'] is None:
         out['head'] = out['tail'][0] if out['tail'] else (255, 255, 255)
     if out['tail'] is None:
@@ -241,6 +247,7 @@ def main():
         data['streaks'][name] = dict(col=col, head=list(s['head']), tail=[list(c) for c in s['tail']], length=s['length'], width=s['width'],
                                      additive=bool(s['additive']), lifetime=s.get('lifetime'), estimated=s['estimated'], note=s.get('note'),
                                      source=s['source'])
+        if name=='needle':data['streaks'][name]['source_color_revision']=s['source_color_revision']
     out_path('sprites/streaks.json').write_text(json.dumps(data, indent=2) + '\n')
     cols = pixel.opaque_colours(q)
     print('streaks.png %dx%d, %d colours' % (q.width, q.height, len(cols)))

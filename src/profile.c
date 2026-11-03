@@ -2,7 +2,9 @@
 // colour ramps written into the world palette's player slots (16..31).
 #include "engine.h"
 
+#ifndef SRAM
 #define SRAM ((volatile u8 *)0x0E000000)
+#endif
 // Emulators and flash carts detect the save type from this string.
 __attribute__((used)) const char save_type_tag[] = "SRAM_V113";
 
@@ -15,7 +17,49 @@ const u8 armor_rgb[ARMOR_COLOURS][3] = {
     {40, 150, 40}, {240, 120, 190}, {120, 40, 170}, {60, 200, 220}, {50, 90, 160}, {240, 120, 30},
     {20, 130, 120}, {120, 150, 100}, {110, 70, 40}, {200, 170, 120}, {120, 20, 40}, {240, 140, 120} };
 
-PlayerProfile profile = { 2, "PLAYER", MOTION_OFF, 5, 0, ASSIST_HIGH, 1, 1, 1, 0, LAYOUT_HALO, 1, LADDERS_LIFT, 1, 0, 1, 1, 0 };
+// New profiles start at the balanced presentation preset. Existing saves retain
+// every earlier setting; absent appended options retain the former full FX.
+PlayerProfile profile = {
+    .armor=2, .name="PLAYER", .motion_mode=MOTION_OFF, .motion_sens=5,
+    .aim_assist=ASSIST_HIGH, .aim_slowdown=1, .auto_pitch=1, .rumble=1,
+    .layout=LAYOUT_HALO, .suicide_penalty=1, .ladders=LADDERS_LIFT, .pistol_auto=1,
+    .vehicle_detail=VEH_DETAIL_SUPER_LOW, .ground_detail=1, .view_scale=2,
+    .effects_quality=PRESENT_NEAR, .decal_quality=PRESENT_NEAR
+};
+
+const char *const quality_names[QUALITY_PRESETS + 1] = {
+    "SUPER LOW", "LOW", "MEDIUM", "HIGH", "EPIC", "CINEMATIC", "CUSTOM"
+};
+
+// Vehicle detail, render resolution, source surface detail, cosmetic effects,
+// decals. These bytes only influence presentation; none changes AI, damage,
+// projectile/weapon cadence, audio, input or link simulation.
+static const u8 quality_values[QUALITY_PRESETS][5] = {
+    { VEH_DETAIL_SUPER_LOW, 2, 0, PRESENT_OFF,  PRESENT_OFF  },
+    { VEH_DETAIL_SUPER_LOW, 2, 0, PRESENT_NEAR, PRESENT_OFF  },
+    { VEH_DETAIL_SUPER_LOW, 2, 1, PRESENT_NEAR, PRESENT_NEAR },
+    { VEH_DETAIL_MEDIUM,    1, 1, PRESENT_FULL, PRESENT_NEAR },
+    { VEH_DETAIL_HIGH,      1, 1, PRESENT_FULL, PRESENT_FULL },
+    { VEH_DETAIL_CINEMATIC, 0, 1, PRESENT_FULL, PRESENT_FULL }
+};
+
+int profile_quality_current(void) {
+    for (int i=0; i<QUALITY_PRESETS; i++) {
+        const u8 *q=quality_values[i];
+        if (profile.vehicle_detail==q[0] && profile.view_scale==q[1] &&
+            profile.ground_detail==q[2] && profile.effects_quality==q[3] &&
+            profile.decal_quality==q[4]) return i;
+    }
+    return QUALITY_CUSTOM;
+}
+
+int profile_quality_apply(int quality) {
+    if ((unsigned)quality >= QUALITY_PRESETS) return 0;
+    const u8 *q=quality_values[quality];
+    profile.vehicle_detail=q[0]; profile.view_scale=q[1]; profile.ground_detail=q[2];
+    profile.effects_quality=q[3]; profile.decal_quality=q[4];
+    return 1;
+}
 
 // SRAM layout v2 lives at 0x1000: the tilt sensor's registers alias SRAM
 // offsets 0x0000..0x0500 on plain SRAM carts, so nothing is stored there.
@@ -50,10 +94,15 @@ void profile_load(void) {
         profile.suicide_penalty = SRAM[P2 + 26] != 2;    // stored 1 on / 2 off; older saves (0, 0xFF): on, the CE default
         profile.ladders = SRAM[P2 + 27] == 2 ? LADDERS_CLASSIC : LADDERS_LIFT;   // stored 1 lift / 2 classic; older saves: lift
         profile.pistol_auto = SRAM[P2 + 28] != 1;     // 1 semi, 2 auto; older saves retain tag default AUTO
-        profile.vehicle_detail = SRAM[P2 + 29] >= 1 && SRAM[P2 + 29] <= 4 ? SRAM[P2 + 29] - 1 : 0;
+        profile.vehicle_detail = SRAM[P2 + 29] >= 1 && SRAM[P2 + 29] <= VEH_DETAIL_LEVELS ? SRAM[P2 + 29] - 1 : 0;
         profile.ground_detail = SRAM[P2 + 30] != 2;
         profile.view_scale = clampu(SRAM[P2 + 31], 1, 3, 2) - 1;
         profile.sandbox_radial = SRAM[P2 + 32] == 1;    // old blank saves stay OFF; no layout/version migration needed
+        // Extension marker distinguishes OFF (0) from older blank SRAM. The
+        // existing offsets, magic, name, controls and gameplay defaults stay put.
+        int quality_saved = SRAM[P2 + 33] == 'Q' && SRAM[P2 + 34] == 1;
+        profile.effects_quality = quality_saved ? clampu(SRAM[P2 + 35], 0, PRESENT_LEVELS-1, PRESENT_FULL) : PRESENT_FULL;
+        profile.decal_quality = quality_saved ? clampu(SRAM[P2 + 36], 0, PRESENT_LEVELS-1, PRESENT_FULL) : PRESENT_FULL;
         return;
     }
     // v1 (offset 0): migrate once, then clear its magic so the tilt alias range stays unused.
@@ -83,6 +132,9 @@ void profile_save(void) {
     SRAM[P2 + 30] = profile.ground_detail ? 1 : 2;
     SRAM[P2 + 31] = profile.view_scale + 1;
     SRAM[P2 + 32] = profile.sandbox_radial ? 1 : 2;
+    SRAM[P2 + 35] = profile.effects_quality;
+    SRAM[P2 + 36] = profile.decal_quality;
+    SRAM[P2 + 34] = 1; SRAM[P2 + 33] = 'Q';
 }
 
 static u16 bgr(s32 r, s32 g, s32 b) {
