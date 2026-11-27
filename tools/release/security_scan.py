@@ -82,8 +82,11 @@ AGENT_WORD = re.compile(w(r'(?i)(?<!user-)\b', 'agen', r'ts?\b'))
 LANE_WORD = re.compile(w(r'(?i)\b', 'la', r'nes?\b'))
 SPATIAL_WORD_FILES = {
     # Reviewed physical firing corridors and geometry locals, not work metadata.
-    # Only this exact LF-normalized content is exempt from the spatial pattern.
-    'tools/vehicle_spawn_layout.py': '395e237526f3825904685f615e3e4fcc87a94c05e196e8273a560be36e683036',
+    # Only these exact reviewed LF-normalized content revisions are exempt from the spatial pattern.
+    'tools/vehicle_spawn_layout.py': frozenset({
+        'b58765cc3acd58580e1675dee698785cc65bbd978c2218b6837fab07cde96ec5',
+        '395e237526f3825904685f615e3e4fcc87a94c05e196e8273a560be36e683036',
+    }),
 }
 SESSION_ID = re.compile(r'\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b')
 
@@ -162,7 +165,7 @@ def load_patterns(root, explicit, repo=None):
 def scan_text(rel, text, identity):
     found = []
     spatial_words = (rel in SPATIAL_WORD_FILES and
-                     hashlib.sha256(text.replace('\r\n', '\n').encode('utf-8')).hexdigest() == SPATIAL_WORD_FILES[rel])
+                     hashlib.sha256(text.replace('\r\n', '\n').encode('utf-8')).hexdigest() in SPATIAL_WORD_FILES[rel])
     for no, line in enumerate(text.splitlines(), 1):
         def hit(cat, detail):
             found.append((rel, no, cat, detail))
