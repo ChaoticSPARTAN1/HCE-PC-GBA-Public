@@ -24,7 +24,8 @@ PlayerProfile profile = {
     .aim_assist=ASSIST_HIGH, .aim_slowdown=1, .auto_pitch=1, .rumble=1,
     .layout=LAYOUT_HALO, .suicide_penalty=1, .ladders=LADDERS_LIFT, .pistol_auto=1,
     .vehicle_detail=VEH_DETAIL_SUPER_LOW, .ground_detail=1, .view_scale=2,
-    .effects_quality=PRESENT_NEAR, .decal_quality=PRESENT_NEAR
+    .effects_quality=PRESENT_NEAR, .decal_quality=PRESENT_NEAR,
+    .gyro_console=CONSOLE_GBA
 };
 
 const char *const quality_names[QUALITY_PRESETS + 1] = {
@@ -103,6 +104,7 @@ void profile_load(void) {
         int quality_saved = SRAM[P2 + 33] == 'Q' && SRAM[P2 + 34] == 1;
         profile.effects_quality = quality_saved ? clampu(SRAM[P2 + 35], 0, PRESENT_LEVELS-1, PRESENT_FULL) : PRESENT_FULL;
         profile.decal_quality = quality_saved ? clampu(SRAM[P2 + 36], 0, PRESENT_LEVELS-1, PRESENT_FULL) : PRESENT_FULL;
+        profile.gyro_console = SRAM[P2 + 37] == 2 ? CONSOLE_GBA_SP : CONSOLE_GBA;   // 1 GBA top / 2 GBA SP bottom; older saves default to GBA
         return;
     }
     // v1 (offset 0): migrate once, then clear its magic so the tilt alias range stays unused.
@@ -135,6 +137,7 @@ void profile_save(void) {
     SRAM[P2 + 35] = profile.effects_quality;
     SRAM[P2 + 36] = profile.decal_quality;
     SRAM[P2 + 34] = 1; SRAM[P2 + 33] = 'Q';
+    SRAM[P2 + 37] = profile.gyro_console == CONSOLE_GBA_SP ? 2 : 1;
 }
 
 static u16 bgr(s32 r, s32 g, s32 b) {

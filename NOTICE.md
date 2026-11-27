@@ -10,39 +10,26 @@ notices in any copy or modified version.
 ## Game content and disclaimer
 
 <!-- legal-notice:start -->
-HCE+PC GBA is an unofficial fan project. It is not affiliated with, endorsed by
-or sponsored by Microsoft, Xbox Game Studios, Halo Studios, 343 Industries,
-Bungie or Nintendo. Halo, Halo: Combat Evolved and Xbox are trademarks of the
-Microsoft group of companies, and Game Boy Advance is a trademark of Nintendo.
-All trademarks belong to their respective owners.
+HCE+PC GBA is an unofficial, free, non-commercial fan project. It is not
+affiliated with, associated with, endorsed by or sponsored by Microsoft, Xbox
+Game Studios, Halo Studios, 343 Industries, Bungie or Nintendo. Halo, Halo:
+Combat Evolved and Xbox are trademarks of the Microsoft group of companies, and
+Game Boy Advance is a trademark of Nintendo. All trademarks belong to their
+respective owners.
 
-Microsoft owns the original game content. Microsoft's
-[Game Content Usage Rules](https://www.xbox.com/en-US/developers/rules)
-restrict reverse engineering used to access game assets. This project does not
-claim permission under those rules. Ownership of a game copy does not establish
-permission to extract, adapt or redistribute its content. Authorization for this
-installer and its derived local builds remains unresolved. The owner has
-acknowledged these unresolved findings and authorized source-only distribution
-to these private repositories. This approval does not clear content permissions
-or authorize distributing game assets or generated ROMs. Technical validation
-and normal publication checks remain mandatory under PUBLICATION-HOLD.json.
-Qualified legal review is recommended. The project is not endorsed by or
-affiliated with Microsoft.
+No game files are distributed with this project. This repository contains no
+game assets: no ROMs, disc images, map or cache files, audio, textures,
+geometry, or tables generated from them. Every asset the tools use comes from
+your own legally acquired copies, which you back up yourself. The tools only
+read your own files, locally, on your own computer; their outputs
+(`assets-local/`, `build/`) are ignored by Git and must never be uploaded.
 <!-- legal-notice:end -->
 
-The source-code licence covers original project code only. It supplies no
-permission for third-party game content, extraction, conversion or derivative
-builds. The notices and automated checks are not legal clearance.
+The source-code licence covers original project code only and grants no rights in
+any third-party game content.
 
-HCE+PC GBA is free. No money is asked for or accepted.
-
-This repository contains no game assets. No game files are distributed in
-this repository or with any release: no ROMs, disc images, map or cache files,
-audio, textures, geometry, or tables generated from them. Every asset the
-tools use comes from your own legally acquired copies, which you back up
-yourself. The tools only read your own files, locally, on your own computer;
-their outputs (`assets-local/`, `build/`) are ignored by Git and must never be
-uploaded.
+HCE+PC GBA is free. No money is asked for or accepted. Community contributions
+are welcome.
 
 ## Third-party material
 

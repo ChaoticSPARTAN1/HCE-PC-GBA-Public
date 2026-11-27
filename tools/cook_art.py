@@ -15,6 +15,8 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 import gba_lz
+import melee_contract
+import melee_obj
 import reload_contract
 import reload_obj
 from sprite_rows import RowDictionary
@@ -1178,7 +1180,13 @@ def main():
     # non-empty cells, and only the shown frame is resident (hud.c swaps it), so
     # nothing is dropped: the budget is the largest single frame (VM_MAX_CELLS).
     max_cells = max_tiles = 0
-    melee_meta = json.loads((BAKED / 'weapons/melee.json').read_text())['weapons']
+    melee_contract_data = melee_contract.load(BAKED)
+    melee_meta = melee_contract_data['weapons']
+    MELEE_FIRST = 3
+    MELEE_FRAMES = melee_contract.MELEE_FRAMES
+    AR_FLASH_FIRST = MELEE_FIRST + MELEE_FRAMES
+    RELOAD_FIRST = AR_FLASH_FIRST + 4
+    ANIM_FRAMES = RELOAD_FIRST + 16
     reload_meta = json.loads((BAKED / 'weapons/reload.json').read_text())
     reload_phases = ('enter','loop','exit_empty','exit_full')
     if (reload_meta.get('schema') != 'hce-gba-fp-reload-v1' or not reload_meta.get('armor_mask_exact') or
@@ -1212,8 +1220,8 @@ def main():
                     raise ValueError('Invalid source effect framing: %s%s' % (name, suffix))
                 frames[frame] = Image.alpha_composite(layer, frames[frame])
         meta = melee_meta[name]
-        melee_timings += [int(meta['clip_ticks'])] + [int(n) for n in meta['frames_used']]
-        for i in range(4):
+        melee_timings += [int(meta['clip_ticks'])] + [int(n) for n in meta['display_ticks']]
+        for i in range(MELEE_FRAMES):
             im = find('weapons/%s_melee_%d.png' % (name, i))
             if im is None or im.size != (240, 160):
                 raise ValueError('Missing source melee frame: %s %d' % (name, i))
@@ -1221,18 +1229,20 @@ def main():
         report['weapon_' + name] = find('weapons/%s.png' % name) is not None
         # Source AR radial emitters sit behind the recoil pose. Unused slots
         # on other weapons alias the fire frame without adding pixel data.
+        ar_flash_frames = []
         for variant in range(4):
             if name == 'assault_rifle':
                 layer = find('weapons/assault_rifle_flash_star_%d.png' % variant)
                 recoil = find('weapons/assault_rifle_fire.png')
                 if layer is None or layer.size != (240,160):
                     raise ValueError('Missing source AR flash variant %d' % variant)
-                frames.append(Image.alpha_composite(layer,recoil))
+                ar_flash_frames.append(Image.alpha_composite(layer,recoil))
             else:
-                frames.append(frames[1])
-        # Keep the previous palette histogram exactly: new reload poses map
-        # into that existing bank instead of recoloring corrected idle/fire art.
-        palette_frames = list(frames)
+                ar_flash_frames.append(frames[1])
+        frames.extend(ar_flash_frames)
+        # Keep the ordinary-pose palette histogram focused on idle/fire/charge/flash:
+        # melee and magazine-reload poses map into that bank without recoloring idle/fire art.
+        palette_frames = list(frames[:3]) + list(ar_flash_frames)
         for row in reload_meta['phases']:
             for file in row['files']:
                 palette_frames.append(find('weapons/'+file) if name == 'shotgun' else frames[0])
@@ -1245,12 +1255,12 @@ def main():
                 if image is None or image.size != (240,160):
                     raise ValueError('Missing source reload frame: '+str(file))
                 frames.append(image)
-        if len(frames) != 27:raise ValueError('Reload frame layout changed: '+name)
+        if len(frames) != ANIM_FRAMES:raise ValueError('Animation frame layout changed: '+name)
         phase_timing = ([v for row in reload_source['phases'] for v in [int(row['ticks'])]+[int(x) for x in row['frames']]]
                         if reload_source['supported'] else [0] * 18)
         reload_timing.extend(phase_timing)
-        weapon_reload_offsets = [0xFFFFFFFF] * 27
-        weapon_reload_words = [0] * 27
+        weapon_reload_offsets = [0xFFFFFFFF] * ANIM_FRAMES
+        weapon_reload_words = [0] * ANIM_FRAMES
         # Heat / battery / charge meter (optional bake): weapons/<name>_meter.png,
         # red channel = band 1..4 aligned to the viewmodel. Those pixels take
         # bank entries 12..15 (hud.c recolours them live); the gun keeps 1..11.
@@ -1304,9 +1314,9 @@ def main():
                 fr_first.append(fr_first[0]); fr_count.append(fr_count[0])
                 report['flamethrower_idle_fire_cells_shared'] = True
                 continue
-            if 7 <= fi < 11 and name != 'assault_rifle':
+            if AR_FLASH_FIRST <= fi < RELOAD_FIRST and name != 'assault_rifle':
                 fr_first.append(fr_first[1]); fr_count.append(fr_count[1]); continue
-            if 11 <= fi < len(frames) and name != 'shotgun' and not reload_source['supported']:
+            if RELOAD_FIRST <= fi < len(frames) and name != 'shotgun' and not reload_source['supported']:
                 fr_first.append(fr_first[0]); fr_count.append(fr_count[0]); continue
             if fi == 2 and name != 'plasma_pistol':
                 # Only this weapon has a charged pose. Other weapons never
@@ -1316,17 +1326,24 @@ def main():
                 continue
             mpad = meters[fi] if fi < len(meters) else None
             pad = Image.new('RGBA', (256, 160), (0, 0, 0, 0)); pad.paste(f, (16, 0))   # x0 may be -16
-            cells = viewmodel_cells(pad)
-            if 11 <= fi < len(frames):
-                reload_blocks={}
-                def reload_block(cell):
-                    if cell not in reload_blocks:
-                        x0,y0,cw,ch,_,_=cell
-                        reload_blocks[cell]=tuple(tiles_4bpp(pad,bank,x0+16,y0,cw,ch,mpad,team_keys=True))
-                    return reload_blocks[cell]
-                compacted=reload_obj.compact(cells,reload_block)
-                if compacted is None:raise ValueError('Source reload pose exceeds fixed OBJ tile/OAM budget: '+name+' '+str(fi))
-                cells=compacted
+            is_melee = MELEE_FIRST <= fi < AR_FLASH_FIRST
+            is_reload = RELOAD_FIRST <= fi < len(frames)
+            if is_melee or is_reload:
+                cells, est_tiles = melee_obj.pack_padded(pad, tile_limit=361, cell_limit=48)
+                if est_tiles > 361:
+                    cells = viewmodel_cells(pad)
+                    reload_blocks = {}
+                    def reload_block(cell):
+                        if cell not in reload_blocks:
+                            x0, y0, cw, ch, _, _ = cell
+                            reload_blocks[cell] = tuple(tiles_4bpp(pad, bank, x0 + 16, y0, cw, ch, mpad, team_keys=True))
+                        return reload_blocks[cell]
+                    compacted = reload_obj.compact(cells, reload_block)
+                    if compacted is None:
+                        raise ValueError('Source animation pose exceeds fixed OBJ tile/OAM budget: ' + name + ' ' + str(fi))
+                    cells = compacted
+            else:
+                cells = viewmodel_cells(pad)
             if fi >= len(frames):
                 state_first.append(len(cells_xy) // 6); state_count.append(len(cells))
             else:
@@ -1334,8 +1351,8 @@ def main():
             max_cells = max(max_cells, len(cells))
             frame_tiles = 0
             frame_blocks = {}
-            compressed_reload = 11 <= fi < len(frames)
-            frame_words = [] if compressed_reload else words
+            compressed_anim = is_melee or is_reload
+            frame_words = [] if compressed_anim else words
             for x0, y0, cw, ch, shape, size in cells:
                 tile_count = cw * ch // 64
                 block = tiles_4bpp(pad, bank, x0 + 16, y0, cw, ch, mpad, team_keys=True)
@@ -1346,17 +1363,18 @@ def main():
                     frame_tiles += tile_count
                 cells_xy += [x0, y0, shape, size, frame_blocks[identity], tile_count]
             max_tiles = max(max_tiles, frame_tiles)
-            if compressed_reload and frame_words:
+            if compressed_anim and frame_words:
                 raw = struct.pack('<%dI' % len(frame_words), *frame_words)
                 packed = gba_lz.compress(raw)
                 if gba_lz.decompress(packed) != raw:
-                    raise ValueError('Reload OBJ tile LZ round trip failed')
+                    raise ValueError('Animated OBJ tile LZ round trip failed')
                 if raw not in reload_streams:
                     reload_streams[raw] = len(reload_lz)
                     reload_lz.extend(packed)
                 weapon_reload_offsets[fi] = reload_streams[raw]
                 weapon_reload_words[fi] = len(frame_words)
-                reload_proof.append(dict(weapon=name,frame=fi,raw_bytes=len(raw),packed_bytes=len(packed),
+                reload_proof.append(dict(weapon=name,frame=fi,kind='melee' if is_melee else 'reload',
+                    raw_bytes=len(raw),packed_bytes=len(packed),
                     raw_sha256=hashlib.sha256(raw).hexdigest(),offset=reload_streams[raw],round_trip=True))
         while len(fr_first) < 3:              # no charge frame: show the fire frame
             fr_first.append(fr_first[1]); fr_count.append(fr_count[1])
@@ -1371,23 +1389,26 @@ def main():
         w.array('short', 'vm_%s_cells' % name, cells_xy or [0, 0])
         w.array('unsigned short', 'vm_%s_pal' % name, [0] + [bgr555(c) for c in bank] + [0] * (15 - len(bank)))
     w.array('unsigned short', 'vm_meter', [v for r in meter_info for v in r])   # [weapon][source, flags, empty, band 1..4 colours]
-    w.array('unsigned short', 'vm_frame_first', firsts)                   # [weapon][idle, fire, charge] first cell
+    w.array('unsigned short', 'vm_frame_first', firsts)                   # [weapon][idle, fire, charge, melee0..7, ar_flash0..3, reload0..15] first cell
     w.array('unsigned char', 'vm_frame_count', counts)
-    w.define('VM_ANIM_FRAMES', 27)
-    w.define('VM_RELOAD_FIRST', 11)
+    w.define('VM_ANIM_FRAMES', ANIM_FRAMES)
+    w.define('VM_MELEE_FIRST', MELEE_FIRST)
+    w.define('VM_MELEE_FRAMES', MELEE_FRAMES)
+    w.define('VM_AR_FLASH_FIRST', AR_FLASH_FIRST)
+    w.define('VM_RELOAD_FIRST', RELOAD_FIRST)
     w.define('VM_MAG_RELOAD_SAMPLES', 8)
     w.array('unsigned char', 'vm_reload_lz', reload_lz or [0], 48)
     w.array('unsigned int', 'vm_reload_offsets', reload_offsets, 9)
     w.array('unsigned short', 'vm_reload_words', reload_words, 9)
     w.array('unsigned char', 'vm_reload_timing', reload_timing, 9)
-    (OUT/'reload_compression.json').write_text(json.dumps(dict(schema='hce-gba-reload-obj-lz-v1',
-        only_reload_compressed=True,ordinary_pose_palette_inputs_unchanged=True,
+    (OUT/'reload_compression.json').write_text(json.dumps(dict(schema='hce-gba-reload-obj-lz-v2',
+        compressed_kinds=['melee', 'reload'],ordinary_pose_palette_inputs_unchanged=True,
         streams=len(reload_streams),packed_bytes=len(reload_lz),frames=reload_proof,
         maximum_expanded_bytes=max((p['raw_bytes'] for p in reload_proof),default=0)),indent=2)+'\n')
     for row in reload_meta['phases']:
         w.define('SHOTGUN_RELOAD_'+row['phase'].upper()+'_TICKS',int(row['ticks']))
     w.array('unsigned char','vm_shotgun_reload_frames',[int(frame) for row in reload_meta['phases'] for frame in row['frames']],4)
-    w.array('unsigned char', 'vm_melee_timing', melee_timings, 5)
+    w.array('unsigned char', 'vm_melee_timing', melee_timings, MELEE_FRAMES + 1)
     # Magazine-state frames (needler): [state][idle, fire] first cell / count, and rounds -> state.
     w.define('VM_STATE_WEAPON', state_weapon)
     w.define('VM_STATE_ROUNDS', len(state_map))

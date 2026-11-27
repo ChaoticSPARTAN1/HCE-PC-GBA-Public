@@ -7,15 +7,15 @@
 // shifts down for collision and rendering. Angles are 16-bit binary angles.
 #define Q8(x) ((s32)((x) * 256))
 extern const s16 sin_lut[1024];      // Q14, quarter-wave expanded to full circle
-static inline s32 fsin(u16 a) { return sin_lut[a >> 6]; }
-static inline s32 fcos(u16 a) { return sin_lut[(u16)(a + 16384) >> 6]; }
+static inline __attribute__((always_inline)) s32 fsin(u16 a) { return sin_lut[a >> 6]; }
+static inline __attribute__((always_inline)) s32 fcos(u16 a) { return sin_lut[(u16)(a + 16384) >> 6]; }
 u16 fatan2(s32 x, s32 z);            // yaw of direction (x,z): 0 = +z, 16384 = +x
 u32 isqrt(u32 v);
 // Reciprocal table 2^24/n (n < 4096, EWRAM) for divide-free ratios in hot code.
 extern const u32 recip_tab[4096];
 // n/d in Q(sh) for 0 <= n <= d (d > 0), ~11 significant bits. 32-bit only:
 // n' <= d' keeps n' * 2^24/d' within 2^24.
-static inline u32 frac_q(u32 n, u32 d, int sh) {
+static inline __attribute__((always_inline)) u32 frac_q(u32 n, u32 d, int sh) {
     if (d >= 1u << 19) { d >>= 8; n >>= 8; }
     if (d >= 1u << 15) { d >>= 4; n >>= 4; }
     while (d >= 4096) { d >>= 1; n >>= 1; }
@@ -98,6 +98,7 @@ int col_floor(s32 x, s32 y, s32 z, s32 *out_y, s16 *out_ny);
 void col_slide(V3 *p, s32 radius, s32 height, int *on_ground);
 int col_ray(const V3 *a, const V3 *b, V3 *hit, V3 *normal);   // returns 1 if wall hit, hit = point
 int col_los(const V3 *a, const V3 *b);                         // 1 if clear
+void collide_scratch_reset(void);                              // re-zero VRAM tri_seen after render/HUD pass
 
 // ---- sound
 void sound_init(void);
@@ -125,6 +126,7 @@ typedef struct { u8 bots; u8 difficulty; u8 score_limit; u8 time_limit_min; u8 l
 #define ARMOR_COLOURS 18
 // Player profile + control settings (profile.c, SRAM).
 enum { MOTION_OFF, MOTION_GYRO_TURN, MOTION_TILT_LOOK, MOTION_TILT_FULL, MOTION_MODES };
+enum { CONSOLE_GBA, CONSOLE_GBA_SP, CONSOLE_SLOTS };
 enum { ASSIST_OFF, ASSIST_LOW, ASSIST_NORMAL, ASSIST_HIGH, ASSIST_MAX, ASSIST_LEVELS };
 
 // Local presentation only: never included in match rules or lockstep commands.
@@ -148,6 +150,7 @@ typedef struct {
     u8 view_scale;                      // quality / balanced / performance world resolution
     u8 sandbox_radial;                  // solo-only testing: radial pause wedge cycles weapon with source starting ammo
     u8 effects_quality, decal_quality;  // PRESENT_*; decorative render submission only, not simulation
+    u8 gyro_console;                    // CONSOLE_GBA (top slot) / CONSOLE_GBA_SP (bottom slot, 180 deg)
 } PlayerProfile;
 enum { LADDERS_LIFT, LADDERS_CLASSIC };
 enum { LAYOUT_HALO, LAYOUT_CLASSIC, LAYOUTS };

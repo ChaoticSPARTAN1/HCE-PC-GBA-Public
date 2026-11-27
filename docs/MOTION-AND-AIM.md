@@ -50,6 +50,7 @@ Detection:
 | Setting | Values | Default | Where it acts |
 |---|---|---|---|
 | Motion aim | OFF / GYRO TURN / TILT LOOK (up-down) / TILT FULL (turn + up-down) | OFF | local input shaping |
+| Console slot | GBA (TOP) / GBA SP (BTM) | GBA (TOP) | local hardware sensor axis orientation stub (180° flip for bottom-loading GBA SP) |
 | Motion sensitivity | 1–10 | 5 | local |
 | Invert look | ON / OFF | OFF | local |
 | Aim assist | OFF / LOW / NORMAL / HIGH / MAX | HIGH | sim (cone, magnetism, homing) + local (slowdown, tracking) |
@@ -226,7 +227,8 @@ this time (11.5 FPS, 319 tris average): route noise, as before.
 ## Gaps
 
 - **No hardware test.** EverDrive GBA Pro IMU handler, original tilt/gyro
-  carts: detection, gyro framing, axis signs and gains are unverified.
+  carts: detection, gyro framing, axis signs (including the GBA top-slot vs
+  GBA SP 180° bottom-slot orientation stub) and gains are unverified.
 - Rumble-only carts are not detected (rumble is tied to the gyro's port).
 - The tilt Y → pitch direction (window metaphor) and the gyro sign are
   guesses; INVERT LOOK covers pitch, there is no turn invert.

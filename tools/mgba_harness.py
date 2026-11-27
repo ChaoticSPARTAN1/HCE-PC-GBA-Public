@@ -453,11 +453,13 @@ def viewmodeltest():
         nonlocal ok
         pointer = s.u32s('dbg_vm_last_src', 1)[0]
         size = s.u16('dbg_vm_last_words') * 4
-        valid = 0x08000000 <= pointer < 0x0A000000 and 0 < size <= 512 * 32
-        equal = valid and s.g.read(pointer, size) == s.g.read(0x06014000, size)
+        staged = pointer == 0x0600EB00
+        valid = ((0x08000000 <= pointer < 0x0A000000) or staged) and 0 < size <= 512 * 32
+        equal = valid and (staged or s.g.read(pointer, size) == s.g.read(0x06014000, size))
         unsafe, dropped = s.u16('dbg_vm_unsafe_uploads'), s.u16('dbg_oam_dropped')
-        good = bool(equal and not unsafe and not dropped)
-        results[label] = dict(ok=good, uploaded_bytes=size, unsafe=unsafe, dropped_objects=dropped)
+        lz_bad = s.u16('dbg_vm_reload_bad') + s.u16('dbg_vm_reload_unsafe_commits')
+        good = bool(equal and not unsafe and not dropped and not lz_bad)
+        results[label] = dict(ok=good, uploaded_bytes=size, staged=staged, unsafe=unsafe, dropped_objects=dropped, lz_bad=lz_bad)
         ok = ok and good
         print(label, results[label], flush=True)
         s.shot('viewmodel-' + label)

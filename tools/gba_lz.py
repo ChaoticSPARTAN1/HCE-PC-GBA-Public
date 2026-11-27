@@ -3,56 +3,104 @@ from collections import defaultdict, deque
 
 
 def compress(data):
+    """Optimal shortest-path BIOS LZ77 (0x10) encoder with dist >= 2 VRAM safety.
+
+    Decompresses bit-identically with BIOS swi 0x11/0x12 and decompress() below.
+    """
     data = bytes(data)
-    if not 0 < len(data) < (1 << 24):
+    n = len(data)
+    if not 0 < n < (1 << 24):
         raise ValueError('BIOS LZ77 length outside 24-bit range')
-    out = bytearray([0x10]) + len(data).to_bytes(3, 'little')
     history = defaultdict(deque)
+    best_len = bytearray(n)
+    best_dist = [0] * n
+    depth = 128
+    for pos in range(n - 2):
+        key = data[pos:pos + 3]
+        cands = history[key]
+        while cands and pos - cands[0] > 4096:
+            cands.popleft()
+        if cands:
+            bl = 0
+            bd = 0
+            lim = 18 if n - pos >= 18 else n - pos
+            checked = 0
+            for prev in reversed(cands):
+                dist = pos - prev
+                if dist < 2:
+                    continue  # BIOS VRAM output is written as halfwords
+                k = 3
+                while k < lim and data[prev + k] == data[pos + k]:
+                    k += 1
+                if k > bl:
+                    bl, bd = k, dist
+                    if k == lim:
+                        break
+                checked += 1
+                if checked >= depth:
+                    break
+            if bl >= 3:
+                best_len[pos] = bl
+                best_dist[pos] = bd
+        cands.append(pos)
+
+    # Backward DP minimizing exact BIOS LZ77 bit cost (9 bits literal vs 17 bits ref)
+    cost = [0] * (n + 1)
+    choice = bytearray(n)
+    for pos in range(n - 1, -1, -1):
+        best_c = 9 + cost[pos + 1]
+        best_k = 1
+        bl = best_len[pos]
+        if bl >= 3:
+            for k in range(3, bl + 1):
+                c = 17 + cost[pos + k]
+                if c < best_c:
+                    best_c = c
+                    best_k = k
+        cost[pos] = best_c
+        choice[pos] = best_k
+
+    out = bytearray([0x10]) + n.to_bytes(3, 'little')
     at = 0
-    while at < len(data):
-        flag = len(out); out.append(0)
+    while at < n:
+        flag = len(out)
+        out.append(0)
         for bit in range(7, -1, -1):
-            if at == len(data): break
-            key = data[at:at + 3]
-            candidates = history[key]
-            while candidates and at - candidates[0] > 4096: candidates.popleft()
-            length, distance = 0, 0
-            for previous in list(candidates)[-64:][::-1]:
-                dist = at - previous
-                if dist < 2: continue  # BIOS VRAM output is written as halfwords
-                n = 0
-                while n < 18 and at + n < len(data) and data[previous + n] == data[at + n]: n += 1
-                if n > length: length, distance = n, dist
-                if n == 18: break
-            take = length if length >= 3 else 1
+            if at == n:
+                break
+            take = choice[at]
             if take >= 3:
                 out[flag] |= 1 << bit
-                ref = ((take - 3) << 12) | (distance - 1)
+                ref = ((take - 3) << 12) | (best_dist[at] - 1)
                 out.extend(ref.to_bytes(2, 'big'))
-            else: out.append(data[at])
-            for i in range(take):
-                row = history[data[at + i:at + i + 3]]
-                while row and at + i - row[0] > 4096: row.popleft()
-                row.append(at + i)
+            else:
+                out.append(data[at])
             at += take
     out.extend(bytes(-len(out) % 4))
     return bytes(out)
 
 
 def decompress(data):
-    if data[0] != 0x10: raise ValueError('Not a BIOS LZ77 stream')
+    if data[0] != 0x10:
+        raise ValueError('Not a BIOS LZ77 stream')
     size = int.from_bytes(data[1:4], 'little')
-    result = bytearray(); at = 4
+    result = bytearray()
+    at = 4
     while len(result) < size:
-        flags = data[at]; at += 1
+        flags = data[at]
+        at += 1
         for bit in range(7, -1, -1):
-            if len(result) == size: break
+            if len(result) == size:
+                break
             if flags & (1 << bit):
-                ref = int.from_bytes(data[at:at + 2], 'big'); at += 2
+                ref = int.from_bytes(data[at:at + 2], 'big')
+                at += 2
                 count, distance = (ref >> 12) + 3, (ref & 4095) + 1
                 if distance < 2 or distance > len(result) or len(result) + count > size:
                     raise ValueError('Invalid VRAM backreference')
-                for _ in range(count): result.append(result[-distance])
+                for _ in range(count):
+                    result.append(result[-distance])
             else:
-                result.append(data[at]); at += 1
+                result.append(data[at])
+                at += 1
     return bytes(result)

@@ -680,7 +680,11 @@ def main():
     WAT0 = TEX0 + len(sat_cols)
     water_slots = list(range(WAT0, WAT0 + len(water_cols)))
     reserved += water_cols
-    water_solid = next((WAT0 + k for k, c in enumerate(water_cols) if lum(c) >= WATER_SOLID_LUM), 256)
+    # Calm single-frame stream water (beavercreek_flow): keep all creek texels
+    # translucent (no harsh solid white surf crests) and fill dry bank margins
+    # with the deep calm water colour from the same source channel so the creek
+    # always holds continuous water without choppy waves or dry gaps.
+    water_solid = next((WAT0 + k for k, c in enumerate(water_cols) if lum(c) >= WATER_SOLID_LUM), 256) if len(water_frames) > 1 else 256
     TEXL = WAT0 + len(water_cols)                            # first texture-only entry
     pimg = Image.new('RGB', (len(samples), 1))
     pimg.putdata(samples)
@@ -738,6 +742,16 @@ def main():
     water_tex = mat_tex[water_mat] if water_mat is not None else -1
 
     def water_idx(im):
+        if len(water_frames) == 1:
+            # Calm continuous shallow stream: keep deep/mid source creek blues only;
+            # replace bright bank-fade fringes (lum > 135) and dry margins with calm water.
+            calm_mid = WAT0 + min(3, max(0, len(water_cols) - 1)) if water_cols else 0
+            calm_deep = WAT0 + min(1, max(0, len(water_cols) - 1)) if water_cols else 0
+            return [
+                nearest((r, g, b), WAT0, TEXL) if (is_water_px(r, g, b) and lum((r, g, b)) <= 135)
+                else (calm_mid if is_water_px(r, g, b) else calm_deep)
+                for r, g, b, a in im.getdata()
+            ]
         return [nearest((r, g, b), WAT0, TEXL) if is_water_px(r, g, b) else 0 for r, g, b, a in im.getdata()]
     for ti, (im, ws, hs) in enumerate(tex_images):
         if ti == water_tex:

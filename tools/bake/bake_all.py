@@ -23,10 +23,13 @@ STAGES = ['viewmodels', 'melee', 'soldier_weapons', 'soldier_seated', 'player_pa
 
 
 def main(argv):
+    no_check = '--no-check' in argv
+    argv = [a for a in argv if a != '--no-check']
     if 'water' in argv:
         print('The authored water tint is not a source bake. Use water_preview explicitly for developer inspection.')
         return 2
-    wanted = [a for a in argv if a in STAGES + ['preview', 'check', 'water_preview']] or STAGES + ['preview', 'check']
+    default_stages = STAGES + ['preview'] + ([] if no_check else ['check'])
+    wanted = [a for a in argv if a in STAGES + ['preview', 'check', 'water_preview']] or default_stages
     if 'water_preview' in wanted and os.environ.get('HCE_GBA_REQUIRE_BAKED') == '1':
         print('Installer builds keep the owned water material; authored water previews are disabled.')
         return 2

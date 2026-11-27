@@ -153,15 +153,14 @@ EWRAM_BSS static s32 water_su, water_sv;          // UV scroll, Q16 texels
 // uses (page 1 rows 80-159, after the three 120x80 buffers; see sys.c buf_page/buf_row),
 // where byte stores are not allowed.
 typedef struct { u16 mi, ti; s16 bk; } DTri;
-// Exact opaque packed-row masks reuse mesh VRAM ONLY on frames with no mesh
-// vertices or triangles. Bit stores are words, tags are halfwords (never bytes).
-#define PACKED_MASK_SLOTS 12
-#define PACKED_MASK_BASE 0x0600EB00
-#define PACKED_MASK_TAG_ADDR (PACKED_MASK_BASE + PACKED_MASK_SLOTS*VIEW_MAX_H*4*4)
-#define PACKED_MASK_END (PACKED_MASK_TAG_ADDR + PACKED_MASK_SLOTS*VIEW_MAX_H*2)
-#define packed_mask_bits ((volatile u32 (*)[VIEW_MAX_H][4])PACKED_MASK_BASE)
-#define packed_mask_tags ((volatile u16 (*)[VIEW_MAX_H])PACKED_MASK_TAG_ADDR)
-_Static_assert(PACKED_MASK_END<=0x06013600, "Packed masks overlap triangle-run scratch");
+// Exact opaque packed-row masks dynamically bump-allocated in the unused VRAM gap
+// after submitted dtv[0..ndv-1] (and before dtri when ndt>0, else up to runs).
+// Stores only visible rows [y0, y1) per billboard (16 B/row): zero slot collisions
+// and active even on frames with near 3D vehicle meshes.
+#define PACKED_MASK_BASE 0x0600EB00u
+EWRAM_BSS static u16 pmask_off[MAXBB] ALIGN4;
+EWRAM_BSS static u8 pmask_y0[MAXBB], pmask_y1[MAXBB];
+static u32 pmask_cur, pmask_lim;
 
 #define dtv  ((TVert *)0x0600EB00)                   // MAXDV * 14 B = 14000
 #define dtri ((DTri *)0x060121B0)                    // MAXDT * 6 B = 5160, ends 0x060135D8 (runs: 0x06013600)
@@ -185,6 +184,16 @@ EWRAM_BSS static u8 mesh_rows_active;
 EWRAM_BSS static u32 mesh_packed_binned[2],mesh_packed_candidates[2];
 EWRAM_BSS static s16 mesh_frame_rect[4]; // conservative actual submitted screen footprint
 EWRAM_BSS static s16 mesh_frame_bucket;
+EWRAM_BSS static s32 mesh_frame_min_cz;
+typedef struct { s16 x0, x1, y0, y1, bk; u16 bb; } PackedBox;
+#define MAX_PBOX 24
+EWRAM_BSS static PackedBox mesh_pbox[MAX_PBOX];
+static int mesh_npbox;
+static s32 max_tri_zspan;
+static s32 uncov_y0, uncov_y1, uncov_x0, uncov_x1;
+static u16 band_cnt[6];
+typedef struct { s32 x, y, z, cs, sn, focal, pitch, vw, vh; u32 stamp; const s16 *verts; } CamFast;
+IWRAM_DATA static CamFast cf;
 // A conservative union of each contiguous submitted instance's triangle bounds.
 // Ambiguous near/guard triangles contribute the whole viewport, just as before.
 typedef struct { s16 x0,x1,y0,y1;u16 end; } MeshInstanceBounds;
@@ -250,7 +259,7 @@ void render_map_load(void) {
     }
 }
 
-static inline u32 recip(s32 z) {
+static inline __attribute__((always_inline)) u32 recip(s32 z) {
     return z < 4096 ? recip_tab[z] : recip_tab[z >> 4] >> 4;
 }
 
@@ -283,9 +292,11 @@ void render_begin(const Camera *c, u16 *target) {
         mats[WORLD_WATER_MAT].tex = &world_water_frames[f * 4096];
         water_su = water_sv = 0;
     } else {
-        water_su = (s32)(vblank_count * 3000); water_sv = (s32)(vblank_count * 1100);   // ~2.7 and 1 texels/s
+        // Calm creek flow: gentle downstream drift only (no sideways wave sweeping).
+        water_su = 0; water_sv = (s32)(vblank_count * 650);
     }
     if (++stamp == 0) { for (int i = 0; i < WORLD_VERTS; i++) tv[i].stamp = 0; stamp = 1; }
+    cf = (CamFast){ cam.x, cam.y, cam.z, cs, sn, focal, cam_pitch, VIEW_W, VIEW_H, stamp, r_verts };
 }
 
 int render_bb_room(void) { return MAXBB - nbb - WORLD_IMPOSTORS; }
@@ -298,51 +309,59 @@ void render_billboard(const Billboard *b) {
         if (cz + b->w < NEAR || cz - b->w > FAR) return;
         if (decal_first > nbb) decal_first = nbb;
         decal_end = nbb + 1;
-    } else if (cz < NEAR * 4 || cz > FAR) return;
+    } else {
+        if (cz < NEAR * 4 || cz > FAR) return;
+        s32 cx = (rx * cs - rz * sn) >> 14;
+        s32 hw = (b->bright & 4) ? (b->w > b->h ? b->w : b->h) : b->w;
+        s32 lim = (VIEW_W / 2 + 4) * cz + hw * focal;
+        s32 xf = cx * focal;
+        if (xf > lim || xf < -lim) return;
+    }
     bbs[nbb] = *b; bb_cz[nbb] = cz; nbb++;
 }
 
 // ---------------------------------------------------------------- transform
 IWRAM_CODE static void xform(TVert *t, int i) {
-    t->stamp = stamp;
-    const s16 *v = &world_verts[i * 3];
-    s32 rx = v[0] - cam.x, ry = v[1] - cam.y, rz = v[2] - cam.z;
-    s32 cx = (rx * cs - rz * sn) >> 14;
-    s32 cz = (rx * sn + rz * cs) >> 14;
-    t->cx = cx; t->cy = ry; t->cz = cz;
+    const CamFast *C = &cf;
+    t->stamp = (u16)C->stamp;
+    const s16 *v = &C->verts[i * 3];
+    s32 rx = v[0] - C->x, ry = v[1] - C->y, rz = v[2] - C->z;
+    s32 c = C->cs, s = C->sn, f = C->focal;
+    s32 cx = (rx * c - rz * s) >> 14;
+    s32 cz = (rx * s + rz * c) >> 14;
+    t->cx = (s16)cx; t->cy = (s16)ry; t->cz = (s16)cz;
     u32 code = 0;
-    // Height on screen relative to the view centre row: the pitch shear
-    // folds in here, so the screen and guard tests keep constant bounds.
-    s32 yf = ry * focal - cam_pitch * cz;
+    s32 xf = cx * f;
+    s32 yf = ry * f - C->pitch * cz;
+    s32 vw = C->vw, vh = C->vh;
     if (cz < NEAR) {
         code = C_NEAR;
-        // Outcodes for screen-side rejection still apply in camera space.
-        if (cx * focal < -(VIEW_W / 2) * cz) code |= C_SL;
-        if (cx * focal > (VIEW_W / 2) * cz) code |= C_SR;
-        if (yf > (VIEW_H / 2) * cz) code |= C_ST;
-        if (yf < -(VIEW_H / 2) * cz) code |= C_SB;
+        s32 hwx = (vw >> 1) * cz, hwy = (vh >> 1) * cz;
+        if (xf < -hwx) code |= C_SL;
+        if (xf > hwx) code |= C_SR;
+        if (yf > hwy) code |= C_ST;
+        if (yf < -hwy) code |= C_SB;
     } else {
-        s32 xf = cx * focal;
-        if (xf < -GX * cz) code |= C_GL;
-        if (xf > GX * cz) code |= C_GR;
-        if (yf > GY * cz) code |= C_GT;
-        if (yf < -GY * cz) code |= C_GB;
+        s32 gxz = GX * cz, gyz = GY * cz;
+        if (xf < -gxz) code |= C_GL;
+        if (xf > gxz) code |= C_GR;
+        if (yf > gyz) code |= C_GT;
+        if (yf < -gyz) code |= C_GB;
         if (!code) {
-            u32 r = recip(cz);
-            s32 sx = CENTER_X16 + (s32)(((long long)xf * 16 * r) >> 24);
-            s32 sy = CENTER_Y16 - (s32)(((long long)yf * 16 * r) >> 24);
-            t->sx = sx; t->sy = sy;
+            s32 r = (s32)recip(cz);
+            s32 sx = (vw << 3) + (s32)(((long long)xf * r) >> 20);
+            s32 sy = (vh << 3) - (s32)(((long long)yf * r) >> 20);
+            t->sx = (s16)sx; t->sy = (s16)sy;
             if (sx < 0) code |= C_SL;
-            if (sx > VIEW_W * 16) code |= C_SR;
+            if (sx > (vw << 4)) code |= C_SR;
             if (sy < 0) code |= C_ST;
-            if (sy > VIEW_H * 16) code |= C_SB;
+            if (sy > (vh << 4)) code |= C_SB;
         } else {
-            // Outside the guard band on an axis: off that side of the screen.
             if (code & C_GL) code |= C_SL; else if (code & C_GR) code |= C_SR;
             if (code & C_GT) code |= C_ST; else if (code & C_GB) code |= C_SB;
         }
     }
-    t->code = code;
+    t->code = (u16)code;
 }
 
 // ---------------------------------------------------------------- raster
@@ -372,7 +391,7 @@ static s32 refr_y0 = VIEW_MAX_H, refr_y1;   // rows holding refract bits this fr
 #define RUN_N(r)  (((r) >> 8) & 0xFF)
 #define RUN_RI(r) ((r) >> 16)
 
-static inline void cov_claim(s32 y, s32 x, s32 n) {
+static inline __attribute__((always_inline)) void cov_claim(s32 y, s32 x, s32 n) {
     u32 *cw = cov[y];
     for (s32 e = x + n; x < e; x++) cw[x >> 5] |= 1u << (x & 31);
 }
@@ -382,6 +401,29 @@ static inline void cov_claim(s32 y, s32 x, s32 n) {
 // through, crests (>= WORLD_WATER_SOLID) draw solid. Only drawn pixels are claimed.
 // g: u, v at pixel (0, ystart), du/dx, dv/dx, du/dy, dv/dy (Q16 texels).
 static void glow_fill(const u32 *sp, const u32 *se, s32 ystart, const s32 *g);
+__attribute__((noinline)) static void water_flat_fill(const u32 *sp, const u32 *se, s32 ystart, u16 *row0, u16 col) {
+    for (const u32 *p = sp; p < se; p++) {
+        u32 r = *p, y = ystart + RUN_RI(r);
+        s32 x = RUN_X(r), e = x + RUN_N(r);
+        u32 *cw = cov[y];
+        u16 *d = row0 + RUN_RI(r) * FB_STRIDE;
+        for (x += (x ^ y) & 1; x < e; x += 2) { d[x] = col; cw[x >> 5] |= 1u << (x & 31); }
+    }
+}
+__attribute__((noinline)) static void alpha_fill(const u32 *sp, const u32 *se, s32 ystart, u16 *row0, const s32 *g, const u8 *tex, const u16 *cm) {
+    for (const u32 *p = sp; p < se; p++) {
+        u32 r = *p, ri = RUN_RI(r);
+        s32 x = RUN_X(r), e = x + RUN_N(r);
+        u16 *d = row0 + ri * FB_STRIDE + x;
+        u32 *cw = cov[ystart + ri];
+        u32 u = g[0] + g[4] * ri + g[2] * x, v = g[1] + g[5] * ri + g[3] * x;
+        for (; x < e; x++, d++) {
+            u32 tx = tex[(((u32)(v) >> 10) & 0xFC0) | (((u32)(u) >> 16) & 63)];
+            if (tx) { *d = cm[tx]; cw[x >> 5] |= 1u << (x & 31); }
+            u += g[2]; v += g[3];
+        }
+    }
+}
 __attribute__((noinline)) static void water_fill(const u32 *sp, const u32 *se, s32 ystart, const s32 *g, const u8 *tex, const u16 *cm) {
     if (tex == glow_static) {                    // a teleporter field (M_GLOW): plain gradients, no water scroll
         s32 gg[6] = { g[0] - water_su, g[1] - water_sv, g[2], g[3], g[4], g[5] };
@@ -424,190 +466,49 @@ __attribute__((noinline)) static void glow_fill(const u32 *sp, const u32 *se, s3
     for (const u32 *p = sp; p < se && nglow_r < MAXGLOW_RUNS; p++) { glow_runs[nglow_r] = *p; glow_rt[nglow_r++] = t; }
 }
 
-IWRAM_CODE static void draw_tri(SV *a, SV *b, SV *c, const u16 *cm, const Mat *m) {
-    SV *tmp;
-    if (a->y > b->y) { tmp = a; a = b; b = tmp; }
-    if (b->y > c->y) { tmp = b; b = c; c = tmp; }
-    if (a->y > b->y) { tmp = a; a = b; b = tmp; }
-    s32 ystart = (a->y + 7) >> 4, yend = (c->y + 7) >> 4;
-    if (ystart < 0) ystart = 0;
-    if (yend > VIEW_H) yend = VIEW_H;
-    if (ystart < mesh_row_lo) ystart=mesh_row_lo;
-    if (yend > mesh_row_hi) yend=mesh_row_hi;
-    if (ystart >= yend) return;
-    s32 dx1 = b->x - a->x, dy1 = b->y - a->y, dx2 = c->x - a->x, dy2 = c->y - a->y;
-    s32 area = dx1 * dy2 - dx2 * dy1;
-    if (area == 0) return;
-    {   // Bounding box already fully owned by nearer surfaces (a third of the
-        // triangles reaching here): skip before any edge setup.
-        s32 x0 = a->x, x1 = a->x;
-        if (b->x < x0) x0 = b->x; else if (b->x > x1) x1 = b->x;
-        if (c->x < x0) x0 = c->x; else if (c->x > x1) x1 = c->x;
-        x0 = (x0 + 7) >> 4; x1 = (x1 + 7) >> 4;
-        if (x0 < 0) x0 = 0;
-        if (x1 > VIEW_W) x1 = VIEW_W;
-        if (x0 >= x1) return;
-        u32 mk[4]; s32 w0 = x0 >> 5, w1 = (x1 - 1) >> 5;
-        for (s32 w = w0; w <= w1; w++) {
-            s32 lo = w == w0 ? x0 & 31 : 0, hi = w == w1 ? ((x1 - 1) & 31) + 1 : 32;
-            mk[w] = (hi - lo == 32 ? ~0u : (1u << (hi - lo)) - 1) << lo;
-        }
-        s32 y = ystart;
-        for (; y < yend; y++) {
-            const u32 *cw = cov[y];
-            s32 w = w0;
-            while (w <= w1 && (cw[w] & mk[w]) == mk[w]) w++;
-            if (w <= w1) break;
-        }
-        if (y == yend) return;
-    }
-    // Edge slopes, Q16 pixels per row.
-    s32 slope_ac = dy2 ? (s32)(((long long)dx2 * recip(dy2)) >> 8) : 0;
-    s32 slope_ab = dy1 ? (s32)(((long long)dx1 * recip(dy1)) >> 8) : 0;
-    s32 dx3 = c->x - b->x, dy3 = c->y - b->y;
-    s32 slope_bc = dy3 ? (s32)(((long long)dx3 * recip(dy3)) >> 8) : 0;
-    s32 yc0 = ystart * 16 + 8;
-    s32 xa = (a->x << 12) + (s32)(((long long)(yc0 - a->y) * slope_ac) >> 4);
-    s32 ymid = (b->y + 7) >> 4, xb, slope_s;
-    if (ymid > ystart) { xb = (a->x << 12) + (s32)(((long long)(yc0 - a->y) * slope_ab) >> 4); slope_s = slope_ab; }
-    else { xb = (b->x << 12) + (s32)(((long long)(yc0 - b->y) * slope_bc) >> 4); slope_s = slope_bc; }
-    // xl/xr: left and right edges with their per-row steps.
-    s32 xl = xa, xr = xb, dl = slope_ac, dr = slope_s;
-    if (area < 0) { xl = xb; xr = xa; dl = slope_s; dr = slope_ac; }
-
-    // Each span is clipped against the coverage bitmap (nearer surfaces drawn
-    // earlier) into runs of still-empty pixels; opaque spans then claim their
-    // pixels. Runs pack x | n << 8 | row << 16 into one word.
-    u32 *sp = runs, *s = sp, *se = runs + MAXRUNS;
-    s32 npix = 0;
-    u32 last = ~0u;                       // packed end of the previous run, for merging
-    u32 claim = m->mode < M_WATER && m->mode != M_ALPHA;   // alpha and water claim pixel by pixel
-#define RUN(x0, x1) do { u32 k_ = ri | (x0); \
-        if (k_ == last) s[-1] += ((x1) - (x0)) << 8; else { *s++ = k_ | (((x1) - (x0)) << 8); } \
-        last = ri | (x1); npix += (x1) - (x0); } while (0)
-    for (s32 y = ystart; y < yend; y++, xl += dl, xr += dr) {
-        if (y == ymid) {
-            s32 x = (b->x << 12) + (s32)(((long long)(y * 16 + 8 - b->y) * slope_bc) >> 4);
-            if (area > 0) { xr = x; dr = slope_bc; } else { xl = x; dl = slope_bc; }
-        }
-        s32 xs = (xl + 0x7FFF) >> 16, xe = (xr + 0x7FFF) >> 16;
-        if (xs < 0) xs = 0;
-        if (xe > VIEW_W) xe = VIEW_W;
-        if (xs >= xe || s >= se) continue;
-        u32 *cw = cov[y];
-        u32 ri = (u32)(y - ystart) << 16;
-        s32 w = xs >> 5;
-        if (w == (xe - 1) >> 5) {                            // one word: the common case
-            u32 mk = (~0u << (xs & 31)) & (~0u >> (31 - ((xe - 1) & 31)));
-            u32 cv = cw[w], un = mk & ~cv;
-            if (claim) cw[w] = cv | mk;
-            if (un == mk) { RUN(xs, xe); continue; }
-            if (!un) continue;
-            for (s32 i = xs; i < xe && s < se;) {
-                if (!((un >> (i & 31)) & 1)) { i++; continue; }
-                s32 j = i + 1;
-                while (j < xe && ((un >> (j & 31)) & 1)) j++;
-                RUN(i, j); i = j;
-            }
-            continue;
-        }
-        for (s32 x = xs; x < xe && s < se;) {
-            s32 base = x & ~31, hi = xe < base + 32 ? xe : base + 32;
-            u32 mk = (~0u << (x & 31)) & (~0u >> (31 - ((hi - 1) & 31)));
-            u32 cv = cw[x >> 5], un = mk & ~cv;
-            if (claim) cw[x >> 5] = cv | mk;
-            if (un == mk) RUN(x, hi);                        // all empty: one run
-            else if (un) {                                   // partly covered: split
-                for (s32 i = x; i < hi && s < se;) {
-                    if (!((un >> (i & 31)) & 1)) { i++; continue; }
-                    s32 j = i + 1;
-                    while (j < hi && ((un >> (j & 31)) & 1)) j++;
-                    RUN(i, j); i = j;
-                }
-            }
-            x = hi;
-        }
-    }
-#undef RUN
-    if (!npix) return;
-    decal_run_y = ystart; decal_run_n = s - runs;
-    u16 *row0 = fb + ystart * FB_STRIDE;
-    n_pixels += npix;
-
-    const u8 *tex = m->tex;
-#define TEXEL(u, v) tex[(((u32)(v) >> 10) & 0xFC0) | (((u32)(u) >> 16) & 63)]
-    if (m->mode == M_WATER && !m->tex) {
-        // Flat translucent surface (teleporter field): an ordered 50% dither of the tint. Only
-        // the drawn pixels are claimed, so the bed behind shows in the rest.
-        u16 col = cm[m->flat];
-        for (u32 *p = sp; p < s; p++) {
-            u32 r = *p, y = ystart + RUN_RI(r);
-            s32 x = RUN_X(r), e = x + RUN_N(r);
-            u32 *cw = cov[y];
-            u16 *d = row0 + RUN_RI(r) * FB_STRIDE;
-            for (x += (x ^ y) & 1; x < e; x += 2) { d[x] = col; cw[x >> 5] |= 1u << (x & 31); }
-        }
-        return;
-    }
-    if (m->mode == M_FLAT || (npix <= TINY_PX && m->mode < M_WATER && !mesh_rows_active)) {
-        u32 col;
-        if (m->mode == M_FLAT) col = cm[m->flat];
-        else {
-            // One texel at the centroid stands in for a few-pixel triangle.
-            u32 tx = TEXEL((u32)(a->u + b->u + c->u) * 21846u >> 4, (u32)(a->v + b->v + c->v) * 21846u >> 4);
-            if (!tx) return;                               // alpha-tested hole
-            col = cm[tx];
-        }
-        col |= col << 16;
-        for (u32 *p = sp; p < s; p++) {
-            u32 r = *p;
-            u16 *d = row0 + RUN_RI(r) * FB_STRIDE + RUN_X(r), *e = d + RUN_N(r);
-            if (!claim) cov_claim(ystart + RUN_RI(r), RUN_X(r), RUN_N(r));
-            if ((u32)d & 2) *d++ = col;
-            while (d + 2 <= e) { *(u32 *)d = col; d += 2; }
-            if (d < e) *d = col;
-        }
-        return;
-    }
-
-    // 1/area from the reciprocal table (no divide call): |area| = ar << sh, ar < 4096.
+typedef struct { const SV *a, *b, *c; s32 dx1, dy1, dx2, dy2, area, ystart, yc0; } TriTex;
+// Textured / ground / water / alpha span filler: separate register frame so
+// neither draw_tri's edge walker nor the 4px unrolled M_TEX asm loop spills.
+IWRAM_CODE __attribute__((noinline, optimize("O2")))
+static void draw_tri_tex(const TriTex *tt, const u32 *sp, const u32 *s, u16 *row0, const u16 *cm, const Mat *m) {
+    const SV *a = tt->a, *b = tt->b, *c = tt->c;
+    s32 dx1 = tt->dx1, dy1 = tt->dy1, dx2 = tt->dx2, dy2 = tt->dy2, area = tt->area;
     s32 du1 = b->u - a->u, du2 = c->u - a->u, dv1 = b->v - a->v, dv2 = c->v - a->v;
-    u32 ar = area < 0 ? -area : area; int sh = 8;
+    u32 ar = area < 0 ? (u32)(-area) : (u32)area;
+    int sh = 8;
     if (ar >= 1u << 20) { ar >>= 8; sh += 8; }
     if (ar >= 1u << 16) { ar >>= 4; sh += 4; }
-    while (ar >= 4096) { ar >>= 1; sh++; }
+    if (ar >= 1u << 14) { ar >>= 2; sh += 2; }
+    if (ar >= 4096)     { ar >>= 1; sh += 1; }
+    if (ar >= 4096)     { ar >>= 1; sh += 1; }
     s32 ia = area < 0 ? -(s32)recip_tab[ar] : (s32)recip_tab[ar];
-    // Q4 texel per Q4 pixel ratio scaled to Q16 per pixel.
     s32 dudx = (s32)(((long long)(du1 * dy2 - du2 * dy1) * ia) >> sh);
     s32 dvdx = (s32)(((long long)(dv1 * dy2 - dv2 * dy1) * ia) >> sh);
     s32 dudy = (s32)(((long long)(du2 * dx1 - du1 * dx2) * ia) >> sh);
     s32 dvdy = (s32)(((long long)(dv2 * dx1 - dv1 * dx2) * ia) >> sh);
-    // Texture plane at pixel (0, ystart).
-    s32 ubase = (a->u << 12) + (s32)(((long long)dudy * (yc0 - a->y)) >> 4) + (s32)(((long long)dudx * (8 - a->x)) >> 4);
-    s32 vbase = (a->v << 12) + (s32)(((long long)dvdy * (yc0 - a->y)) >> 4) + (s32)(((long long)dvdx * (8 - a->x)) >> 4);
+    s32 yoff = tt->yc0 - a->y, xoff = 8 - a->x;
+    s32 ubase = (a->u << 12) + (s32)(((long long)dudy * yoff) >> 4) + (s32)(((long long)dudx * xoff) >> 4);
+    s32 vbase = (a->v << 12) + (s32)(((long long)dvdy * yoff) >> 4) + (s32)(((long long)dvdx * xoff) >> 4);
+    const u8 *tex = m->tex;
     if (m->mode >= M_WATER || (m->pad && profile.ground_detail)) {
         s32 g[6] = { ubase + water_su, vbase + water_sv, dudx, dvdx, dudy, dvdy };
-        if (m->mode >= M_WATER) {
-            water_fill(sp, s, ystart, g, tex, cm);
-            return;
-        }
+        if (m->mode >= M_WATER) { water_fill(sp, s, tt->ystart, g, tex, cm); return; }
         g[0] = ubase; g[1] = vbase;
         if (ground_fill(sp, s, row0, g, tex, cm, m->pad)) return;
     }
     if (m->mode == M_TEX) {
-        // u and v packed in one register: u 6.10 in the top half, v 6.10 in the
-        // bottom. A v wrap carries 1/1024 texel into u, which is invisible, and
-        // the texel address is then two ALU ops. Pixels go out in aligned pairs.
         u32 dP = ((u32)(dudx >> 6) << 16) + (u32)(dvdx >> 6);
-        for (u32 *p = sp; p < s; p++) {
+        const u32 mask = 0xFC0;
+        for (const u32 *p = sp; p < s; p++) {
             u32 r = *p, ri = RUN_RI(r), xs = RUN_X(r);
-            u16 *d = row0 + ri * FB_STRIDE + xs; s32 n = RUN_N(r);
+            u16 *d = row0 + ri * FB_STRIDE + xs;
+            s32 n = RUN_N(r);
             s32 u = ubase + dudy * ri + dudx * xs, v = vbase + dvdy * ri + dvdx * xs;
             u32 P = ((u32)(u >> 6) << 16) | ((u32)(v >> 6) & 0xFFFF);
 #define PTEXEL(P) tex[(((P) >> 4) & 0xFC0) | ((P) >> 26)]
             if ((u32)d & 2) { *d++ = cm[PTEXEL(P)]; P += dP; n--; }
-            s32 np = n >> 1;
-            if (np > 0) {
+            s32 nq = n >> 2;
+            if (nq > 0) {
                 u32 t0, t1;
                 __asm__ volatile(
                     "1:\n"
@@ -625,30 +526,231 @@ IWRAM_CODE static void draw_tri(SV *a, SV *b, SV *c, const u16 *cm, const Mat *m
                     "  ldrh %[t1], [%[cm], %[t1]]\n"
                     "  orr  %[t0], %[t0], %[t1], lsl #16\n"
                     "  str  %[t0], [%[d]], #4\n"
-                    "  subs %[np], %[np], #1\n"
+                    "  and  %[t0], %[mask], %[P], lsr #4\n"
+                    "  orr  %[t0], %[t0], %[P], lsr #26\n"
+                    "  ldrb %[t0], [%[tex], %[t0]]\n"
+                    "  add  %[P], %[P], %[dP]\n"
+                    "  and  %[t1], %[mask], %[P], lsr #4\n"
+                    "  orr  %[t1], %[t1], %[P], lsr #26\n"
+                    "  ldrb %[t1], [%[tex], %[t1]]\n"
+                    "  add  %[P], %[P], %[dP]\n"
+                    "  mov  %[t0], %[t0], lsl #1\n"
+                    "  ldrh %[t0], [%[cm], %[t0]]\n"
+                    "  mov  %[t1], %[t1], lsl #1\n"
+                    "  ldrh %[t1], [%[cm], %[t1]]\n"
+                    "  orr  %[t0], %[t0], %[t1], lsl #16\n"
+                    "  str  %[t0], [%[d]], #4\n"
+                    "  subs %[nq], %[nq], #1\n"
                     "  bgt  1b\n"
-                    : [d] "+r" (d), [P] "+r" (P), [np] "+r" (np), [t0] "=&r" (t0), [t1] "=&r" (t1)
-                    : [dP] "r" (dP), [tex] "r" (tex), [cm] "r" (cm), [mask] "r" (0xFC0)
+                    : [d] "+r" (d), [P] "+r" (P), [nq] "+r" (nq), [t0] "=&r" (t0), [t1] "=&r" (t1)
+                    : [dP] "r" (dP), [tex] "r" (tex), [cm] "r" (cm), [mask] "r" (mask)
                     : "cc", "memory");
+                n &= 3;
             }
-            if (n & 1) *d = cm[PTEXEL(P)];
+            if (n >= 2) {
+                u32 p0 = cm[PTEXEL(P)]; P += dP;
+                u32 p1 = cm[PTEXEL(P)]; P += dP;
+                *(u32 *)d = p0 | (p1 << 16);
+                d += 2; n -= 2;
+            }
+            if (n) *d = cm[PTEXEL(P)];
 #undef PTEXEL
         }
     } else {
-        for (u32 *p = sp; p < s; p++) {
-            u32 r = *p, ri = RUN_RI(r);
-            s32 x = RUN_X(r), e = x + RUN_N(r);
-            u16 *d = row0 + ri * FB_STRIDE + x;
-            u32 *cw = cov[ystart + ri];
-            u32 u = ubase + dudy * ri + dudx * x, v = vbase + dvdy * ri + dvdx * x;
-            for (; x < e; x++, d++) {
-                u32 tx = TEXEL(u, v);
-                if (tx) { *d = cm[tx]; cw[x >> 5] |= 1u << (x & 31); }
-                u += dudx; v += dvdx;
+        s32 g[6] = { ubase, vbase, dudx, dvdx, dudy, dvdy };
+        alpha_fill(sp, s, tt->ystart, row0, g, tex, cm);
+    }
+}
+
+typedef struct { s32 xl, xr, dl, dr; u32 *s; s32 npix; } SpanOut;
+
+// Single-word coverage row walker (no y==ymid branch, no word loop, zero spills).
+IWRAM_CODE __attribute__((noinline, optimize("O2")))
+static void walk_span_1w(SpanOut *io, s32 y, s32 yend, s32 ystart, s32 vw, u32 w0_claim) {
+    s32 xl = io->xl, xr = io->xr, dl = io->dl, dr = io->dr, npix = io->npix;
+    u32 *s = io->s, *se = runs + MAXRUNS;
+    s32 w0 = (s32)(w0_claim & 3u);
+    u32 claim = w0_claim >> 2;
+    u32 *cw = &cov[y][w0];
+    u32 ri = (u32)(y - ystart) << 16;
+    for (; y < yend; y++, xl += dl, xr += dr, cw += 4, ri += 0x10000u) {
+        s32 xs = (xl + 0x7FFF) >> 16, xe = (xr + 0x7FFF) >> 16;
+        if (xs < 0) xs = 0;
+        if (xe > vw) xe = vw;
+        if (xs >= xe || s >= se) continue;
+        u32 mk = (~0u << (xs & 31)) & (~0u >> (31 - ((xe - 1) & 31)));
+        u32 cv = *cw, un = mk & ~cv;
+        if (!un) continue;
+        if (claim) *cw = cv | mk;
+        if (un == mk) {
+            s32 cnt = xe - xs;
+            *s++ = ri | (u32)xs | ((u32)cnt << 8);
+            npix += cnt;
+        } else {
+            s32 i = xs;
+            u32 bm = un >> (xs & 31);
+            while (bm && i < xe && s < se) {
+                if (!(bm & 0xFF)) { bm >>= 8; i += 8; continue; }
+                if (!(bm & 0xF))  { bm >>= 4; i += 4; continue; }
+                if (!(bm & 1))    { bm >>= 1; i++;    continue; }
+                s32 j = i;
+                while (j + 4 <= xe && (bm & 0xF) == 0xF) { bm >>= 4; j += 4; }
+                while (j < xe && (bm & 1)) { bm >>= 1; j++; }
+                *s++ = ri | (u32)i | ((u32)(j - i) << 8);
+                npix += j - i; i = j;
             }
         }
     }
-#undef TEXEL
+    io->xl = xl; io->xr = xr; io->s = s; io->npix = npix;
+}
+
+// Multi-word coverage row walker (no y==ymid branch inside loop).
+IWRAM_CODE __attribute__((noinline, optimize("Os")))
+static void walk_span_mw(SpanOut *io, s32 y, s32 yend, s32 ystart, s32 vw, u32 claim) {
+    s32 xl = io->xl, xr = io->xr, dl = io->dl, dr = io->dr, npix = io->npix;
+    u32 *s = io->s, *se = runs + MAXRUNS;
+    u32 last = ~0u;
+    u32 ri = (u32)(y - ystart) << 16;
+#define RUN(rx0, rx1) do { u32 k_ = ri | (rx0); \
+        if (k_ == last) s[-1] += ((rx1) - (rx0)) << 8; else { *s++ = k_ | (((rx1) - (rx0)) << 8); } \
+        last = ri | (rx1); npix += (rx1) - (rx0); } while (0)
+    for (; y < yend; y++, xl += dl, xr += dr, ri += 0x10000u) {
+        s32 xs = (xl + 0x7FFF) >> 16, xe = (xr + 0x7FFF) >> 16;
+        if (xs < 0) xs = 0;
+        if (xe > vw) xe = vw;
+        if (xs >= xe || s >= se) continue;
+        u32 *cw = cov[y];
+        for (s32 x = xs; x < xe && s < se;) {
+            s32 w = x >> 5, hi = (w + 1) << 5;
+            if (hi > xe) hi = xe;
+            u32 mk = (~0u << (x & 31)) & (~0u >> (31 - ((hi - 1) & 31)));
+            u32 cv = cw[w], un = mk & ~cv;
+            if (!un) { x = hi; continue; }
+            if (claim) cw[w] = cv | mk;
+            if (un == mk) RUN(x, hi);
+            else {
+                s32 i = x;
+                u32 bm = un >> (x & 31);
+                while (bm && i < hi && s < se) {
+                    if (!(bm & 0xFF)) { bm >>= 8; i += 8; continue; }
+                    if (!(bm & 0xF))  { bm >>= 4; i += 4; continue; }
+                    if (!(bm & 1))    { bm >>= 1; i++;    continue; }
+                    s32 j = i;
+                    while (j + 4 <= hi && (bm & 0xF) == 0xF) { bm >>= 4; j += 4; }
+                    while (j < hi && (bm & 1)) { bm >>= 1; j++; }
+                    RUN(i, j); i = j;
+                }
+            }
+            x = hi;
+        }
+    }
+#undef RUN
+    io->xl = xl; io->xr = xr; io->s = s; io->npix = npix;
+}
+
+IWRAM_CODE __attribute__((noinline, optimize("O2")))
+static void draw_tri_flat(const u32 *sp, const u32 *s, s32 ystart, u16 *row0, u32 col, u32 claim) {
+    col |= col << 16;
+    for (const u32 *p = sp; p < s; p++) {
+        u32 r = *p;
+        u16 *d = row0 + RUN_RI(r) * FB_STRIDE + RUN_X(r), *e = d + RUN_N(r);
+        if (!claim) cov_claim(ystart + RUN_RI(r), RUN_X(r), RUN_N(r));
+        if ((u32)d & 2) *d++ = (u16)col;
+        while (d + 2 <= e) { *(u32 *)d = col; d += 2; }
+        if (d < e) *d = (u16)col;
+    }
+}
+
+IWRAM_CODE __attribute__((noinline, optimize("Os")))
+static void draw_tri_ex(SV *a, SV *b, SV *c, const u16 *cm, const Mat *m, int prechecked, s32 px0, s32 px1) {
+    SV *tmp;
+    if (a->y > b->y) { tmp = a; a = b; b = tmp; }
+    if (b->y > c->y) { tmp = b; b = c; c = tmp; }
+    if (a->y > b->y) { tmp = a; a = b; b = tmp; }
+    s32 vw = VIEW_W, vh = VIEW_H;
+    s32 ystart = (a->y + 7) >> 4, yend = (c->y + 7) >> 4;
+    if (ystart < mesh_row_lo) ystart = mesh_row_lo;
+    if (yend > mesh_row_hi) yend = mesh_row_hi;
+    if (ystart < 0) ystart = 0;
+    if (yend > vh) yend = vh;
+    if (ystart >= yend) return;
+    s32 dx1 = b->x - a->x, dy1 = b->y - a->y, dx2 = c->x - a->x, dy2 = c->y - a->y;
+    s32 area = dx1 * dy2 - dx2 * dy1;
+    if (area == 0) return;
+    s32 x0 = px0, x1 = px1;
+    if (!prechecked) {
+        x0 = a->x; x1 = a->x;
+        if (b->x < x0) x0 = b->x; else if (b->x > x1) x1 = b->x;
+        if (c->x < x0) x0 = c->x; else if (c->x > x1) x1 = c->x;
+        x0 = (x0 + 7) >> 4; x1 = (x1 + 7) >> 4;
+        if (x0 < 0) x0 = 0;
+        if (x1 > vw) x1 = vw;
+        if (x0 >= x1 || rect_covered(x0, x1, ystart, yend)) return;
+    }
+    s32 slope_ac = dy2 ? (s32)(((long long)dx2 * recip(dy2)) >> 8) : 0;
+    s32 ymid = (b->y + 7) >> 4;
+    s32 slope_bc = 0;
+    if (ymid < yend) {
+        s32 dx3 = c->x - b->x, dy3 = c->y - b->y;
+        slope_bc = dy3 ? (s32)(((long long)dx3 * recip(dy3)) >> 8) : 0;
+    }
+    s32 yc0 = ystart * 16 + 8;
+    s32 xa = (a->x << 12) + (s32)(((long long)(yc0 - a->y) * slope_ac) >> 4);
+    s32 xb, slope_s;
+    if (ymid > ystart) {
+        s32 slope_ab = dy1 ? (s32)(((long long)dx1 * recip(dy1)) >> 8) : 0;
+        xb = (a->x << 12) + (s32)(((long long)(yc0 - a->y) * slope_ab) >> 4); slope_s = slope_ab;
+    } else { xb = (b->x << 12) + (s32)(((long long)(yc0 - b->y) * slope_bc) >> 4); slope_s = slope_bc; }
+    SpanOut io;
+    if (area < 0) { io.xl = xb; io.xr = xa; io.dl = slope_s; io.dr = slope_ac; }
+    else          { io.xl = xa; io.xr = xb; io.dl = slope_ac; io.dr = slope_s; }
+    io.s = runs; io.npix = 0;
+    u32 claim = m->mode < M_WATER && m->mode != M_ALPHA;
+    s32 w0 = x0 >> 5, w1 = (x1 - 1) >> 5;
+    int one_word = (w0 == w1) && (x0 == 0 || (x0 & 31) > 0) && (x1 == vw || (x1 & 31) > 0);
+    s32 ysplit = ymid < ystart ? ystart : (ymid > yend ? yend : ymid);
+    u32 w0c = (u32)w0 | (claim << 2);
+    if (ystart < ysplit) {
+        if (one_word) walk_span_1w(&io, ystart, ysplit, ystart, vw, w0c);
+        else walk_span_mw(&io, ystart, ysplit, ystart, vw, claim);
+    }
+    if (ysplit < yend) {
+        if (ymid > ystart) {
+            s32 x = (b->x << 12) + (s32)(((long long)(ymid * 16 + 8 - b->y) * slope_bc) >> 4);
+            if (area > 0) { io.xr = x; io.dr = slope_bc; } else { io.xl = x; io.dl = slope_bc; }
+        }
+        if (one_word) walk_span_1w(&io, ysplit, yend, ystart, vw, w0c);
+        else walk_span_mw(&io, ysplit, yend, ystart, vw, claim);
+    }
+    if (!io.npix) return;
+    u32 *sp = runs, *s = io.s;
+    decal_run_y = ystart; decal_run_n = s - runs;
+    u16 *row0 = fb + ystart * FB_STRIDE;
+    n_pixels += io.npix;
+    if (m->mode == M_WATER && !m->tex) {
+        water_flat_fill(sp, s, ystart, row0, cm[m->flat]);
+        return;
+    }
+    if (m->mode == M_FLAT || (io.npix <= TINY_PX && m->mode < M_WATER && !mesh_rows_active)) {
+        u32 col;
+        if (m->mode == M_FLAT) col = cm[m->flat];
+        else {
+            const u8 *tex = m->tex;
+            u32 u = (u32)(a->u + b->u + c->u) * 21846u >> 4;
+            u32 v = (u32)(a->v + b->v + c->v) * 21846u >> 4;
+            u32 tx = tex[((v >> 10) & 0xFC0) | ((u >> 16) & 63)];
+            if (!tx) return;
+            col = cm[tx];
+        }
+        draw_tri_flat(sp, s, ystart, row0, col, claim);
+        return;
+    }
+    TriTex tt = { a, b, c, dx1, dy1, dx2, dy2, area, ystart, yc0 };
+    draw_tri_tex(&tt, sp, s, row0, cm, m);
+}
+
+static inline void draw_tri(SV *a, SV *b, SV *c, const u16 *cm, const Mat *m) {
+    draw_tri_ex(a, b, c, cm, m, 0, 0, 0);
 }
 
 // ---------------------------------------------------------------- streaks
@@ -706,7 +808,7 @@ typedef struct { s32 x, y, t, w, sx, sy, st, sw, n; u32 alpha, fs, fk, rim; cons
 // takes the colour at its streak parameter, thins out by ordered dither in
 // the fade zone, and writes a minor-axis span of the tapered width, skipping
 // and claiming coverage bits like a billboard.
-IWRAM_CODE __attribute__((noinline, optimize("O2"))) static void streak_loop(const SLoop *L) {
+__attribute__((target("arm"), noinline, optimize("O2"))) static void streak_loop(const SLoop *L) {
     s32 x = L->x, y = L->y, t = L->t, w = L->w, sx = L->sx, sy = L->sy, st = L->st, sw = L->sw;
     u32 alpha = L->alpha, fs = L->fs, fk = L->fk, rim = L->rim;
     const u8 *sty = L->sty;
@@ -796,7 +898,7 @@ static void draw_streak_px(const SPiece *p) {
 }
 
 // ---------------------------------------------------------------- clipping
-__attribute__((target("thumb"), noinline, noclone)) static int clip_plane(CV *in, int n, CV *out, int plane) {
+__attribute__((target("arm"), noinline, noclone)) static int clip_plane(CV *in, int n, CV *out, int plane) {
     int m = 0;
     for (int i = 0; i < n; i++) {
         CV *p = &in[i], *q = i + 1 < n ? p + 1 : in;      // no % (a ROM divide call)
@@ -825,61 +927,132 @@ __attribute__((target("thumb"), noinline, noclone)) static int clip_plane(CV *in
     return m;
 }
 
-__attribute__((target("thumb"), noinline)) static void project(const CV *c, SV *s) {
-    u32 r = recip(c->cz);
-    s->x = CENTER_X16 + (s32)(((long long)c->cx * focal * 16 * r) >> 24);
-    s->y = CENTER_Y16 + pitch_q4 - (s32)(((long long)c->cy * focal * 16 * r) >> 24);
+__attribute__((target("arm"), noinline)) static void project(const CV *c, SV *s) {
+    s32 r = (s32)recip(c->cz);
+    s32 xf = c->cx * focal, yf = c->cy * focal;
+    s->x = CENTER_X16 + (s32)(((long long)xf * r) >> 20);
+    s->y = CENTER_Y16 + pitch_q4 - (s32)(((long long)yf * r) >> 20);
     s->u = c->u; s->v = c->v;
 }
 
 // ---------------------------------------------------------------- triangles
 __attribute__((target("thumb"), noinline)) static void decal_face_runs(int ti);
-__attribute__((target("arm"), noinline)) static int mesh_world_rows(SV *a,SV *b,SV *c,const u16 *cm,const Mat *m,int ti);
-__attribute__((target("thumb"), noinline)) static void draw_surface_tri(SV *a, SV *b, SV *c, const u16 *cm, const Mat *m,int ti) {
-    if ((mesh_binned || mesh_packed_binned[0] || mesh_packed_binned[1]) && m->mode<M_WATER && mesh_world_rows(a,b,c,cm,m,ti)) return;
-    decal_run_n=0;
-    packed_decode_source=0; // draw_tri will replace the shared RUNS storage
-    draw_tri(a,b,c,cm,m);
-    if (decal_first<decal_end && (m->mode==M_TEX || m->mode==M_FLAT)) decal_face_runs(ti);
+__attribute__((target("thumb"), noinline)) static int mesh_world_rows(SV *a,SV *b,SV *c,const u16 *cm,const Mat *m,int ti,int bk,int x0,int x1,int y0,int y1);
+static inline __attribute__((always_inline)) void draw_surface_clipped(SV *a, SV *b, SV *c, const u16 *cm, const Mat *m, int ti, s32 max_cz, int bk) {
+    if (bk <= mesh_frame_bucket && max_cz > mesh_frame_min_cz && m->mode < M_WATER) {
+        int x0 = a->x, x1 = x0, y0 = a->y, y1 = y0;
+        if (b->x < x0) x0 = b->x; else if (b->x > x1) x1 = b->x;
+        if (c->x < x0) x0 = c->x; else if (c->x > x1) x1 = c->x;
+        if (b->y < y0) y0 = b->y; else if (b->y > y1) y1 = b->y;
+        if (c->y < y0) y0 = c->y; else if (c->y > y1) y1 = c->y;
+        x0 = (x0 + 7) >> 4; x1 = (x1 + 7) >> 4; y0 = (y0 + 7) >> 4; y1 = (y1 + 7) >> 4;
+        if (x0 < 0) x0 = 0;
+        if (x1 > VIEW_W) x1 = VIEW_W;
+        if (y0 < 0) y0 = 0;
+        if (y1 > VIEW_H) y1 = VIEW_H;
+        if (x0 >= x1 || y0 >= y1) return;
+        if (x0 < mesh_frame_rect[1] && x1 > mesh_frame_rect[0] &&
+            y0 < mesh_frame_rect[3] && y1 > mesh_frame_rect[2] &&
+            mesh_world_rows(a, b, c, cm, m, ti, bk, x0, x1, y0, y1)) return;
+    }
+    decal_run_n = 0;
+    packed_decode_source = 0;
+    draw_tri(a, b, c, cm, m);
+    if (decal_first < decal_end && (m->mode == M_TEX || m->mode == M_FLAT)) decal_face_runs(ti);
 }
-IWRAM_CODE __attribute__((optimize("Os"))) static void draw_world_tri(int ti) {
-    const s16 *w = &world_tris[ti * 10];
+__attribute__((target("arm"), noinline)) static void draw_world_tri_clipped(int ti, int bk) {
+    const s16 *w = &r_tris[ti * 10];
     TVert *A = &tv[w[0]], *B = &tv[w[1]], *C = &tv[w[2]];
-    const Mat *m = &mats[w[3] & 0x3FF];
-    s32 light = (w[3] >> 10) & 15;
+    u32 matw = (u16)w[3];
+    const Mat *m = &mats[matw & 0x3FF];
+    s32 light = (s32)((matw >> 10) & 15);
+    s32 az = A->cz, bz = B->cz, cz = C->cz;
     if (!m->full) {
-        // Darker with distance: avg z >> 10 without a divide call. A tri
-        // reaching behind the camera (the floor underfoot, which a pitched
-        // view shows) has a negative sum and must not brighten past the
-        // last colormap row (that read beyond cmap: garbage colours).
-        s32 zs = A->cz + B->cz + C->cz;
+        s32 zs = az + bz + cz;
         if (zs > 0) light -= (zs * 21846) >> 26;
         if (light < 1) light = 1;
     }
-    if (m->mode == M_WATER && light < 10) light = 10;     // lightly lit: keep the surface readable
+    if (m->mode == M_WATER && light < 10) light = 10;
     const u16 *cm = &cmap[light << 8];
-    n_tris++;
-    if (!((A->code | B->code | C->code) & C_GUARD)) {
-        SV a = { A->sx, A->sy, w[4], w[5] }, b = { B->sx, B->sy, w[6], w[7] }, c = { C->sx, C->sy, w[8], w[9] };
-        draw_surface_tri(&a, &b, &c, cm, m, ti);
-        return;
-    }
+    s32 max_cz = az;
+    if (bz > max_cz) max_cz = bz;
+    if (cz > max_cz) max_cz = cz;
     CV p0[9], p1[9];
-    p0[0] = (CV){ A->cx, A->cy, A->cz, w[4], w[5] };
-    p0[1] = (CV){ B->cx, B->cy, B->cz, w[6], w[7] };
-    p0[2] = (CV){ C->cx, C->cy, C->cz, w[8], w[9] };
+    p0[0] = (CV){ A->cx, A->cy, az, w[4], w[5] };
+    p0[1] = (CV){ B->cx, B->cy, bz, w[6], w[7] };
+    p0[2] = (CV){ C->cx, C->cy, cz, w[8], w[9] };
     int n = 3;
     u32 any = A->code | B->code | C->code;
     CV *src = p0, *dst = p1, *sw;
-    if (any & C_NEAR) { n = clip_plane(src, n, dst, 0); sw = src; src = dst; dst = sw; if (n < 3) return; }
-    // After the near clip every vertex may need side clipping; test them all.
-    n = clip_plane(src, n, dst, 1); sw = src; src = dst; dst = sw; if (n < 3) return;
-    n = clip_plane(src, n, dst, 2); sw = src; src = dst; dst = sw; if (n < 3) return;
-    n = clip_plane(src, n, dst, 3); sw = src; src = dst; dst = sw; if (n < 3) return;
-    n = clip_plane(src, n, dst, 4); sw = src; src = dst; dst = sw; if (n < 3) return;
+    if (any & C_NEAR) {
+        n = clip_plane(src, n, dst, 0); sw = src; src = dst; dst = sw; if (n < 3) return;
+        // Recompute exact guard mask of the near-clipped polygon to skip clean planes.
+        any = 0;
+        s32 f = focal, gt = gy_t, gb = gy_b;
+        for (int i = 0; i < n; i++) {
+            s32 xf = src[i].cx * f, yf = src[i].cy * f, cz_i = src[i].cz;
+            if (xf < -GX * cz_i) any |= C_GL;
+            if (xf > GX * cz_i) any |= C_GR;
+            if (yf > gt * cz_i) any |= C_GT;
+            if (yf < -gb * cz_i) any |= C_GB;
+        }
+    }
+    if (any & C_GL) { n = clip_plane(src, n, dst, 1); sw = src; src = dst; dst = sw; if (n < 3) return; }
+    if (any & C_GR) { n = clip_plane(src, n, dst, 2); sw = src; src = dst; dst = sw; if (n < 3) return; }
+    if (any & C_GT) { n = clip_plane(src, n, dst, 3); sw = src; src = dst; dst = sw; if (n < 3) return; }
+    if (any & C_GB) { n = clip_plane(src, n, dst, 4); sw = src; src = dst; dst = sw; if (n < 3) return; }
     SV s[9];
     for (int i = 0; i < n; i++) project(&src[i], &s[i]);
-    for (int i = 1; i + 1 < n; i++) { SV a = s[0], b = s[i], c = s[i + 1]; draw_surface_tri(&a, &b, &c, cm, m, ti); }
+    for (int i = 1; i + 1 < n; i++) { SV a = s[0], b = s[i], c = s[i + 1]; draw_surface_clipped(&a, &b, &c, cm, m, ti, max_cz, bk); }
+}
+IWRAM_CODE __attribute__((optimize("Os"))) static void draw_world_tri(int ti, int bk) {
+    const s16 *w = &r_tris[ti * 10];
+    TVert *A = &tv[w[0]], *B = &tv[w[1]], *C = &tv[w[2]];
+    n_tris++;
+    if ((A->code | B->code | C->code) & C_GUARD) {
+        draw_world_tri_clipped(ti, bk);
+        return;
+    }
+    // Fast unclipped path: reject off-screen and fully-covered bboxes BEFORE
+    // loading material, lighting, ROM UVs, or calling mesh_world_rows.
+    s32 ax = A->sx, ay = A->sy, bx = B->sx, by = B->sy, cx = C->sx, cy = C->sy;
+    s32 x0 = ax, x1 = ax, y0 = ay, y1 = ay;
+    if (bx < x0) x0 = bx; else if (bx > x1) x1 = bx;
+    if (cx < x0) x0 = cx; else if (cx > x1) x1 = cx;
+    if (by < y0) y0 = by; else if (by > y1) y1 = by;
+    if (cy < y0) y0 = cy; else if (cy > y1) y1 = cy;
+    s32 vw = VIEW_W, vh = VIEW_H;
+    x0 = (x0 + 7) >> 4; x1 = (x1 + 7) >> 4;
+    y0 = (y0 + 7) >> 4; y1 = (y1 + 7) >> 4;
+    if (x0 < 0) x0 = 0;
+    if (x1 > vw) x1 = vw;
+    if (y0 < 0) y0 = 0;
+    if (y1 > vh) y1 = vh;
+    if (x0 >= x1 || y0 >= y1 || rect_covered(x0, x1, y0, y1)) return;
+    u32 matw = (u16)w[3];
+    const Mat *m = &mats[matw & 0x3FF];
+    s32 light = (s32)((matw >> 10) & 15);
+    s32 az = A->cz, bz = B->cz, cz = C->cz;
+    if (!m->full) {
+        s32 zs = az + bz + cz;
+        if (zs > 0) light -= (zs * 21846) >> 26;
+        if (light < 1) light = 1;
+    }
+    if (m->mode == M_WATER && light < 10) light = 10;
+    const u16 *cm = &cmap[light << 8];
+    SV a = { ax, ay, w[4], w[5] }, b = { bx, by, w[6], w[7] }, c = { cx, cy, w[8], w[9] };
+    if (bk <= mesh_frame_bucket && m->mode < M_WATER &&
+        x0 < mesh_frame_rect[1] && x1 > mesh_frame_rect[0] &&
+        y0 < mesh_frame_rect[3] && y1 > mesh_frame_rect[2]) {
+        s32 max_cz = az;
+        if (bz > max_cz) max_cz = bz;
+        if (cz > max_cz) max_cz = cz;
+        if (max_cz > mesh_frame_min_cz && mesh_world_rows(&a, &b, &c, cm, m, ti, bk, x0, x1, y0, y1)) return;
+    }
+    decal_run_n = 0;
+    packed_decode_source = 0;
+    draw_tri_ex(&a, &b, &c, cm, m, 1, x0, x1);
+    if (decal_first < decal_end && (m->mode == M_TEX || m->mode == M_FLAT)) decal_face_runs(ti);
 }
 
 // ---------------------------------------------------------------- vehicle meshes
@@ -1021,14 +1194,11 @@ ROM_THUMB static void dxform(TVert *t, s32 cx, s32 ry, s32 cz) {
 // One vehicle: body rotation (yaw, pitch, roll) and the turret group's yaw
 // about the cooked pivot, folded with the camera into one 3x3 matrix. Faces
 // are culled against the camera position in vehicle space (cooked planes).
-ROM_THUMB static const u8 *packed_pixels(const Billboard *b) {
+ROM_ARM static const u8 *packed_pixels(const Billboard *b) {
     if(!(b->bright&8))return b->sheet;
-    // Only packed vehicle cells use this encoding, never active-camo actors or
-    // source flames. RUNS is dead during sprite sampling and regenerated by
-    // the next triangle; every other RUNS writer invalidates this source tag.
     if((b->bright&138)!=136)goto bad;
     const u8 *source=b->sheet,*header=source+2;
-    u32 stored=source[0]|((u32)source[1]<<8),expected=((u32)b->fw*b->fh+1)/2;
+    u32 stored=source[0]|((u32)source[1]<<8),expected=((u32)b->fw*b->fh+1)>>1;
     expected=(expected+1)&~1u;
     if(stored<4 || stored>MAXRUNS*4+MAXRUNS/2+16)goto bad;
     u32 size=header[1]|((u32)header[2]<<8)|((u32)header[3]<<16);
@@ -1036,25 +1206,38 @@ ROM_THUMB static const u8 *packed_pixels(const Billboard *b) {
     if(packed_decode_source==source)return(const u8 *)runs;
     packed_decode_source=0;
     const u8 *at=header+4,*end=header+stored;
-    volatile u16 *out=(volatile u16 *)runs;
-    u32 pos=0;u16 pair=0;
+    const u8 *rd=(const u8 *)runs;
+    u16 *out=(u16 *)runs;
+    u32 pos=0,pair=0;
     while(pos<size) {
         if(at>=end)goto bad;
-        u8 flags=*at++;
-        for(int bit=7;bit>=0 && pos<size;bit--) {
-            u32 length=1,distance=0;
-            if(flags&(1<<bit)) {
-                if(end-at<2)goto bad;
-                u32 ref=(u32)at[0]*256+at[1];at+=2;
-                length=(ref>>12)+3;distance=(ref&4095)+1;
-                if(distance<2 || distance>pos || pos+length>size)goto bad;
-            }
-            while(length--) {
-                u8 value;
-                if(distance){u32 previous=pos-distance;value=(u8)(out[previous>>1]>>((previous&1)*8));}
-                else {if(at>=end)goto bad;value=*at++;}
-                if(pos&1)out[pos>>1]=pair|((u16)value<<8);else pair=value;
+        u32 flags=*at++;
+        if(!flags && !(pos&1) && pos+8<=size && at+8<=end) {
+            out[pos>>1]=at[0]|((u32)at[1]<<8);
+            out[(pos>>1)+1]=at[2]|((u32)at[3]<<8);
+            out[(pos>>1)+2]=at[4]|((u32)at[5]<<8);
+            out[(pos>>1)+3]=at[6]|((u32)at[7]<<8);
+            at+=8;pos+=8;continue;
+        }
+        for(u32 mask=0x80;mask && pos<size;mask>>=1) {
+            if(!(flags&mask)) {
+                if(at>=end)goto bad;
+                u32 v=*at++;
+                if(pos&1)out[pos>>1]=(u16)(pair|(v<<8)); else pair=v;
                 pos++;
+            } else {
+                if(end-at<2)goto bad;
+                u32 ref=((u32)at[0]<<8)|at[1];at+=2;
+                u32 length=(ref>>12)+3,distance=(ref&4095)+1;
+                if(distance<2 || distance>pos || pos+length>size)goto bad;
+                const u8 *src=rd+(pos-distance);
+                if(pos&1) { out[pos>>1]=(u16)(pair|((u32)(*src++)<<8)); pos++; length--; }
+                while(length>=2) {
+                    u32 b0=*src++,b1=*src++;
+                    out[pos>>1]=(u16)(b0|(b1<<8));
+                    pos+=2;length-=2;
+                }
+                if(length) { pair=*src++; pos++; }
             }
         }
     }
@@ -1092,31 +1275,47 @@ ROM_THUMB int render_vehicle_sprite(const MeshInst *mi, int type, int map, int p
     s32 rx = cam.x - mi->x, ry = cam.y - mi->y, rz = cam.z - mi->z;
     s32 depth = (-rx * sn - rz * cs) >> 14;
     if (depth < NEAR * 4 || depth > VEH_DRAW_FAR) { if(force)dbg_veh_sprite[5]++;return force; }
+    s32 ccx = (-rx * cs + rz * sn) >> 14;
+    s32 rad = mi->mesh->radius > mi->mesh->height ? mi->mesh->radius : mi->mesh->height;
+    s32 rad_pad = rad + (rad >> 1);
+    if (ccx * focal - depth * (VIEW_W / 2) > rad_pad * cull_kx || -ccx * focal - depth * (VIEW_W / 2) > rad_pad * cull_kx) {
+        if (force) dbg_veh_sprite[5]++;
+        return force;
+    }
     s32 threshold = mi->mesh->radius * 2 * focal / 24;
     int far = (*far_state & 1) ? depth > threshold - 256 : depth > threshold + 256;
     if (prefer == 3 || force) far = 1;
     *far_state = (*far_state & 2) | far;
     if (!far) return 0;
-    // Keep room for actors/projectiles after vehicle submission, in addition
-    // to the foliage share already reserved by render_bb_room.
     const VehSprite *v = &veh_sprite[type];
     int need=(v->turret[0] || v->turret[1])?2:1;
     if (render_bb_room() < (force ? need+8 : 2)) { if(force)dbg_veh_sprite[4]++;return force; }
-    s32 sy = fsin(mi->yaw), cy = fcos(mi->yaw), sp = fsin((u16)mi->pitch), cp = fcos((u16)mi->pitch);
-    s32 sr = fsin((u16)mi->roll), cr = fcos((u16)mi->roll);
-    s32 X0 = (cy * cr) >> 14, X1 = -sr, X2 = (-sy * cr) >> 14;
-    s32 Yr0 = (cy * sr) >> 14, Yr1 = cr, Yr2 = (-sy * sr) >> 14;
-    s32 Z0 = (sy * cp + Yr0 * sp) >> 14, Z1 = (Yr1 * sp) >> 14, Z2 = (cy * cp + Yr2 * sp) >> 14;
-    s32 Y0 = (Yr0 * cp - sy * sp) >> 14, Y1 = (Yr1 * cp) >> 14, Y2 = (Yr2 * cp - cy * sp) >> 14;
-    s32 lx = (rx * X0 + ry * X1 + rz * X2) >> 14;
-    s32 ly = (rx * Y0 + ry * Y1 + rz * Y2) >> 14;
-    s32 lz = (rx * Z0 + ry * Z1 + rz * Z2) >> 14;
-    u16 yaw = fatan2(lx, lz);
-    s16 pitch = (s16)fatan2(ly, isqrt((u32)(lx * lx + lz * lz)));
-    s32 ys = fsin(yaw), yc = fcos(yaw), ps = fsin((u16)pitch), pc = fcos((u16)pitch);
-    s32 right_dot = (yc * X1 - ys * Z1) >> 14;
-    s32 up_dot = (-((ps * ys) >> 14) * X1 + pc * Y1 - ((ps * yc) >> 14) * Z1) >> 14;
-    s16 roll = (s16)fatan2(-right_dot, up_dot);
+    s32 sy = fsin(mi->yaw), cy = fcos(mi->yaw);
+    s32 lx, ly, lz;
+    s16 pitch, roll;
+    u16 yaw;
+    if (!mi->pitch && !mi->roll) {
+        lx = (rx * cy - rz * sy) >> 14; ly = ry; lz = (rx * sy + rz * cy) >> 14;
+        yaw = fatan2(lx, lz);
+        pitch = (s16)fatan2(ly, isqrt((u32)(lx * lx + lz * lz)));
+        roll = 0;
+    } else {
+        s32 sp = fsin((u16)mi->pitch), cp = fcos((u16)mi->pitch);
+        s32 sr = fsin((u16)mi->roll), cr = fcos((u16)mi->roll);
+        s32 X0 = (cy * cr) >> 14, X1 = -sr, X2 = (-sy * cr) >> 14;
+        s32 Yr0 = (cy * sr) >> 14, Yr1 = cr, Yr2 = (-sy * sr) >> 14;
+        s32 Z0 = (sy * cp + Yr0 * sp) >> 14, Z1 = (Yr1 * sp) >> 14, Z2 = (cy * cp + Yr2 * sp) >> 14;
+        s32 Y0 = (Yr0 * cp - sy * sp) >> 14, Y1 = (Yr1 * cp) >> 14, Y2 = (Yr2 * cp - cy * sp) >> 14;
+        lx = (rx * X0 + ry * X1 + rz * X2) >> 14;
+        ly = (rx * Y0 + ry * Y1 + rz * Y2) >> 14;
+        lz = (rx * Z0 + ry * Z1 + rz * Z2) >> 14;
+        yaw = fatan2(lx, lz);
+        pitch = (s16)fatan2(ly, isqrt((u32)(lx * lx + lz * lz)));
+        s32 ys = fsin(yaw), yc = fcos(yaw), ps = fsin((u16)pitch), pc = fcos((u16)pitch);
+        s32 right_dot = (yc * X1 - ys * Z1) >> 14;
+        s32 up_dot = (-((ps * ys) >> 14) * X1 + pc * Y1 - ((ps * yc) >> 14) * Z1) >> 14;
+        roll = (s16)fatan2(-right_dot, up_dot);
+    }
     int yi = (u16)(yaw + 1024) >> 11;
     int pi = (pitch + 16384 + 1365) / 2731;
     if (pi < 0) pi = 0;
@@ -1471,47 +1670,53 @@ ROM_THUMB static int packed_rot_texel(const Billboard *b,const u8 *pixels,s32 u,
     return(pixels[at>>1]>>((at&1)*4))&15;
 }
 
-ROM_ARM static void mesh_packed_bounds(const Billboard *b,s32 cz,int *out) {
+ROM_THUMB static void mesh_packed_bounds(const Billboard *b,s32 cz,int *out) {
     PackedProjection temporary;const PackedProjection *p=packed_project_get(b,cz,&temporary);
     if(b->bright&4){packed_rot_bounds(p,(s16)(b->frame_x|((u16)b->frame_y<<8)),out);return;}
     out[0]=p->x0;out[1]=p->x1;out[2]=p->y0;out[3]=p->y1;
 }
 
 ROM_THUMB static const volatile u32 *packed_opaque_row(const Billboard *b,const PackedProjection *p,int y,int x0,int x1) {
-    int index=b-bbs,slot=index%PACKED_MASK_SLOTS;
-    if(packed_mask_tags[slot][y]!=index+1) {
+    int index=b-bbs;
+    if(pmask_off[index]==0xFFFFu) {
         int first=p->y0,end=p->y1;
         if(b->bright&4){int bounds[4];packed_rot_bounds(p,(s16)(b->frame_x|((u16)b->frame_y<<8)),bounds);first=bounds[2];end=bounds[3];}
         if(first<0)first=0;
         if(end>VIEW_H)end=VIEW_H;
+        if(first>=end) return 0;
+        u32 bytes=(u32)(end-first)*16u;
+        if(pmask_cur+bytes>pmask_lim) return 0;
+        volatile u32 (*rows)[4]=(volatile u32 (*)[4])pmask_cur;
+        pmask_off[index]=(u16)((pmask_cur-PACKED_MASK_BASE)>>4);
+        pmask_y0[index]=(u8)first; pmask_y1[index]=(u8)end;
+        pmask_cur+=bytes;
         int lo=x0>0?x0:0,hi=x1<VIEW_W?x1:VIEW_W;
-        // Decode once while RUNS is dead, then cache every visible alpha row.
-        // Later world faces can reuse masks after triangle raster invalidates
-        // the decoded-cell tag; no source pixel or clipping rule changes.
         const u8 *pixels=packed_pixels(b);
-        if(!pixels)hi=lo;
+        if(!pixels) hi=lo;
+        int fw=b->fw, flip=b->bright&64;
         for(int row=first;row<end;row++) {
             u32 opaque[4]={0,0,0,0};
             if(b->bright&4) {
                 s32 u,v,du,dv;packed_rot_uv(b,p,lo,row,&u,&v,&du,&dv);
                 for(int x=lo;x<hi;x++,u+=du,v+=dv)if(packed_rot_texel(b,pixels,u,v))opaque[x>>5]|=1u<<(x&31);
             } else {
-                s32 u=(lo-x0)*p->du,v=(row-p->y0)*p->dv;
-                for(int x=lo;x<hi;x++,u+=p->du) {
-                    int xx=u>>16;if(b->bright&64)xx=b->fw-1-xx;
-                    int at=(v>>16)*b->fw+xx;
-                    if((pixels[at>>1]>>((at&1)*4))&15)opaque[x>>5]|=1u<<(x&31);
+                s32 du=p->du,u=(lo-x0)*du,v=(row-p->y0)*p->dv;
+                int row_off=(v>>16)*fw;
+                for(int x=lo;x<hi;x++,u+=du) {
+                    int xx=u>>16;if(flip)xx=fw-1-xx;
+                    int at=row_off+xx;
+                    if((pixels[at>>1]>>((at&1)<<2))&15)opaque[x>>5]|=1u<<(x&31);
                 }
             }
-            // Volatile words/halfwords preserve permitted VRAM write widths.
-            for(int word=0;word<4;word++)packed_mask_bits[slot][row][word]=opaque[word];
-            packed_mask_tags[slot][row]=index+1;
+            volatile u32 *dst=rows[row-first];
+            dst[0]=opaque[0];dst[1]=opaque[1];dst[2]=opaque[2];dst[3]=opaque[3];
         }
     }
-    return packed_mask_bits[slot][y];
+    if(y<pmask_y0[index] || y>=pmask_y1[index]) return 0;
+    return (const volatile u32 *)(PACKED_MASK_BASE+((u32)pmask_off[index]<<4)+(u32)(y-pmask_y0[index])*16u);
 }
 
-ROM_ARM static void mesh_packed_row(const Billboard *b,s32 cz,int y,int left,int right,u32 *bits) {
+ROM_THUMB static void mesh_packed_row(const Billboard *b,s32 cz,int y,int left,int right,u32 *bits) {
     int bounds[4];mesh_packed_bounds(b,cz,bounds);
     int x0=bounds[0],x1=bounds[1],y0=bounds[2],y1=bounds[3];
     if (x0>=x1 || y0>=y1 || y<y0 || y>=y1 || x1<=left || x0>=right) return;
@@ -1519,8 +1724,8 @@ ROM_ARM static void mesh_packed_row(const Billboard *b,s32 cz,int y,int left,int
     long long value=(long long)mesh_row_plane.d*2*focal-cz*mesh_ray(&mesh_row_plane,lo,y);
     if (!mesh_span_linear(value-1,-2*(long long)cz*mesh_row_plane.x,&lo,&hi)) return;
     PackedProjection temporary;const PackedProjection *p=packed_project_get(b,cz,&temporary);
-    if(!ndv && !ndt) {
-        const volatile u32 *opaque=packed_opaque_row(b,p,y,x0,x1);
+    const volatile u32 *opaque=packed_opaque_row(b,p,y,x0,x1);
+    if(opaque) {
         for(int word=lo>>5;word<=((hi-1)>>5);word++) {
             int l=lo>word*32?lo:word*32,h=hi<(word+1)*32?hi:(word+1)*32;
             u32 clip=(~0u<<(l&31))&(~0u>>(31-((h-1)&31)));
@@ -1542,7 +1747,7 @@ ROM_ARM static void mesh_packed_row(const Billboard *b,s32 cz,int y,int left,int
     }
 }
 
-ROM_ARM static void mesh_tri_bounds(int i,int *out) {
+ROM_THUMB static void mesh_tri_bounds(int i,int *out) {
     const DTri *d=&dtri[i];const VehTri *t=&dtris[d->mi][d->ti];int vb=dvb[d->mi];
     const TVert *v[3]={&dtv[vb+t->a],&dtv[vb+t->b],&dtv[vb+t->c]};
     if ((v[0]->code|v[1]->code|v[2]->code)&C_GUARD) {out[0]=out[2]=0;out[1]=VIEW_W;out[3]=VIEW_H;return;}
@@ -1551,26 +1756,28 @@ ROM_ARM static void mesh_tri_bounds(int i,int *out) {
     out[0]=(lx+7)>>4;out[1]=(hx+7)>>4;out[2]=(ly+7)>>4;out[3]=(hy+7)>>4;
 }
 
-ROM_ARM static void mesh_frame_bounds(void) {
+ROM_THUMB static void mesh_frame_bounds(void) {
     mesh_frame_rect[0]=VIEW_W;mesh_frame_rect[1]=0;mesh_frame_rect[2]=VIEW_H;mesh_frame_rect[3]=0;
     mesh_frame_bucket=-1;
+    mesh_frame_min_cz=0x7FFFFFFF;
+    mesh_npbox=0;
     for (int i=0;i<ndi;i++) {
         MeshInstanceBounds *b=&mesh_instance_bounds[i];
         b->x0=b->y0=32767;b->x1=b->y1=-32768;b->end=0;
     }
-    for (int i=0;i<mesh_binned+MAXBB;i++) {
-        int b[4],bucket;
-        if (i<mesh_binned) {mesh_tri_bounds(i,b);bucket=dtri[i].bk;}
-        else {int j=i-mesh_binned;if(!(mesh_packed_binned[j>>5]&(1u<<(j&31))))continue;mesh_packed_bounds(&bbs[j],bb_cz[j],b);bucket=(bb_cz[j]>>5)-bbs[j].zbias;}
-
-        if (i<mesh_binned) {
-            MeshInstanceBounds *v=&mesh_instance_bounds[dtri[i].mi];
-            v->end=i+1;
-            if (b[0]<v->x0)v->x0=b[0];
-            if (b[1]>v->x1)v->x1=b[1];
-            if (b[2]<v->y0)v->y0=b[2];
-            if (b[3]>v->y1)v->y1=b[3];
-        }
+    for (int i=0;i<mesh_binned;i++) {
+        int b[4];mesh_tri_bounds(i,b);int bucket=dtri[i].bk;
+        const DTri *d=&dtri[i];const VehTri *t=&dtris[d->mi][d->ti];int vb=dvb[d->mi];
+        s32 z0=dtv[vb+t->a].cz,z1=dtv[vb+t->b].cz,z2=dtv[vb+t->c].cz;
+        if (z0<mesh_frame_min_cz) mesh_frame_min_cz=z0;
+        if (z1<mesh_frame_min_cz) mesh_frame_min_cz=z1;
+        if (z2<mesh_frame_min_cz) mesh_frame_min_cz=z2;
+        MeshInstanceBounds *v=&mesh_instance_bounds[d->mi];
+        v->end=i+1;
+        if (b[0]<v->x0)v->x0=b[0];
+        if (b[1]>v->x1)v->x1=b[1];
+        if (b[2]<v->y0)v->y0=b[2];
+        if (b[3]>v->y1)v->y1=b[3];
         if (bucket>mesh_frame_bucket)mesh_frame_bucket=bucket;
         if (b[0]<0)b[0]=0;
         if (b[1]>VIEW_W)b[1]=VIEW_W;
@@ -1581,6 +1788,24 @@ ROM_ARM static void mesh_frame_bounds(void) {
         if (b[1]>mesh_frame_rect[1])mesh_frame_rect[1]=b[1];
         if (b[2]<mesh_frame_rect[2])mesh_frame_rect[2]=b[2];
         if (b[3]>mesh_frame_rect[3])mesh_frame_rect[3]=b[3];
+    }
+    for (int word=0;word<2;word++) {
+        u32 bits=mesh_packed_binned[word];
+        while (bits) {
+            int bit=__builtin_ctz(bits),j=word*32+bit;bits&=bits-1;
+            int b[4];mesh_packed_bounds(&bbs[j],bb_cz[j],b);
+            int bucket=(bb_cz[j]>>5)-bbs[j].zbias;
+            int cx0=b[0]<0?0:b[0],cx1=b[1]>VIEW_W?VIEW_W:b[1],cy0=b[2]<0?0:b[2],cy1=b[3]>VIEW_H?VIEW_H:b[3];
+            if (cx0>=cx1 || cy0>=cy1) { mesh_packed_binned[word]&=~(1u<<bit); continue; }
+            if (bb_cz[j]<mesh_frame_min_cz) mesh_frame_min_cz=bb_cz[j];
+            if (bucket>mesh_frame_bucket)mesh_frame_bucket=bucket;
+            if (cx0<mesh_frame_rect[0])mesh_frame_rect[0]=cx0;
+            if (cx1>mesh_frame_rect[1])mesh_frame_rect[1]=cx1;
+            if (cy0<mesh_frame_rect[2])mesh_frame_rect[2]=cy0;
+            if (cy1>mesh_frame_rect[3])mesh_frame_rect[3]=cy1;
+            if (mesh_npbox<MAX_PBOX) mesh_pbox[mesh_npbox++]=(PackedBox){(s16)b[0],(s16)b[1],(s16)b[2],(s16)b[3],(s16)bucket,(u16)j};
+            else mesh_npbox=MAX_PBOX+1;
+        }
     }
 }
 
@@ -1604,14 +1829,14 @@ ROM_ARM static int mesh_all_front(const TVert *a,const TVert *b,const TVert *c,c
     return 1;
 }
 
-ROM_ARM static void mesh_draw_rows(SV *a,SV *b,SV *c,const u16 *cm,const Mat *m,int ti,int first,int end) {
+ROM_THUMB static void mesh_draw_rows(SV *a,SV *b,SV *c,const u16 *cm,const Mat *m,int ti,int first,int end) {
     mesh_row_lo=first;mesh_row_hi=end;decal_run_n=0;
     packed_decode_source=0;
     draw_tri(a,b,c,cm,m);
     if (decal_first<decal_end && (m->mode==M_TEX || m->mode==M_FLAT)) decal_face_runs(ti);
 }
 
-ROM_ARM static int mesh_add_face(int i,int y,int left,int right,u32 *added) {
+ROM_THUMB static int mesh_add_face(int i,int y,int left,int right,u32 *added) {
     const DTri *d=&dtri[i];const VehTri *t=&dtris[d->mi][d->ti];int vb=dvb[d->mi],lo=left,hi=right;
     const TVert *A=&dtv[vb+t->a],*B=&dtv[vb+t->b],*C=&dtv[vb+t->c];
     if (!((A->code|B->code|C->code)&C_GUARD)) {
@@ -1628,7 +1853,7 @@ ROM_ARM static int mesh_add_face(int i,int y,int left,int right,u32 *added) {
 // Refraction owns this bitmap only after a camouflaged billboard submits it.
 // Until then prepare each actual source face once, draw the world face once,
 // and restore only our temporary coverage bits before clearing the bitmap.
-ROM_ARM static void mesh_stencil_span(const SV *a,const SV *b,const SV *c,int i,int left,int right,int y0,int y1) {
+ROM_THUMB static void mesh_stencil_span(const SV *a,const SV *b,const SV *c,int i,int left,int right,int y0,int y1,int *dirty,int cy0,int cy1) {
     MeshSpan s;if(!mesh_prepare_span(a,b,c,&s))return;
     const DTri *d=&dtri[i];const VehTri *t=&dtris[d->mi][d->ti];int vb=dvb[d->mi];
     const TVert *A=&dtv[vb+t->a],*B=&dtv[vb+t->b],*C=&dtv[vb+t->c];
@@ -1638,79 +1863,126 @@ ROM_ARM static void mesh_stencil_span(const SV *a,const SV *b,const SV *c,int i,
         int lo=left,hi=right;
         if(!mesh_prepared_span(&s,y,&lo,&hi))continue;
         if(!(mesh_row_front[i>>5]&(1u<<(i&31))) && !mesh_front_span(A,B,C,&mesh_row_plane,y,&lo,&hi))continue;
+        if(!*dirty){dma3_fill32(&refr[cy0],0,(u32)(cy1-cy0)*4);__asm__ volatile("" ::: "memory");*dirty=1;}
         mesh_or_span(refr[y],lo,hi);
     }
 }
 
-ROM_ARM static void mesh_stencil_face(int i,int left,int right,int y0,int y1) {
+ROM_THUMB static void mesh_stencil_face(int i,int left,int right,int y0,int y1,int *dirty,int cy0,int cy1) {
     const DTri *d=&dtri[i];const VehTri *t=&dtris[d->mi][d->ti];int vb=dvb[d->mi];
     const TVert *A=&dtv[vb+t->a],*B=&dtv[vb+t->b],*C=&dtv[vb+t->c];
     if(!((A->code|B->code|C->code)&C_GUARD)){
         SV a={A->sx,A->sy,0,0},b={B->sx,B->sy,0,0},c={C->sx,C->sy,0,0};
-        mesh_stencil_span(&a,&b,&c,i,left,right,y0,y1);
+        mesh_stencil_span(&a,&b,&c,i,left,right,y0,y1,dirty,cy0,cy1);
     }else{
         SV s[9];int n=mesh_clip_face(A,B,C,s);
-        for(int k=1;k+1<n;k++)mesh_stencil_span(&s[0],&s[k],&s[k+1],i,left,right,y0,y1);
+        for(int k=1;k+1<n;k++)mesh_stencil_span(&s[0],&s[k],&s[k+1],i,left,right,y0,y1,dirty,cy0,cy1);
     }
 }
 
-ROM_ARM static void mesh_world_stencil(SV *a,SV *b,SV *c,const u16 *cm,const Mat *m,int ti,int x0,int x1,int y0,int y1) {
-    dma3_fill32(refr,0,VIEW_MAX_H*4);__asm__ volatile("" ::: "memory");
-    for(int word=0;word<2;word++){
-        u32 bits=mesh_packed_candidates[word];
-        while(bits){int bit=__builtin_ctz(bits),i=word*32+bit;bits&=bits-1;int bounds[4];mesh_packed_bounds(&bbs[i],bb_cz[i],bounds);
-            int lo=bounds[2]>y0?bounds[2]:y0,hi=bounds[3]<y1?bounds[3]:y1;
-            for(int y=lo;y<hi;y++)mesh_packed_row(&bbs[i],bb_cz[i],y,x0,x1,refr[y]);}
+ROM_ARM static int mesh_packed_front_test(s32 cz,int lo,int hi,int ry0,int ry1) {
+    long long f00=(long long)mesh_row_plane.d*2*focal-cz*mesh_ray(&mesh_row_plane,lo,ry0)-1;
+    long long sx=-2*(long long)cz*mesh_row_plane.x;
+    long long sy=2*(long long)cz*mesh_row_plane.y;
+    long long f10=f00+sx*(hi-1-lo);
+    long long dy_off=sy*(ry1-1-ry0);
+    long long f01=f00+dy_off,f11=f10+dy_off;
+    if (f00<0 && f10<0 && f01<0 && f11<0) return -1;
+    if (f00>=0 && f10>=0 && f01>=0 && f11>=0) return 1;
+    return 0;
+}
+
+ROM_THUMB static void mesh_packed_stencil(const Billboard *b,s32 cz,int x0,int x1,int y0,int y1,int bx0,int bx1,int by0,int by1,int *dirty,int cy0,int cy1) {
+    int lo=bx0>x0?bx0:x0,hi=bx1<x1?bx1:x1,ry0=by0>y0?by0:y0,ry1=by1<y1?by1:y1;
+    if (lo>=hi || ry0>=ry1) return;
+    int side=mesh_packed_front_test(cz,lo,hi,ry0,ry1);
+    if (side<0) return;
+    if (!*dirty) { dma3_fill32(&refr[cy0],0,(u32)(cy1-cy0)*4); __asm__ volatile("" ::: "memory"); *dirty=1; }
+    if (side>0) {
+        PackedProjection temporary;const PackedProjection *p=packed_project_get(b,cz,&temporary);
+        const volatile u32 *first_row=packed_opaque_row(b,p,ry0,bx0,bx1);
+        if (first_row) {
+            int w0=lo>>5,w1=(hi-1)>>5;
+            u32 clip[4];
+            for(int w=w0;w<=w1;w++) {
+                int l=lo>w*32?lo:w*32,h=hi<(w+1)*32?hi:(w+1)*32;
+                clip[w]=(~0u<<(l&31))&(~0u>>(31-((h-1)&31)));
+            }
+            for(int y=ry0;y<ry1;y++,first_row+=4) {
+                for(int w=w0;w<=w1;w++) refr[y][w]|=first_row[w]&clip[w];
+            }
+            return;
+        }
     }
-    for(int word=0;word<(mesh_binned+31)/32;word++){
+    for(int y=ry0;y<ry1;y++) mesh_packed_row(b,cz,y,x0,x1,refr[y]);
+}
+
+ROM_THUMB static void mesh_world_stencil(SV *a,SV *b,SV *c,const u16 *cm,const Mat *m,int ti,int x0,int x1,int y0,int y1,u32 pbox_mask) {
+    int dirty=0;
+    if (pbox_mask) {
+        while (pbox_mask) {
+            int k=__builtin_ctz(pbox_mask); pbox_mask&=pbox_mask-1;
+            const PackedBox *pb=&mesh_pbox[k];
+            int i=pb->bb;
+            mesh_packed_stencil(&bbs[i],bb_cz[i],x0,x1,y0,y1,pb->x0,pb->x1,pb->y0,pb->y1,&dirty,y0,y1);
+        }
+    } else {
+        for(int word=0;word<2;word++){
+            u32 bits=mesh_packed_candidates[word];
+            while(bits){int bit=__builtin_ctz(bits),i=word*32+bit;bits&=bits-1;int bounds[4];mesh_packed_bounds(&bbs[i],bb_cz[i],bounds);
+                mesh_packed_stencil(&bbs[i],bb_cz[i],x0,x1,y0,y1,bounds[0],bounds[1],bounds[2],bounds[3],&dirty,y0,y1);}
+        }
+    }
+    int nwords=(mesh_binned+31)>>5;
+    for(int word=0;word<nwords;word++){
         u32 bits=mesh_row_candidates[word];
-        while(bits){int bit=__builtin_ctz(bits);bits&=bits-1;mesh_stencil_face(word*32+bit,x0,x1,y0,y1);}
+        while(bits){int bit=__builtin_ctz(bits);bits&=bits-1;mesh_stencil_face(word*32+bit,x0,x1,y0,y1,&dirty,y0,y1);}
     }
-    for(int y=y0;y<y1;y++)for(int k=0;k<4;k++){refr[y][k]&=~cov[y][k];cov[y][k]|=refr[y][k];}
+    if (!dirty) {
+        mesh_rows_active=1;mesh_draw_rows(a,b,c,cm,m,ti,0,VIEW_H);mesh_rows_active=0;
+        mesh_row_lo=0;mesh_row_hi=VIEW_H;
+        return;
+    }
+    u32 nrows=(u32)(y1-y0), any_bit=0;
+    for(int y=y0;y<y1;y++)for(int k=0;k<4;k++){u32 d=refr[y][k]&~cov[y][k];refr[y][k]=d;cov[y][k]|=d;any_bit|=d;}
     mesh_rows_active=1;mesh_draw_rows(a,b,c,cm,m,ti,0,VIEW_H);mesh_rows_active=0;
-    for(int y=y0;y<y1;y++)for(int k=0;k<4;k++)cov[y][k]&=~refr[y][k];
-    __asm__ volatile("" ::: "memory");dma3_fill32(refr,0,VIEW_MAX_H*4);__asm__ volatile("" ::: "memory");
+    if (any_bit) for(int y=y0;y<y1;y++)for(int k=0;k<4;k++)cov[y][k]&=~refr[y][k];
+    __asm__ volatile("" ::: "memory");dma3_fill32(&refr[y0],0,nrows*4);__asm__ volatile("" ::: "memory");
     mesh_row_lo=0;mesh_row_hi=VIEW_H;
 }
 
-ROM_ARM static int mesh_world_rows(SV *a,SV *b,SV *c,const u16 *cm,const Mat *m,int ti) {
-    const s16 *w=&world_tris[ti*10];const TVert *wa=&tv[w[0]],*wb=&tv[w[1]],*wc=&tv[w[2]];
-    int x0=a->x,x1=a->x,y0=a->y,y1=a->y;
-    if (b->x<x0) x0=b->x;
-    if (b->x>x1) x1=b->x;
-    if (c->x<x0) x0=c->x;
-    if (c->x>x1) x1=c->x;
-    if (b->y<y0) y0=b->y;
-    if (b->y>y1) y1=b->y;
-    if (c->y<y0) y0=c->y;
-    if (c->y>y1) y1=c->y;
-    x0=(x0+7)>>4;x1=(x1+7)>>4;y0=(y0+7)>>4;y1=(y1+7)>>4;
-    if (x0<0) x0=0;
-    if (x1>VIEW_W) x1=VIEW_W;
-    if (y0<0) y0=0;
-    if (y1>VIEW_H) y1=VIEW_H;
-    if (x0>=x1 || y0>=y1) return 0;
-    if (x0>=mesh_frame_rect[1] || x1<=mesh_frame_rect[0] || y0>=mesh_frame_rect[3] || y1<=mesh_frame_rect[2]) return 0;
-    int bucket=((wa->cz+wb->cz+wc->cz)*21846)>>21,any=0;
-    if (bucket<0) bucket=0;
-    if (bucket>=NBUCKETS) bucket=NBUCKETS-1;
-    if (bucket>mesh_frame_bucket) return 0;
-    if (rect_covered(x0,x1,y0,y1)) {decal_run_n=0;return 1;}
-    if (!mesh_plane(wa,wb,wc,&mesh_row_plane)) return 0;
-    for (int i=0;i<(MAXDT+31)/32;i++) mesh_row_candidates[i]=mesh_row_front[i]=0;
-    int mask_y0=y1,mask_y1=y0;
+ROM_THUMB static int mesh_world_rows(SV *a,SV *b,SV *c,const u16 *cm,const Mat *m,int ti,int bk,int x0,int x1,int y0,int y1) {
+    const s16 *w=&r_tris[ti*10];const TVert *wa=&tv[w[0]],*wb=&tv[w[1]],*wc=&tv[w[2]];
+    s32 max_cz=wa->cz;if (wb->cz>max_cz) max_cz=wb->cz;if (wc->cz>max_cz) max_cz=wc->cz;
+    if (max_cz<=mesh_frame_min_cz) return 0;
+    int any=0,plane_ok=0,cand_cleared=0,mask_y0=y1,mask_y1=y0;
+    u32 pbox_mask=0;
     mesh_packed_candidates[0]=mesh_packed_candidates[1]=0;
-    for (int word=0;word<2;word++) {
-        u32 bits=mesh_packed_binned[word];
-        while (bits) {
-            int bit=__builtin_ctz(bits),i=word*32+bit;bits&=bits-1;
-            int packed_bucket=(bb_cz[i]>>5)-bbs[i].zbias;
-            if (packed_bucket<bucket) continue;
-            int bounds[4];mesh_packed_bounds(&bbs[i],bb_cz[i],bounds);
-            if (bounds[0]>=x1 || bounds[1]<=x0 || bounds[2]>=y1 || bounds[3]<=y0) continue;
-            mesh_packed_candidates[word]|=1u<<bit;any=1;
-            if (bounds[2]<mask_y0) mask_y0=bounds[2];
-            if (bounds[3]>mask_y1) mask_y1=bounds[3];
+    if (mesh_npbox<=MAX_PBOX) {
+        for (int k=0;k<mesh_npbox;k++) {
+            const PackedBox *pb=&mesh_pbox[k];
+            if (pb->bk<bk || pb->x0>=x1 || pb->x1<=x0 || pb->y0>=y1 || pb->y1<=y0) continue;
+            int i=pb->bb;
+            if (max_cz<=bb_cz[i]) continue;
+            mesh_packed_candidates[i>>5]|=1u<<(i&31);
+            pbox_mask|=1u<<k; any=1;
+            if (pb->y0<mask_y0) mask_y0=pb->y0;
+            if (pb->y1>mask_y1) mask_y1=pb->y1;
+        }
+    } else {
+        for (int word=0;word<2;word++) {
+            u32 bits=mesh_packed_binned[word];
+            while (bits) {
+                int bit=__builtin_ctz(bits),i=word*32+bit;bits&=bits-1;
+                if (max_cz<=bb_cz[i]) continue;
+                int packed_bucket=(bb_cz[i]>>5)-bbs[i].zbias;
+                if (packed_bucket<bk) continue;
+                int bounds[4];mesh_packed_bounds(&bbs[i],bb_cz[i],bounds);
+                if (bounds[0]>=x1 || bounds[1]<=x0 || bounds[2]>=y1 || bounds[3]<=y0) continue;
+                mesh_packed_candidates[word]|=1u<<bit;any=1;
+                if (bounds[2]<mask_y0) mask_y0=bounds[2];
+                if (bounds[3]>mask_y1) mask_y1=bounds[3];
+            }
         }
     }
     for (int first=0;first<mesh_binned;) {
@@ -1720,22 +1992,39 @@ ROM_ARM static int mesh_world_rows(SV *a,SV *b,SV *c,const u16 *cm,const Mat *m,
             first=end;continue;
         }
         for (int i=first;i<end;i++) {
-        const DTri *d=&dtri[i];if (d->bk<bucket) continue;
-        const VehTri *t=&dtris[d->mi][d->ti];int vb=dvb[d->mi];
-        const TVert *v[3]={&dtv[vb+t->a],&dtv[vb+t->b],&dtv[vb+t->c]};
-        int bounds[4];mesh_tri_bounds(i,bounds);
-        if (bounds[1]<=x0 || bounds[0]>=x1 || bounds[3]<=y0 || bounds[2]>=y1) continue;
-        if (bounds[2]<mask_y0)mask_y0=bounds[2];
-        if (bounds[3]>mask_y1)mask_y1=bounds[3];
-        mesh_row_candidates[i>>5]|=1u<<(i&31);any=1;
-        if (mesh_all_front(v[0],v[1],v[2],&mesh_row_plane)) mesh_row_front[i>>5]|=1u<<(i&31);
+            const DTri *d=&dtri[i];if (d->bk<bk) continue;
+            const VehTri *t=&dtris[d->mi][d->ti];int vb=dvb[d->mi];
+            const TVert *v[3]={&dtv[vb+t->a],&dtv[vb+t->b],&dtv[vb+t->c]};
+            if (max_cz<=v[0]->cz && max_cz<=v[1]->cz && max_cz<=v[2]->cz) continue;
+            int bounds[4];mesh_tri_bounds(i,bounds);
+            if (bounds[1]<=x0 || bounds[0]>=x1 || bounds[3]<=y0 || bounds[2]>=y1) continue;
+            if (!plane_ok) {
+                if (rect_covered(x0,x1,y0,y1)) {decal_run_n=0;return 1;}
+                if (!mesh_plane(wa,wb,wc,&mesh_row_plane)) return 0;
+                plane_ok=1;
+            }
+            if (!cand_cleared) {
+                for (int w_i=0;w_i<(mesh_binned+31)>>5;w_i++) mesh_row_candidates[w_i]=mesh_row_front[w_i]=0;
+                cand_cleared=1;
+            }
+            if (bounds[2]<mask_y0)mask_y0=bounds[2];
+            if (bounds[3]>mask_y1)mask_y1=bounds[3];
+            mesh_row_candidates[i>>5]|=1u<<(i&31);any=1;
+            if (mesh_all_front(v[0],v[1],v[2],&mesh_row_plane)) mesh_row_front[i>>5]|=1u<<(i&31);
         }
         first=end;
     }
     if (!any) return 0;
+    if (!plane_ok) {
+        if (rect_covered(x0,x1,y0,y1)) {decal_run_n=0;return 1;}
+        if (!mesh_plane(wa,wb,wc,&mesh_row_plane)) return 0;
+    }
+    if (!cand_cleared && mesh_binned) {
+        for (int w_i=0;w_i<(mesh_binned+31)>>5;w_i++) mesh_row_candidates[w_i]=mesh_row_front[w_i]=0;
+    }
     if (mask_y0<y0) mask_y0=y0;
     if (mask_y1>y1) mask_y1=y1;
-    if(refr_y1<=refr_y0){mesh_world_stencil(a,b,c,cm,m,ti,x0,x1,mask_y0,mask_y1);return 1;}
+    if(refr_y1<=refr_y0){mesh_world_stencil(a,b,c,cm,m,ti,x0,x1,mask_y0,mask_y1,pbox_mask);return 1;}
     mesh_rows_active=1;
     if (y0<mask_y0) mesh_draw_rows(a,b,c,cm,m,ti,y0,mask_y0);
     for (int y=mask_y0;y<mask_y1;y++) {
@@ -1794,6 +2083,7 @@ ROM_THUMB static void draw_rotated_packed(const Billboard *b,const PackedProject
     if(x1>VIEW_W)x1=VIEW_W;
     if(y0<0)y0=0;
     if(y1>VIEW_H)y1=VIEW_H;
+    if(x0>=x1 || y0>=y1 || rect_covered(x0,x1,y0,y1))return;
     const u8 *pixels=packed_pixels(b);if(!pixels)return;
     for(int y=y0;y<y1;y++) {
         s32 u,v,du,dv;packed_rot_uv(b,p,x0,y,&u,&v,&du,&dv);
@@ -1805,39 +2095,78 @@ ROM_THUMB static void draw_rotated_packed(const Billboard *b,const PackedProject
     }
 }
 
+typedef struct { s32 x0, x1, u0, du; int fw, flip, row_off; const u8 *pixels, *remap; u32 *cw; u16 *dst; } PackedRow;
+IWRAM_CODE __attribute__((optimize("O2"), noinline)) static void packed_row_draw(const PackedRow *r) {
+    s32 x = r->x0, x1 = r->x1, u = r->u0, du = r->du;
+    int fw = r->fw, flip = r->flip, row_off = r->row_off;
+    const u8 *pixels = r->pixels, *remap = r->remap;
+    u32 *cw = r->cw; u16 *dst = r->dst;
+    while (x < x1) {
+        int w = x >> 5;
+        u32 cv = cw[w];
+        int lim = (w + 1) << 5;
+        if (lim > x1) lim = x1;
+        if (cv == ~0u) { u += du * (lim - x); x = lim; continue; }
+        u32 claimed = 0;
+        for (; x < lim; x++, u += du) {
+            u32 bit = 1u << (x & 31);
+            if (cv & bit) continue;
+            int xx = u >> 16; if (flip) xx = fw - 1 - xx;
+            int at = row_off + xx;
+            int colour = (pixels[at >> 1] >> ((at & 1) << 2)) & 15;
+            if (!colour) continue;
+            u32 index = remap[colour];
+            dst[x] = (u16)(index | (index << 8));
+            claimed |= bit;
+        }
+        if (claimed) cw[w] = cv | claimed;
+    }
+}
+
 ROM_THUMB static void draw_packed_billboard(const Billboard *b, s32 cz) {
     PackedProjection temporary;const PackedProjection *p=packed_project_get(b,cz,&temporary);
     if(b->bright&4){draw_rotated_packed(b,p);return;}
     s32 x0=p->x0,x1=p->x1,y0=p->y0,y1=p->y1;
     if (x1 <= 0 || x0 >= VIEW_W || y1 <= 0 || y0 >= VIEW_H || x0 >= x1 || y0 >= y1) return;
-    const u8 *pixels=packed_pixels(b);if(!pixels)return;
     s32 du=p->du,dv=p->dv;
     s32 u0 = 0, v0 = 0;
     if (x0 < 0) { u0 = -x0 * du; x0 = 0; }
     if (y0 < 0) { v0 = -y0 * dv; y0 = 0; }
     if (x1 > VIEW_W) x1 = VIEW_W;
     if (y1 > VIEW_H) y1 = VIEW_H;
+    if (rect_covered(x0, x1, y0, y1)) return;
+    const u8 *pixels=packed_pixels(b);if(!pixels)return;
+    const u8 *remap = b->rows;
+    int fw = b->fw, flip = b->bright & 64;
     s32 v = v0;
+    if (!(b->bright & 2)) {
+        PackedRow pr = { x0, x1, u0, du, fw, flip, 0, pixels, remap, 0, 0 };
+        for (int y = y0; y < y1; y++, v += dv) {
+            pr.row_off = (v >> 16) * fw;
+            pr.cw = cov[y];
+            pr.dst = fb + y * FB_STRIDE;
+            packed_row_draw(&pr);
+        }
+        return;
+    }
     for (int y = y0; y < y1; y++, v += dv) {
+        u32 *cw = cov[y];
+        u16 *dst = fb + y * FB_STRIDE;
+        int row_off = (v >> 16) * fw;
         s32 u = u0;
         for (int x = x0; x < x1; x++, u += du) {
             u32 bit = 1u << (x & 31);
-            if (cov[y][x >> 5] & bit) continue;
-            // Flame states retain source alpha as ordered coverage. Additive
-            // destination blending is an explicit remaining GBA approximation.
+            if (cw[x >> 5] & bit) continue;
             int coverage = (((x ^ y) & 1) << 3) | ((y & 1) << 2) | ((x ^ y) & 2) | ((y & 2) >> 1);
-            if ((b->bright & 2) && coverage >= b->refract) continue;
-            int xx = u >> 16; if (b->bright & 64) xx = b->fw - 1 - xx;
-            int at = (v >> 16) * b->fw + xx;
+            if (coverage >= b->refract) continue;
+            int xx = u >> 16; if (flip) xx = fw - 1 - xx;
+            int at = row_off + xx;
             int colour = (pixels[at >> 1] >> ((at & 1) * 4)) & 15;
             if (!colour) continue;
-            // These cells already contain the source mesh's per-face lighting.
-            // Lighting them again at distance crushed olive/purple to black.
-            u32 index = b->rows[colour];
-            if ((b->bright & 2) && (((coverage+7)&15)<b->frame_x)) index=b->rows[colour+16];
-            if (b->bright & 2) index = spr_remap[index]; // source flame palette, cooked against map 0
-            fb[y * FB_STRIDE + x] = index | (index << 8);
-            cov[y][x >> 5] |= bit;
+            u32 index = remap[(((coverage+7)&15)<b->frame_x) ? colour+16 : colour];
+            index = spr_remap[index];
+            dst[x] = index | (index << 8);
+            cw[x >> 5] |= bit;
         }
     }
 }
@@ -1916,6 +2245,7 @@ ROM_THUMB static void draw_billboard_pixels(const Billboard *b, s32 cz) {
     if (y0 < 0) { v0 = -y0 * dv; y0 = 0; }
     if (x1 > VIEW_W) x1 = VIEW_W;
     if (y1 > VIEW_H) y1 = VIEW_H;
+    if (rect_covered(x0, x1, y0, y1)) return;
     int source_cell=b->frame_y*8+b->frame_x;
     if (b->sheet==spr_vehicle_fx && source_cell>=2 && source_cell<6 &&
         queue_mortar_core(b,x0,x1,y0,y1,u0,v0,du,dv)) return;
@@ -1987,65 +2317,63 @@ ROM_THUMB static void draw_billboard_pixels(const Billboard *b, s32 cz) {
 #define actor_mask ((u32 (*)[4])runs)
 _Static_assert(VIEW_MAX_H * 4 * sizeof(u32) <= MAXRUNS * sizeof(u32), "actor mask fits transient run scratch");
 
-ROM_THUMB static int actor_clip_depth(const CV *in, int n, CV *out, s32 z, int front) {
-    int count=0;
-    for (int i=0;i<n;i++) {
-        const CV *a=&in[i],*b=&in[i+1<n?i+1:0];
-        s32 da=front?a->cz-z:z-a->cz,db=front?b->cz-z:z-b->cz;
-        if (da>=0) out[count++]=*a;
-        if ((da>=0)!=(db>=0)) {
-            CV *p=&out[count++];
-            // Divide the complete intersection coordinate so opposite walks
-            // of a shared edge produce the same Q8 clipping vertex. Inputs
-            // come from s16 TVert; each product fits signed32 (32768*65535),
-            // while their difference needs signed64. Keep the bounded
-            // multiplies native instead of calling a 64-bit multiply helper.
-            p->cx=(s32)(((long long)(b->cx*da)-(long long)(a->cx*db))/(da-db));
-            p->cy=(s32)(((long long)(b->cy*da)-(long long)(a->cy*db))/(da-db));
-            p->cz=z;p->u=p->v=0;
+ROM_ARM static int actor_clip_depth(const CV *in, int n, CV *out, s32 z, int front) {
+    int count = 0;
+    for (int i = 0; i < n; i++) {
+        const CV *a = &in[i], *b = &in[i + 1 < n ? i + 1 : 0];
+        s32 da = front ? a->cz - z : z - a->cz, db = front ? b->cz - z : z - b->cz;
+        if (da >= 0) out[count++] = *a;
+        if ((da >= 0) != (db >= 0)) {
+            // Canonical (pos -> neg) ordering keeps opposite walks of any shared
+            // edge bit-identical without 64-bit software division.
+            const CV *pos = da >= 0 ? a : b, *neg = da >= 0 ? b : a;
+            s32 dp = da >= 0 ? da : db, dn = da >= 0 ? db : da;
+            s32 tq = (s32)frac_q((u32)dp, (u32)(dp - dn), 15);
+            CV *p = &out[count++];
+            p->cx = pos->cx + (s32)(((long long)(neg->cx - pos->cx) * tq) >> 15);
+            p->cy = pos->cy + (s32)(((long long)(neg->cy - pos->cy) * tq) >> 15);
+            p->cz = z; p->u = p->v = 0;
         }
     }
     return count;
 }
 
-ROM_THUMB static void actor_mask_polygon(const SV *p,int n,int x0,int x1,int y0,int y1) {
-    s32 low=p[0].y,high=low;
-    for (int i=1;i<n;i++) { if (p[i].y<low) low=p[i].y;if (p[i].y>high) high=p[i].y; }
-    int top=(low+7)>>4,bottom=(high+7)>>4;
-    if (top<y0) top=y0;
-    if (bottom>y1) bottom=y1;
-    for (int y=top;y<bottom;y++) {
-        s32 yc=y*16+8,left=0x7FFFFFFF,right=-0x7FFFFFFF;
-        for (int i=0;i<n;i++) {
-            const SV *a=&p[i],*b=&p[i+1<n?i+1:0];
-            if ((yc>=a->y && yc<b->y)||(yc>=b->y && yc<a->y)) {
-                // Convert the exact edge intersection straight to its pixel
-                // boundary. Rounding it to Q4 first can put opposite walks of
-                // a shared edge on either side of a pixel centre, opening a
-                // one-pixel crack for actors behind that wall.
-                s32 dy=b->y-a->y,den=dy*16;
-                long long num=(long long)(a->x-8)*dy+(long long)(b->x-a->x)*(yc-a->y);
-                if (den<0) { den=-den;num=-num; }
-                s32 x=(s32)(num>=0?(num+den-1)/den:num/den);
-                if (x<left) left=x;
-                if (x>right) right=x;
+ROM_ARM static void actor_mask_polygon(const SV *p, int n, int x0, int x1, int y0, int y1) {
+    s32 low = p[0].y, high = low;
+    for (int i = 1; i < n; i++) { if (p[i].y < low) low = p[i].y; if (p[i].y > high) high = p[i].y; }
+    int top = (low + 7) >> 4, bottom = (high + 7) >> 4;
+    if (top < y0) top = y0;
+    if (bottom > y1) bottom = y1;
+    if (top >= bottom) return;
+    for (int y = top; y < bottom; y++) {
+        s32 yc = y * 16 + 8, left = 0x7FFFFFFF, right = -0x7FFFFFFF;
+        for (int i = 0; i < n; i++) {
+            const SV *a = &p[i], *b = &p[i + 1 < n ? i + 1 : 0];
+            if ((yc >= a->y && yc < b->y) || (yc >= b->y && yc < a->y)) {
+                // Order top -> bottom so shared edges produce identical crossings in 32-bit.
+                if (a->y > b->y) { const SV *t = a; a = b; b = t; }
+                s32 dy = b->y - a->y;
+                s32 tq = (s32)frac_q((u32)(yc - a->y), (u32)dy, 15);
+                s32 xq4 = a->x + (s32)(((long long)(b->x - a->x) * tq) >> 15);
+                s32 x = (xq4 + 7) >> 4;
+                if (x < left) left = x;
+                if (x > right) right = x;
             }
         }
-        if (left>right) continue;
-        int start=left,end=right;
-        if (start<x0) start=x0;
-        if (end>x1) end=x1;
-        while (start<end) {
-            int hi=(start|31)+1;if (hi>end) hi=end;
-            int width=hi-start;
-            u32 bits=width==32?0xFFFFFFFFu:((1u<<width)-1)<<(start&31);
-            actor_mask[y][start>>5]|=bits;start=hi;
+        if (left >= right) continue;
+        int start = left, end = right;
+        if (start < x0) start = x0;
+        if (end > x1) end = x1;
+        while (start < end) {
+            int hi = (start | 31) + 1; if (hi > end) hi = end;
+            int width = hi - start;
+            u32 bits = width == 32 ? 0xFFFFFFFFu : ((1u << width) - 1) << (start & 31);
+            actor_mask[y][start >> 5] |= bits; start = hi;
         }
     }
 }
 
-ROM_THUMB static int actor_world_mask(const Billboard *b,s32 cz) {
-    packed_decode_source=0;
+ROM_THUMB static int actor_world_mask(const Billboard *b, s32 cz, int bk) {
     s32 rx=b->x-cam.x,ry=b->y-cam.y,rz=b->z-cam.z;
     s32 cx=(rx*cs-rz*sn)>>14;u32 r=recip(cz);
     s32 sx=CENTER_X16+(s32)(((long long)cx*focal*16*r)>>24);
@@ -2056,52 +2384,61 @@ ROM_THUMB static int actor_world_mask(const Billboard *b,s32 cz) {
     if (x1>VIEW_W) x1=VIEW_W;
     if (y0<0) y0=0;
     if (y1>VIEW_H) y1=VIEW_H;
-    if (x0>=x1 || y0>=y1) return 0;
-    dma3_fill32(actor_mask,0,VIEW_H*4);
+    if (x0>=x1 || y0>=y1 || rect_covered(x0,x1,y0,y1)) return -1;
+    int end_bk = ((cz + max_tri_zspan) >> 5) + 2;
+    if (end_bk >= NBUCKETS) end_bk = NBUCKETS - 1;
+    int any_poly = 0;
     CV a[6],q[6];SV screen[6];
-    for (int i=0;i<nitems;i++) {
-        u16 ref=item_ref[i];
-        if (ref&0xC000 || ref>=WORLD_TRIS) continue;
-        const s16 *w=&world_tris[ref*10];const Mat *m=&mats[w[3]&0x3FF];
-        if (m->mode!=M_TEX && m->mode!=M_FLAT) continue;
-        const TVert *v[3]={&tv[w[0]],&tv[w[1]],&tv[w[2]]};
-        if ((v[0]->cz>=cz && v[1]->cz>=cz && v[2]->cz>=cz) ||
-            (v[0]->cz<NEAR && v[1]->cz<NEAR && v[2]->cz<NEAR)) continue;
-        if (v[0]->cz>=NEAR && v[1]->cz>=NEAR && v[2]->cz>=NEAR) {
-            int lo=v[0]->sx,hi=lo,ly=v[0]->sy,hy=ly;
-            for (int k=1;k<3;k++) {
-                if (v[k]->sx<lo) lo=v[k]->sx;
-                if (v[k]->sx>hi) hi=v[k]->sx;
-                if (v[k]->sy<ly) ly=v[k]->sy;
-                if (v[k]->sy>hy) hy=v[k]->sy;
+    for (int b_idx = bk; b_idx <= end_bk; b_idx++) {
+        for (s16 it = bucket_head[b_idx]; it >= 0; it = item_next[it]) {
+            u16 ref = item_ref[it];
+            if ((ref & 0xC000) || ref >= WORLD_TRIS) continue;
+            const s16 *w=&world_tris[ref*10];const Mat *m=&mats[w[3]&0x3FF];
+            if (m->mode!=M_TEX && m->mode!=M_FLAT) continue;
+            const TVert *v[3]={&tv[w[0]],&tv[w[1]],&tv[w[2]]};
+            if ((v[0]->cz>=cz && v[1]->cz>=cz && v[2]->cz>=cz) ||
+                (v[0]->cz<NEAR && v[1]->cz<NEAR && v[2]->cz<NEAR)) continue;
+            if (!((v[0]->code|v[1]->code|v[2]->code)&C_GUARD)) {
+                int lo=v[0]->sx,hi=lo,ly=v[0]->sy,hy=ly;
+                for (int k=1;k<3;k++) {
+                    if (v[k]->sx<lo) lo=v[k]->sx;
+                    if (v[k]->sx>hi) hi=v[k]->sx;
+                    if (v[k]->sy<ly) ly=v[k]->sy;
+                    if (v[k]->sy>hy) hy=v[k]->sy;
+                }
+                if (((hi+7)>>4)<=x0 || ((lo+7)>>4)>=x1 || ((hy+7)>>4)<=y0 || ((ly+7)>>4)>=y1) continue;
             }
-            if (((hi+7)>>4)<=x0 || ((lo+7)>>4)>=x1 || ((hy+7)>>4)<=y0 || ((ly+7)>>4)>=y1) continue;
+            for (int k=0;k<3;k++) a[k]=(CV){v[k]->cx,v[k]->cy,v[k]->cz,0,0};
+            int n=actor_clip_depth(a,3,q,NEAR,1);
+            if (n<3) continue;
+            n=actor_clip_depth(q,n,a,cz-1,0);if (n<3) continue;
+            if (!any_poly) {
+                packed_decode_source=0;
+                dma3_fill32(actor_mask,0,VIEW_H*4);
+                any_poly=1;
+            }
+            for (int k=0;k<n;k++) project(&a[k],&screen[k]);
+            actor_mask_polygon(screen,n,x0,x1,y0,y1);
         }
-        for (int k=0;k<3;k++) a[k]=(CV){v[k]->cx,v[k]->cy,v[k]->cz,0,0};
-        int n=actor_clip_depth(a,3,q,NEAR,1);
-        if (n<3) continue;
-        // Strictly nearer geometry: the equal-depth boundary does not make a
-        // solid face hide a character standing immediately against its edge.
-        n=actor_clip_depth(q,n,a,cz-1,0);if (n<3) continue;
-        for (int k=0;k<n;k++) project(&a[k],&screen[k]);
-        actor_mask_polygon(screen,n,x0,x1,y0,y1);
     }
+    if (!any_poly) return 0;
     int changed=0;
     for (int y=y0;y<y1;y++) for (int k=x0>>5;k<=(x1-1)>>5;k++) {
-        // Remember only the temporary bits; already-claimed nearer pixels must
-        // remain claimed when this mask is removed after the sprite draw.
         u32 bits=actor_mask[y][k]&~cov[y][k];actor_mask[y][k]=bits;
         cov[y][k]|=bits;changed|=bits!=0;
     }
     return changed;
 }
 
-ROM_THUMB static void draw_billboard(const Billboard *b,s32 cz) {
-    // Packed vehicle cells already use bit 6 to mirror their texels.
+ROM_THUMB static void draw_billboard(const Billboard *b, s32 cz, int bk) {
     int source_cell=b->frame_y*8+b->frame_x;
     int mortar=b->sheet==spr_vehicle_fx && source_cell>=2 && source_cell<6;
     int flame=(b->bright&130)==130;
-    int masked=((!(b->bright&128) && ((b->bright&(32|64)) || mortar)) || flame) && actor_world_mask(b,cz);
+    int masked=0;
+    if ((!(b->bright&128) && ((b->bright&(32|64)) || mortar)) || flame) {
+        masked = actor_world_mask(b, cz, bk);
+        if (masked < 0) return;
+    }
     draw_billboard_pixels(b,cz);
     if (masked) for (int y=0;y<VIEW_H;y++) for (int k=0;k<4;k++) cov[y][k]&=~actor_mask[y][k];
 }
@@ -2137,62 +2474,131 @@ static void refract_pass(void) {
 // pitch shows ~20 rows above it), rows reflect back down instead of repeating
 // row 0, which has clouds and smeared into vertical streaks; below the bottom
 // (uniform haze) they clamp.
-static inline s32 sky_row(s32 r) {
+static inline __attribute__((always_inline)) s32 sky_row(s32 r) {
     if (r < 0) r = -1 - r;
     return r >= WORLD_SKY_H ? WORLD_SKY_H - 1 : r;
 }
 
-IWRAM_CODE static void sky_span(u16 *dst,const u16 *src,u32 u,u32 step,int n,u32 limit) {
-    for (; n; n--) {
-        *dst++=src[u>>16];
-        u+=step;if (u>=limit) u-=limit;
+ROM_ARM static void sky_span_lut(u16 *dst, const u16 *src, const u16 *cols, int n) {
+    u32 *d32 = (u32 *)dst;
+    int pairs = n >> 1;
+    for (; pairs; pairs--, cols += 2) {
+        u32 p0 = src[cols[0]], p1 = src[cols[1]];
+        *d32++ = p0 | (p1 << 16);
+    }
+    if (n & 1) *(u16 *)d32 = src[cols[0]];
+}
+
+IWRAM_CODE __attribute__((optimize("Os"))) static void sky_span_lut_masked(u16 *dst, const u16 *src, const u16 *cols, int n, const u32 *cw) {
+    for (int x = 0; x < n; ) {
+        u32 un = ~cw[x >> 5];
+        int lim = ((x >> 5) + 1) << 5;
+        if (lim > n) lim = n;
+        if (!un) { x = lim; continue; }
+        if (un == ~0u && !(x & 1) && !(lim & 1)) {
+            u32 *d32 = (u32 *)(dst + x);
+            const u16 *cp = cols + x;
+            for (int pairs = (lim - x) >> 1; pairs; pairs--, cp += 2)
+                *d32++ = (u32)src[cp[0]] | ((u32)src[cp[1]] << 16);
+            x = lim; continue;
+        }
+        int i = x;
+        while (un && i < lim) {
+            if (!(un & 0xFF)) { un >>= 8; i += 8; continue; }
+            if (!(un & 0xF))  { un >>= 4; i += 4; continue; }
+            if (!(i & 1) && (un & 3) == 3 && i + 1 < lim) {
+                *(u32 *)(dst + i) = (u32)src[cols[i]] | ((u32)src[cols[i + 1]] << 16);
+                un >>= 2; i += 2; continue;
+            }
+            if (un & 1) dst[i] = src[cols[i]];
+            un >>= 1; i++;
+        }
+        x = lim;
     }
 }
 
-static void clear_sky_pano(void) {
-    s32 c0 = (s32)(((u32)cam.yaw * WORLD_SKY_W) >> 16);           // column at the view centre
-    s32 r0 = WORLD_SKY_HORIZON - VIEW_H / 2 - cam.pitch_px;        // panorama row of view row 0
+ROM_ARM static void clear_sky_pano(void) {
+    int vw = VIEW_W, vh = VIEW_H;
+    int y0 = uncov_y0, y1 = uncov_y1;
+    if (y0 >= y1) return;
+    int nwords = (vw + 31) >> 5;
+    u32 last_mask = (vw & 31) ? ((1u << (vw & 31)) - 1u) : ~0u;
+    s32 c0 = (s32)(((u32)cam.yaw * WORLD_SKY_W) >> 16);
+    s32 r0 = WORLD_SKY_HORIZON - vh / 2 - cam.pitch_px;
     if (focal == FOCAL && WORLD_SKY_W == 616) {
-        s32 col = c0 - VIEW_W / 2;
+        s32 col = c0 - vw / 2;
         if (col < 0) col += WORLD_SKY_W;
-        s32 n1 = WORLD_SKY_W - col < VIEW_W ? WORLD_SKY_W - col : VIEW_W;
-        for (int y = 0; y < VIEW_H; y++) {
+        s32 n1 = WORLD_SKY_W - col < vw ? WORLD_SKY_W - col : vw;
+        u16 sky_col[VIEW_MAX_W];
+        for (int x = 0, sc = col; x < vw; x++) { sky_col[x] = (u16)sc; if (++sc >= WORLD_SKY_W) sc = 0; }
+        for (int y = y0; y < y1; y++) {
+            const u32 *cw = cov[y];
+            if ((cw[0] & cw[1] & cw[2]) == ~0u && (nwords == 3 || (cw[3] & last_mask) == last_mask)) continue;
             s32 r = sky_row(r0 + y);
             const u16 *src = &world_sky[(world_sky_rows ? world_sky_rows[r] : r) * WORLD_SKY_W];
             u16 *d = fb + y * FB_STRIDE;
-            REG_DMA3SAD = (u32)(src + col); REG_DMA3DAD = (u32)d; REG_DMA3CNT = DMA_ENABLE | n1;
-            if (n1 < VIEW_W) { REG_DMA3SAD = (u32)src; REG_DMA3DAD = (u32)(d + n1); REG_DMA3CNT = DMA_ENABLE | (VIEW_W - n1); }
+            if ((cw[0] | cw[1] | cw[2] | (nwords == 4 ? (cw[3] & last_mask) : 0)) == 0) {
+                REG_DMA3SAD = (u32)(src + col); REG_DMA3DAD = (u32)d; REG_DMA3CNT = DMA_ENABLE | n1;
+                if (n1 < vw) { REG_DMA3SAD = (u32)src; REG_DMA3DAD = (u32)(d + n1); REG_DMA3CNT = DMA_ENABLE | (vw - n1); }
+            } else sky_span_lut_masked(d, src, sky_col, vw, cw);
         }
         return;
     }
     u32 step = (u32)(((long long)FOCAL * WORLD_SKY_W * recip_tab[focal]) / (616 * 256));
-    u32 u0 = ((u32)c0 << 16) - VIEW_W / 2 * step + ((u32)WORLD_SKY_W << 16);
-    u32 limit=(u32)WORLD_SKY_W<<16;
-    while (u0>=limit) u0-=limit;
+    u32 u0 = ((u32)c0 << 16) - vw / 2 * step + ((u32)WORLD_SKY_W << 16);
+    u32 limit = (u32)WORLD_SKY_W << 16;
+    while (u0 >= limit) u0 -= limit;
+    u16 sky_col[VIEW_MAX_W];
+    for (int x = 0; x < vw; x++) { sky_col[x] = (u16)(u0 >> 16); u0 += step; if (u0 >= limit) u0 -= limit; }
     s32 prev_r = -1; const u16 *prev_d = 0;
-    for (int y = 0; y < VIEW_H; y++) {
-        s32 r = sky_row(WORLD_SKY_HORIZON + (s32)(((y - VIEW_H / 2 - cam.pitch_px) * (s32)step) >> 16));
+    for (int y = y0; y < y1; y++) {
+        const u32 *cw = cov[y];
+        if ((cw[0] & cw[1] & cw[2]) == ~0u && (nwords == 3 || (cw[3] & last_mask) == last_mask)) continue;
+        s32 r = sky_row(WORLD_SKY_HORIZON + (s32)(((y - vh / 2 - cam.pitch_px) * (s32)step) >> 16));
         u16 *d = fb + y * FB_STRIDE;
-        if (r == prev_r) {           // zoomed: view rows sharing a panorama row copy the one already built
-            REG_DMA3SAD = (u32)prev_d; REG_DMA3DAD = (u32)d; REG_DMA3CNT = DMA_ENABLE | DMA_32 | (VIEW_W / 2);
-            continue;
+        int empty = (cw[0] | cw[1] | cw[2] | (nwords == 4 ? (cw[3] & last_mask) : 0)) == 0;
+        if (empty) {
+            if (r == prev_r && prev_d) {
+                REG_DMA3SAD = (u32)prev_d; REG_DMA3DAD = (u32)d; REG_DMA3CNT = DMA_ENABLE | DMA_32 | (vw / 2);
+                continue;
+            }
+            prev_r = r; prev_d = d;
+            const u16 *src = &world_sky[(world_sky_rows ? world_sky_rows[r] : r) * WORLD_SKY_W];
+            sky_span_lut(d, src, sky_col, vw);
+        } else {
+            const u16 *src = &world_sky[(world_sky_rows ? world_sky_rows[r] : r) * WORLD_SKY_W];
+            sky_span_lut_masked(d, src, sky_col, vw, cw);
         }
-        prev_r = r; prev_d = d;
-        const u16 *src = &world_sky[(world_sky_rows ? world_sky_rows[r] : r) * WORLD_SKY_W];
-        sky_span(d,src,u0,step,VIEW_W,limit);
     }
 }
 // No panorama: the gradient in the sky palette range (ROM code: IWRAM is full).
 static void clear_sky_grad(void) {
-    for (int y = 0; y < VIEW_H; y++) {
-        u32 *d = (u32 *)(fb + y * FB_STRIDE);
-        s32 r = (y - pitch_q4 / 16) * VIEW_MAX_H / VIEW_H;
-        s32 i = 1 + (r < 0 ? 0 : (r * 14 * 1261) >> 16);    // r * 14 / 52
+    int vw = VIEW_W, vh = VIEW_H;
+    int nwords = (vw + 31) >> 5;
+    u32 last_mask = (vw & 31) ? ((1u << (vw & 31)) - 1u) : ~0u;
+    for (int y = 0; y < vh; y++) {
+        const u32 *cw = cov[y];
+        if ((cw[0] & cw[1] & cw[2]) == ~0u && (nwords == 3 || (cw[3] & last_mask) == last_mask)) continue;
+        s32 r = (y - pitch_q4 / 16) * VIEW_MAX_H / vh;
+        s32 i = 1 + (r < 0 ? 0 : (r * 14 * 1261) >> 16);
         if (i > 15) i = 15;
-        u32 c = i | (i << 8); c |= c << 16;
-        int x=0,words=VIEW_W/2;
-        for (; x+4<=words; x+=4) { d[0]=c; d[1]=c; d[2]=c; d[3]=c; d+=4; }
-        for (; x<words; x++) *d++=c;
+        u32 c16 = i | (i << 8);
+        if ((cw[0] | cw[1] | cw[2] | (nwords == 4 ? (cw[3] & last_mask) : 0)) == 0) {
+            u32 *d = (u32 *)(fb + y * FB_STRIDE);
+            u32 c = c16 | (c16 << 16);
+            int x = 0, words = vw / 2;
+            for (; x + 4 <= words; x += 4) { d[0] = c; d[1] = c; d[2] = c; d[3] = c; d += 4; }
+            for (; x < words; x++) *d++ = c;
+        } else {
+            u16 *d = fb + y * FB_STRIDE;
+            for (int x = 0; x < vw; ) {
+                u32 cv = cw[x >> 5];
+                int lim = ((x >> 5) + 1) << 5;
+                if (lim > vw) lim = vw;
+                if (cv == ~0u) { x = lim; continue; }
+                for (; x < lim; x++) if (!(cv & (1u << (x & 31)))) d[x] = (u16)c16;
+            }
+        }
     }
 }
 
@@ -2205,49 +2611,64 @@ static inline void clear_sky(void) {
 // already owned by nearer surfaces (canyon views hide much of the map behind
 // the nearest rocks), before any of its vertices are transformed. Tris of a
 // far cluster all lie beyond OCC_NEAR, so the draw order is unchanged.
-#define OCC_NEAR (8 * 256)
+#define OCC_B0 (4 * 256)
+#define OCC_B1 (8 * 256)
+#define OCC_B2 (14 * 256)
+#define OCC_B3 (22 * 256)
+#define OCC_B4 (34 * 256)
+_Static_assert(MAP_MAX_CLUSTERS < 0x2000, "far_clus 3-bit band tag fits top bits");
 // Shared with simulation-only path/collision scratch; render_end rebuilds this list.
 extern u16 far_clus[];
 static s32 cam_ex, cam_ey, cam_ez;
 
-IWRAM_CODE static int rect_covered(s32 x0, s32 x1, s32 y0, s32 y1);
-IWRAM_CODE static void bin_cluster(int c, int occ) {
+IWRAM_CODE __attribute__((noinline, optimize("O2"))) static int rect_covered(s32 x0, s32 x1, s32 y0, s32 y1);
+IWRAM_CODE __attribute__((optimize("O2"))) static void bin_cluster(int c, int occ, int min_bk) {
     s32 ex = cam_ex, ey = cam_ey, ez = cam_ez;
     const s16 *k = &world_clusters[c * 8];
-    int first = k[6], count = k[7];
-    int planed = first < WORLD_PLANED_TRIS;            // two-sided scenery clusters have no planes
-    const MapPlane *pl = &r_planes[planed ? first : 0];
-    for (int i = first; i < first + count; i++, pl++) {
-        // Backface (and edge-on) rejection from the cooked plane: the camera
-        // must be in front. Cheaper than transforming three vertices.
-        if (planed && pl->nx * ex + pl->ny * ey + pl->nz * ez - pl->d <= 0) continue;
-        const s16 *w = &world_tris[i * 10];
-        TVert *A = &tv[w[0]], *B = &tv[w[1]], *C = &tv[w[2]];
-        if (A->stamp != stamp) xform(A, w[0]);
-        if (B->stamp != stamp) xform(B, w[1]);
-        if (C->stamp != stamp) xform(C, w[2]);
-        if (A->code & B->code & C->code & (C_SL | C_SR | C_ST | C_SB | C_NEAR)) continue;
-        if (!((A->code | B->code | C->code) & C_GUARD)) {
-            // No pixel centre between the extreme rows or columns: the
-            // triangle cannot cover a pixel (about a third of distant tris).
-            s32 y0 = A->sy, y1 = A->sy, x0 = A->sx, x1 = A->sx;
-            if (B->sy < y0) y0 = B->sy; else if (B->sy > y1) y1 = B->sy;
-            if (C->sy < y0) y0 = C->sy; else if (C->sy > y1) y1 = C->sy;
-            if (((y0 + 7) >> 4) == ((y1 + 7) >> 4)) continue;
-            if (B->sx < x0) x0 = B->sx; else if (B->sx > x1) x1 = B->sx;
-            if (C->sx < x0) x0 = C->sx; else if (C->sx > x1) x1 = C->sx;
-            if (((x0 + 7) >> 4) == ((x1 + 7) >> 4)) continue;
-            // Far clusters bin after the near surfaces are drawn: drop tris
-            // whose pixel box those already own.
-            if (occ && rect_covered((x0 + 7) >> 4, (x1 + 7) >> 4, (y0 + 7) >> 4, (y1 + 7) >> 4)) continue;
+    int first = k[6], end = first + k[7];
+    int planed = first < WORLD_PLANED_TRIS;
+    const MapPlane *pl = planed ? &r_planes[first] : 0;
+    const s16 *w = &r_tris[first * 10];
+    u32 st = stamp;
+    s32 uy0 = uncov_y0, uy1 = uncov_y1, ux0 = uncov_x0, ux1 = uncov_x1;
+    for (int i = first; i < end; i++, w += 10) {
+        if (planed) {
+            s32 d = pl->nx * ex + pl->ny * ey + pl->nz * ez - pl->d;
+            pl++;
+            if (d <= 0) continue;
+        }
+        s32 v0 = w[0]; TVert *A = &tv[v0]; if (A->stamp != st) xform(A, v0);
+        s32 v1 = w[1]; TVert *B = &tv[v1]; if (B->stamp != st) xform(B, v1);
+        s32 v2 = w[2]; TVert *C = &tv[v2]; if (C->stamp != st) xform(C, v2);
+        u32 ca = A->code, cb = B->code, cc = C->code;
+        if (ca & cb & cc & (C_SL | C_SR | C_ST | C_SB | C_NEAR)) continue;
+        if (!((ca | cb | cc) & C_GUARD)) {
+            s32 y0 = A->sy, y1 = y0, by = B->sy, cy = C->sy;
+            if (by < y0) y0 = by; else if (by > y1) y1 = by;
+            if (cy < y0) y0 = cy; else if (cy > y1) y1 = cy;
+            s32 py0 = (y0 + 7) >> 4, py1 = (y1 + 7) >> 4;
+            if (py0 == py1) continue;
+            if (occ && (py0 >= uy1 || py1 <= uy0)) continue;
+            s32 x0 = A->sx, x1 = x0, bx = B->sx, cx = C->sx;
+            if (bx < x0) x0 = bx; else if (bx > x1) x1 = bx;
+            if (cx < x0) x0 = cx; else if (cx > x1) x1 = cx;
+            s32 px0 = (x0 + 7) >> 4, px1 = (x1 + 7) >> 4;
+            if (px0 == px1) continue;
+            if (occ && (px0 >= ux1 || px1 <= ux0 || rect_covered(px0, px1, py0, py1))) continue;
         }
         if (nitems >= MAXITEMS) return;
-        s32 bk = ((A->cz + B->cz + C->cz) * 21846) >> 21;   // avg z >> 5
-        if (bk < 0) bk = 0;
+        s32 az = A->cz, bz = B->cz, cz = C->cz;
+        s32 bk = ((az + bz + cz) * 21846) >> 21;
+        if (bk < min_bk) bk = min_bk;
         if (bk >= NBUCKETS) bk = NBUCKETS - 1;
-        item_ref[nitems] = i;
+        s32 min_cz = az;
+        if (bz < min_cz) min_cz = bz;
+        if (cz < min_cz) min_cz = cz;
+        s32 zspan = (bk << 5) + 32 - min_cz;
+        if (zspan > max_tri_zspan) max_tri_zspan = zspan;
+        item_ref[nitems] = (u16)i;
         item_next[nitems] = bucket_head[bk];
-        bucket_head[bk] = nitems++;
+        bucket_head[bk] = (s16)nitems++;
     }
 }
 
@@ -2312,96 +2733,238 @@ static void add_impostors(void) {
     }
 }
 
-// Frustum + PVS cull; near clusters are binned now, far ones listed.
-IWRAM_CODE static int bin_near(void) {
+// Leaf word-by-word PVS + frustum cull: collects all visible clusters into 6 bands (0..5)
+// with per-band counts so render_end skips empty bands and stops early.
+IWRAM_CODE __attribute__((optimize("Os"))) static int bin_near(void) {
     s32 ex = cam_ex = cam.x, ey = cam_ey = cam.y, ez = cam_ez = cam.z;
     const unsigned int *pvs = cam_pvs;
     const int *sph = r_spheres;
-    int nfar = 0;
-    for (int c = 0; c < WORLD_CLUSTERS; c++) {
-        if (!(pvs[c >> 5] & (1u << (c & 31)))) continue;
-        u32 im = world_cluster_imp[c];
-        if (im != 255 && imp_far[im]) continue;            // foliage drawn as its impostor
-        const int *k = &sph[c * 4];
-        s32 rx = k[0] - ex, rz = k[2] - ez, rad = k[3];
-        s32 ccz = (rx * sn + rz * cs) >> 14;
-        if (ccz + rad < NEAR || ccz - rad > FAR) continue;
-        s32 ccx = (rx * cs - rz * sn) >> 14;
-        if (ccx * focal - ccz * (VIEW_W / 2) > rad * cull_kx) continue;
-        if (-ccx * focal - ccz * (VIEW_W / 2) > rad * cull_kx) continue;
-        s32 ccy = k[1] - ey;
-        if (ccy * focal - ccz * sc_t > rad * cull_kt) continue;
-        if (-ccy * focal - ccz * sc_b > rad * cull_kb) continue;
-        if (ccz - rad < OCC_NEAR) bin_cluster(c, 0);
-        else far_clus[nfar++] = c;
+    const u8 *cimp = world_cluster_imp;
+    s32 f = focal, hw = VIEW_W >> 1, ckx = cull_kx, ckt = cull_kt, ckb = cull_kb;
+    s32 st = sc_t, sb = sc_b, c_cs = cs, c_sn = sn;
+    band_cnt[0] = band_cnt[1] = band_cnt[2] = band_cnt[3] = band_cnt[4] = band_cnt[5] = 0;
+    int nclus = WORLD_CLUSTERS, nw = (nclus + 31) >> 5, nvis = 0;
+    for (int w = 0; w < nw; w++) {
+        u32 bits = pvs[w];
+        if (!bits) continue;
+        int base = w << 5;
+        while (bits) {
+            if (!(bits & 0xFFFF)) { bits >>= 16; base += 16; continue; }
+            if (!(bits & 0xFF))   { bits >>= 8;  base += 8;  continue; }
+            if (!(bits & 0xF))    { bits >>= 4;  base += 4;  continue; }
+            if (!(bits & 1))      { bits >>= 1;  base++;     continue; }
+            int c = base; bits >>= 1; base++;
+            if (c >= nclus) break;
+            u32 im = cimp[c];
+            if (im != 255 && imp_far[im]) continue;
+            const int *k = &sph[c * 4];
+            s32 rx = k[0] - ex, rz = k[2] - ez, rad = k[3];
+            s32 ccz = (rx * c_sn + rz * c_cs) >> 14;
+            if (ccz + rad < NEAR || ccz - rad > FAR) continue;
+            s32 ccx = (rx * c_cs - rz * c_sn) >> 14;
+            s32 xw = ccz * hw, rkx = rad * ckx, xf = ccx * f;
+            if (xf - xw > rkx || -xf - xw > rkx) continue;
+            s32 ccy = k[1] - ey, yf = ccy * f;
+            if (yf - ccz * st > rad * ckt || -yf - ccz * sb > rad * ckb) continue;
+            s32 near_z = ccz - rad;
+            u32 band = near_z < OCC_B0 ? 0u : near_z < OCC_B1 ? 1u : near_z < OCC_B2 ? 2u : near_z < OCC_B3 ? 3u : near_z < OCC_B4 ? 4u : 5u;
+            band_cnt[band]++;
+            far_clus[nvis++] = (u16)(c | (band << 13));
+        }
     }
-    return nfar;
+    return nvis;
+}
+
+// Shrink the active uncovered screen window [uncov_y0, uncov_y1) x [uncov_x0, uncov_x1).
+ROM_THUMB static void cov_update_window(void) {
+    int vw = VIEW_W;
+    int nwords = (vw + 31) >> 5;
+    u32 last_mask = (vw & 31) ? ((1u << (vw & 31)) - 1u) : ~0u;
+    s32 y0 = uncov_y0, y1 = uncov_y1;
+    while (y0 < y1) {
+        const u32 *cw = cov[y0];
+        if ((cw[0] & cw[1] & cw[2]) == ~0u && (nwords == 3 || (cw[3] & last_mask) == last_mask)) y0++;
+        else break;
+    }
+    while (y1 > y0) {
+        const u32 *cw = cov[y1 - 1];
+        if ((cw[0] & cw[1] & cw[2]) == ~0u && (nwords == 3 || (cw[3] & last_mask) == last_mask)) y1--;
+        else break;
+    }
+    uncov_y0 = y0; uncov_y1 = y1;
+    if (y0 >= y1) { uncov_x0 = vw; uncov_x1 = 0; return; }
+    u32 u0 = 0, u1 = 0, u2 = 0, u3 = 0;
+    for (s32 y = y0; y < y1; y++) {
+        const u32 *cw = cov[y];
+        u0 |= ~cw[0]; u1 |= ~cw[1]; u2 |= ~cw[2];
+        if (nwords == 4) u3 |= ~cw[3] & last_mask;
+    }
+    u32 uarr[4] = { u0, u1, u2, u3 };
+    s32 x0 = vw, x1 = 0;
+    for (int w = 0; w < nwords; w++) if (uarr[w]) {
+        u32 v = uarr[w]; int bit = 0;
+        if (!(v & 0xFFFF)) { v >>= 16; bit += 16; }
+        if (!(v & 0xFF))   { v >>= 8;  bit += 8;  }
+        if (!(v & 0xF))    { v >>= 4;  bit += 4;  }
+        while (!(v & 1))   { v >>= 1;  bit++;     }
+        x0 = (w << 5) + bit; break;
+    }
+    for (int w = nwords - 1; w >= 0; w--) if (uarr[w]) {
+        u32 v = uarr[w]; int bit = 31;
+        if (!(v & 0xFFFF0000u)) { v <<= 16; bit -= 16; }
+        if (!(v & 0xFF000000u)) { v <<= 8;  bit -= 8;  }
+        if (!(v & 0xF0000000u)) { v <<= 4;  bit -= 4;  }
+        while (!(v & 0x80000000u)) { v <<= 1; bit--;   }
+        x1 = (w << 5) + bit + 1; break;
+    }
+    if (x1 > vw) x1 = vw;
+    uncov_x0 = x0; uncov_x1 = x1;
 }
 
 // Is the screen rectangle of the cluster's bounding sphere fully covered?
-IWRAM_CODE static int cluster_hidden(int c) {
+IWRAM_CODE __attribute__((optimize("Os"))) static int cluster_hidden(int c) {
     const int *k = &r_spheres[c * 4];
     s32 rx = k[0] - cam_ex, rz = k[2] - cam_ez, rad = k[3];
     s32 ccz = (rx * sn + rz * cs) >> 14, ccx = (rx * cs - rz * sn) >> 14, ccy = k[1] - cam_ey;
-    s32 rn = recip(ccz - rad), rf = recip(ccz + rad);     // nearest and farthest depth
-    s32 xl = ccx - rad, xr = ccx + rad, yt = ccy + rad, yb = ccy - rad;
-    // x/z is smallest at the near depth for negative x, at the far depth otherwise.
-    s32 x0 = VIEW_W / 2 + (s32)(((long long)xl * focal * (xl < 0 ? rn : rf)) >> 24) - 1;
-    s32 x1 = VIEW_W / 2 + (s32)(((long long)xr * focal * (xr > 0 ? rn : rf)) >> 24) + 2;
-    s32 y0 = VIEW_H / 2 + cam.pitch_px - (s32)(((long long)yt * focal * (yt > 0 ? rn : rf)) >> 24) - 1;
-    s32 y1 = VIEW_H / 2 + cam.pitch_px - (s32)(((long long)yb * focal * (yb < 0 ? rn : rf)) >> 24) + 2;
+    s32 rn = (s32)recip(ccz - rad), rf = (s32)recip(ccz + rad);
+    s32 f = focal;
+    s32 yt = ccy + rad, yb = ccy - rad;
+    s32 cy0 = (VIEW_H >> 1) + cam_pitch;
+    s32 y0 = cy0 - (s32)(((long long)(yt * f) * (yt > 0 ? rn : rf)) >> 24) - 1;
+    s32 y1 = cy0 - (s32)(((long long)(yb * f) * (yb < 0 ? rn : rf)) >> 24) + 2;
+    if (y0 >= uncov_y1 || y1 <= uncov_y0) return 1;
+    s32 xl = ccx - rad, xr = ccx + rad;
+    s32 cx0 = VIEW_W >> 1;
+    s32 x0 = cx0 + (s32)(((long long)(xl * f) * (xl < 0 ? rn : rf)) >> 24) - 1;
+    s32 x1 = cx0 + (s32)(((long long)(xr * f) * (xr > 0 ? rn : rf)) >> 24) + 2;
+    if (x0 >= uncov_x1 || x1 <= uncov_x0) return 1;
+    if (y0 < uncov_y0) y0 = uncov_y0;
+    if (y1 > uncov_y1) y1 = uncov_y1;
+    if (x0 < uncov_x0) x0 = uncov_x0;
+    if (x1 > uncov_x1) x1 = uncov_x1;
     return rect_covered(x0, x1, y0, y1);
 }
 
 // Pixel rectangle [x0, x1) x [y0, y1) entirely owned already (or off screen)?
-IWRAM_CODE static int rect_covered(s32 x0, s32 x1, s32 y0, s32 y1) {
+// Zero-stack register-only fast paths for 1..4 coverage words (~180 B IWRAM).
+IWRAM_CODE __attribute__((noinline, optimize("O2"))) static int rect_covered(s32 x0, s32 x1, s32 y0, s32 y1) {
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > VIEW_W) x1 = VIEW_W;
     if (y1 > VIEW_H) y1 = VIEW_H;
     if (x0 >= x1 || y0 >= y1) return 1;
-    u32 mk[4]; s32 w0 = x0 >> 5, w1 = (x1 - 1) >> 5;
-    for (s32 w = w0; w <= w1; w++)
-        mk[w] = (w == w0 ? ~0u << (x0 & 31) : ~0u) & (w == w1 ? ~0u >> (31 - ((x1 - 1) & 31)) : ~0u);
-    for (s32 y = y0; y < y1; y++) {
-        const u32 *cw = cov[y];
-        for (s32 w = w0; w <= w1; w++) if ((cw[w] & mk[w]) != mk[w]) return 0;
+    s32 w0 = x0 >> 5, w1 = (x1 - 1) >> 5;
+    u32 m0 = ~0u << (x0 & 31);
+    u32 m1 = ~0u >> (31 - ((x1 - 1) & 31));
+    const u32 *cw = &cov[y0][w0];
+    s32 cnt = y1 - y0;
+    if (w0 == w1) {
+        u32 mk = m0 & m1;
+        do { if (mk & ~(*cw)) return 0; cw += 4; } while (--cnt);
+        return 1;
     }
+    s32 span = w1 - w0;
+    if (span == 1) {
+        do { if ((m0 & ~cw[0]) | (m1 & ~cw[1])) return 0; cw += 4; } while (--cnt);
+        return 1;
+    }
+    if (span == 2) {
+        do { if ((m0 & ~cw[0]) | (~cw[1]) | (m1 & ~cw[2])) return 0; cw += 4; } while (--cnt);
+        return 1;
+    }
+    do { if ((m0 & ~cw[0]) | (~cw[1]) | (~cw[2]) | (m1 & ~cw[3])) return 0; cw += 4; } while (--cnt);
     return 1;
 }
 
 static const Mat glow_mat = { glow_static, M_GLOW, 0, 1, 0 };
-// One field triangle: camera transform, clip to the near plane and guard band, project.
-__attribute__((noinline)) static void draw_glow(int i) {
-    packed_decode_source=0;
+// One field triangle: outcode/cov early reject, clip only violated planes.
+ROM_ARM static void draw_glow(int i) {
     const s16 *g = &map_cur.glow[i * 15];
     CV p0[9], p1[9];
+    u32 all_c = ~0u, any_c = 0;
+    s32 f = focal, hw = VIEW_W >> 1, hh = VIEW_H >> 1, cp = cam_pitch;
     for (int k = 0; k < 3; k++) {
         s32 rx = g[k * 3] - cam.x, ry = g[k * 3 + 1] - cam.y, rz = g[k * 3 + 2] - cam.z;
-        p0[k] = (CV){ (rx * cs - rz * sn) >> 14, ry, (rx * sn + rz * cs) >> 14, g[9 + k * 2], g[10 + k * 2] };
+        s32 cx = (rx * cs - rz * sn) >> 14, cz = (rx * sn + rz * cs) >> 14;
+        p0[k] = (CV){ cx, ry, cz, g[9 + k * 2], g[10 + k * 2] };
+        u32 c = 0;
+        s32 xf = cx * f, yf = ry * f - cp * cz;
+        if (cz < NEAR) {
+            c = C_NEAR;
+            if (xf < -hw * cz) c |= C_SL;
+            if (xf > hw * cz) c |= C_SR;
+            if (yf > hh * cz) c |= C_ST;
+            if (yf < -hh * cz) c |= C_SB;
+        } else {
+            if (xf < -GX * cz) c |= C_GL | C_SL; else if (xf < -hw * cz) c |= C_SL;
+            if (xf > GX * cz) c |= C_GR | C_SR; else if (xf > hw * cz) c |= C_SR;
+            if (yf > GY * cz) c |= C_GT | C_ST; else if (yf > hh * cz) c |= C_ST;
+            if (yf < -GY * cz) c |= C_GB | C_SB; else if (yf < -hh * cz) c |= C_SB;
+        }
+        all_c &= c; any_c |= c;
+    }
+    if (all_c & (C_NEAR | C_SL | C_SR | C_ST | C_SB)) return;
+    if (!(any_c & C_GUARD)) {
+        SV s[3];
+        for (int k = 0; k < 3; k++) project(&p0[k], &s[k]);
+        s32 x0 = s[0].x, x1 = x0, y0 = s[0].y, y1 = y0;
+        if (s[1].x < x0) x0 = s[1].x; else if (s[1].x > x1) x1 = s[1].x;
+        if (s[2].x < x0) x0 = s[2].x; else if (s[2].x > x1) x1 = s[2].x;
+        if (s[1].y < y0) y0 = s[1].y; else if (s[1].y > y1) y1 = s[1].y;
+        if (s[2].y < y0) y0 = s[2].y; else if (s[2].y > y1) y1 = s[2].y;
+        if (rect_covered((x0 + 7) >> 4, (x1 + 7) >> 4, (y0 + 7) >> 4, (y1 + 7) >> 4)) return;
+        packed_decode_source = 0;
+        draw_tri(&s[0], &s[1], &s[2], cmap, &glow_mat);
+        return;
     }
     CV *src = p0, *dst = p1, *sw;
     int n = 3;
-    for (int pl = 0; pl < 5; pl++) { n = clip_plane(src, n, dst, pl); sw = src; src = dst; dst = sw; if (n < 3) return; }
+    if (any_c & C_NEAR) { n = clip_plane(src, n, dst, 0); sw = src; src = dst; dst = sw; if (n < 3) return; any_c |= C_GL | C_GR | C_GT | C_GB; }
+    if (any_c & C_GL)   { n = clip_plane(src, n, dst, 1); sw = src; src = dst; dst = sw; if (n < 3) return; }
+    if (any_c & C_GR)   { n = clip_plane(src, n, dst, 2); sw = src; src = dst; dst = sw; if (n < 3) return; }
+    if (any_c & C_GT)   { n = clip_plane(src, n, dst, 3); sw = src; src = dst; dst = sw; if (n < 3) return; }
+    if (any_c & C_GB)   { n = clip_plane(src, n, dst, 4); sw = src; src = dst; dst = sw; if (n < 3) return; }
     SV s[9];
     for (int k = 0; k < n; k++) project(&src[k], &s[k]);
+    packed_decode_source = 0;
     for (int k = 1; k + 1 < n; k++) { SV a = s[0], b = s[k], c = s[k + 1]; draw_tri(&a, &b, &c, cmap, &glow_mat); }
 }
 
-// Bin the map's field triangles near enough to matter (24 units) by their mid depth.
-static void bin_glow(void) {
+// Bin visible field triangles within 24 units; frustum-cull off-screen teleporters early.
+ROM_ARM static void bin_glow(void) {
     nglow_t = nglow_r = 0;
-    for (int i = 0; i < map_cur.n_glow && nitems < MAXITEMS; i++) {
-        const s16 *g = &map_cur.glow[i * 15];
-        s32 rx = (g[0] + g[3] + g[6]) / 3 - cam.x, rz = (g[2] + g[5] + g[8]) / 3 - cam.z;
-        s32 cz = (rx * sn + rz * cs) >> 14;
+    int ng = map_cur.n_glow;
+    if (!ng) return;
+    const s16 *g = map_cur.glow;
+    s32 ex = cam.x, ey = cam.y, ez = cam.z, c_cs = cs, c_sn = sn, f = focal, hw = VIEW_W >> 1, hh = VIEW_H >> 1, cp = cam_pitch;
+    for (int i = 0; i < ng && nitems < MAXITEMS; i++, g += 15) {
+        s32 cz0 = ((g[0] - ex) * c_sn + (g[2] - ez) * c_cs) >> 14;
+        if (cz0 < -768 || cz0 > 26 * 256) continue;
+        s32 zsum = 0;
+        int all_near = 1, all_far = 1, all_l = 1, all_r = 1, all_t = 1, all_b = 1;
+        for (int k = 0; k < 3; k++) {
+            s32 rx = g[k * 3] - ex, ry = g[k * 3 + 1] - ey, rz = g[k * 3 + 2] - ez;
+            s32 cz = (rx * c_sn + rz * c_cs) >> 14;
+            zsum += cz;
+            if (cz >= NEAR) all_near = 0;
+            if (cz <= 24 * 256) all_far = 0;
+            s32 cx = (rx * c_cs - rz * c_sn) >> 14;
+            s32 xf = cx * f, hxz = hw * cz;
+            if (xf >= -hxz) all_l = 0;
+            if (xf <= hxz)  all_r = 0;
+            s32 yf = ry * f - cp * cz, hyz = hh * cz;
+            if (yf <= hyz)  all_t = 0;
+            if (yf >= -hyz) all_b = 0;
+        }
+        if (all_near || all_far || all_l || all_r || all_t || all_b) continue;
+        s32 cz = (zsum * 21846) >> 16;
         if (cz < -512 || cz > 24 * 256) continue;
         s32 bk = cz >> 5;
         if (bk < 0) bk = 0;
         if (bk >= NBUCKETS) bk = NBUCKETS - 1;
-        item_ref[nitems] = 0x6000 | i;
+        item_ref[nitems] = (u16)(0x6000 | i);
         item_next[nitems] = bucket_head[bk];
-        bucket_head[bk] = nitems++;
+        bucket_head[bk] = (s16)nitems++;
     }
 }
 
@@ -2487,10 +3050,10 @@ IWRAM_CODE __attribute__((noclone, noinline)) static void draw_buckets(int b0, i
             if ((ref & 0xC000) == 0xC000) draw_dyn_tri(ref & 0x3FFF);
             else if (ref & 0x8000) {
                 u32 q = timer_cycles();
-                draw_billboard(&bbs[ref & 0x7FFF], bb_cz[ref & 0x7FFF]);
+                draw_billboard(&bbs[ref & 0x7FFF], bb_cz[ref & 0x7FFF], bk);
                 prof_acc.avg_bb += timer_cycles() - q;
             } else if (ref & 0x4000) { if (ref & 0x2000) draw_glow(ref & 0x1FFF); else draw_streak(&spc[ref & 0x3FFF]); }
-            else draw_world_tri(ref);
+            else draw_world_tri(ref, bk);
         }
     }
 }
@@ -2498,13 +3061,21 @@ IWRAM_CODE __attribute__((noclone, noinline)) static void draw_buckets(int b0, i
 void render_end(void) {
     u32 t0 = timer_cycles();
     n_tris = n_pixels = 0;
-    for (int i = 0; i < NBUCKETS; i++) bucket_head[i] = -1;
-    clear_sky();
+    max_tri_zspan = 64;
+    uncov_y0 = 0; uncov_y1 = VIEW_H; uncov_x0 = 0; uncov_x1 = VIEW_W;
+    dma3_fill32(bucket_head, 0xFFFFFFFFu, NBUCKETS / 2);
     dma3_fill32(cov, 0, VIEW_H * 4);
     u32 t1 = timer_cycles();
     set_cam_pvs();
     add_impostors();
-    int nfar = bin_near();
+    int nvis = bin_near();
+    if (band_cnt[0]) {
+        u16 rem = band_cnt[0];
+        for (int i = 0; i < nvis; i++) if ((far_clus[i] >> 13) == 0) {
+            bin_cluster(far_clus[i] & 0x1FFF, 0, 0);
+            if (--rem == 0) break;
+        }
+    }
     mesh_packed_binned[0]=mesh_packed_binned[1]=0;
     for (int i = 0; i < nbb && nitems < MAXITEMS; i++) {
         if (bbs[i].bright & 16) continue; // surface marks belong to world faces
@@ -2525,9 +3096,10 @@ void render_end(void) {
         mesh_binned++;
     }
     if (ndt) dbg_veh_cyc[2]++;
-    // No mesh consumer follows on these frames. Discard prior-frame tags only
-    // after all mesh submissions are known; any mesh frame retains the old path.
-    if(!ndv && !ndt)dma3_fill32((void *)PACKED_MASK_TAG_ADDR,0,PACKED_MASK_SLOTS*VIEW_MAX_H/2);
+    // Dynamic VRAM bump pool starts right after submitted mesh vertices.
+    pmask_cur = (PACKED_MASK_BASE + (u32)ndv * 14u + 15u) & ~15u;
+    pmask_lim = ndt ? 0x060121B0u : 0x06013600u;
+    dma3_fill32(pmask_off, 0xFFFFFFFFu, MAXBB / 2);
     mesh_frame_bounds();
     for (int i = 0; i < nsp && nitems < MAXITEMS; i++) {   // streak pieces at their mid depth
         s32 bk = (spc[i].az + spc[i].bz) >> 6;
@@ -2538,15 +3110,32 @@ void render_end(void) {
         bucket_head[bk] = nitems++;
     }
     u32 t2 = timer_cycles();
-    draw_buckets(0, OCC_NEAR >> 5);
-    u32 t3 = timer_cycles();
-    for (int i = 0; i < nfar; i++) if (!cluster_hidden(far_clus[i])) bin_cluster(far_clus[i], 1);
+    u32 xform_cyc = t2 - t1, raster_cyc = 0;
+    static const u16 band_bk[7] = { 0, OCC_B0 >> 5, OCC_B1 >> 5, OCC_B2 >> 5, OCC_B3 >> 5, OCC_B4 >> 5, NBUCKETS };
+    draw_buckets(band_bk[0], band_bk[1]);
+    cov_update_window();
+    u32 ta = timer_cycles(); raster_cyc += ta - t2;
+    for (u32 b = 1; b <= 5 && uncov_y0 < uncov_y1; b++) {
+        int min_bk = band_bk[b];
+        u16 rem = band_cnt[b];
+        if (rem) {
+            for (int i = 0; i < nvis; i++) if ((u32)(far_clus[i] >> 13) == b) {
+                int c = far_clus[i] & 0x1FFF;
+                if (!cluster_hidden(c)) bin_cluster(c, 1, min_bk);
+                if (--rem == 0) break;
+            }
+        }
+        u32 tb = timer_cycles(); xform_cyc += tb - ta;
+        draw_buckets(min_bk, band_bk[b + 1]);
+        cov_update_window();
+        ta = timer_cycles(); raster_cyc += ta - tb;
+    }
     prof.binned = nitems;
-    u32 t4 = timer_cycles();
-    draw_buckets(OCC_NEAR >> 5, NBUCKETS);
+    if (uncov_y0 < uncov_y1) clear_sky();
+    u32 tb = timer_cycles();
     if (refr_y1 > refr_y0) refract_pass();
     glow_pass();
-    u32 t5 = timer_cycles();
-    prof.clear = t1 - t0; prof.transform = (t2 - t1) + (t4 - t3); prof.raster = (t3 - t2) + (t5 - t4);
+    u32 t5 = timer_cycles(); raster_cyc += t5 - tb;
+    prof.clear = (t1 - t0) + (tb - ta); prof.transform = xform_cyc; prof.raster = raster_cyc;
     prof.tris_drawn = n_tris; prof.pixels = n_pixels;
 }

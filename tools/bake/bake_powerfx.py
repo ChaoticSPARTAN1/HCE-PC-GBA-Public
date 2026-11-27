@@ -145,10 +145,14 @@ def shield_shell_cell(frame, cell, shader, vol, dims, view, time_s, intensity=1.
             n1 = sample_volume(vol, dims, tuple(pos[k] * shader['primary_scale'] * dims[k] / 1.0 + time_s / shader['primary_period'] * shader['primary_direction'][k] * dims[k] for k in range(3)))
             n2 = sample_volume(vol, dims, tuple(pos[k] * shader['secondary_scale'] * dims[k] / 1.0 + time_s / shader['secondary_period'] * shader['secondary_direction'][k] * dims[k] for k in range(3)))
             alpha = intensity * (par + (pbr - par) * facing) * n1 * n2
-            if alpha <= 0.02:
+            if alpha <= 0.04:
                 continue
-            col = tuple(pa[k] + (pb[k] - pa[k]) * facing for k in range(3))
-            if alpha > bayer(x, y):
+            # On opaque GBA Mode 4 (no GPU additive SRCALPHA+ONE), the raw violet
+            # parallel_tint reads as magenta/purple pixel noise; keep the owned
+            # shader's warm golden-amber perpendicular_tint modulated by facing.
+            scale = 0.55 + 0.45 * facing
+            col = tuple(min(1.0, pb[k] * scale) for k in range(3))
+            if alpha > bayer(x, y) * 1.15:
                 px[x, y] = tuple(min(255, int(round(c * 255))) for c in col) + (255,)
     return out
 

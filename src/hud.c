@@ -135,9 +135,9 @@ static void vm_meter_update(const HudState *h) {
 }
 
 // Assault rifle ammo counter and compass (CE's AR screen), drawn over the
-// viewmodel at the baked positions plus the bob. Glyph tiles stream into a
-// 3-cell block when they change; palette bank 12. AR_SCREEN 0: not baked.
-static void ar_screen_draw(const HudState *h) {
+// viewmodel at the baked positions plus the clamped bob. Glyph tiles stream into
+// a 3-cell block when they change; palette bank 12. AR_SCREEN 0: not baked.
+static void ar_screen_draw(const HudState *h, int bx, int by) {
 #if AR_SCREEN
     s8 *shown = ars_shown;
     int m = h->mag < 0 ? 0 : h->mag > 99 ? 99 : h->mag;
@@ -150,10 +150,10 @@ static void ar_screen_draw(const HudState *h) {
     }
     const short *p = &ar_screen_pos[h->fire_frame ? 6 : 0];
     for (int i = 0; i < 3; i++)
-        obj_add(p[i * 2] + h->bob_x, p[i * 2 + 1] + h->bob_y, i < 2 ? AR_DIGIT_SHAPE : AR_ARROW_SHAPE,
+        obj_add(p[i * 2] + bx, p[i * 2 + 1] + by, i < 2 ? AR_DIGIT_SHAPE : AR_ARROW_SHAPE,
                 i < 2 ? AR_DIGIT_SIZE : AR_ARROW_SIZE, T_ARS + (i < 2 ? i * AR_DIGIT_TILES : 2 * AR_DIGIT_TILES), PAL_ARS, 1);
 #else
-    (void)h;
+    (void)h; (void)bx; (void)by;
 #endif
 }
 
@@ -175,42 +175,68 @@ static void vm_frame_cells(const HudState *h, int *first, int *count, int *id) {
 }
 
 // Keep only the shown frame's cells in OBJ VRAM; swap when the frame changes.
-static int reload_decode(const u8 *source, u32 expected) {
-    // Interruptible foreground LZ77; VRAM only supports halfword writes.
-    // Distance>=2 guarantees every backreference reads an already-flushed pair.
-    u32 size = source[1] | ((u32)source[2] << 8) | ((u32)source[3] << 16);
-    if (source[0] != 0x10 || size != expected || !size || size > VM_MAX_TILES * 32 || (size & 1)) return 0;
-    const u8 *at = source + 4;
-    volatile u16 *out = VM_RELOAD_STAGE;
-    u32 pos = 0; u16 pair = 0;
-    while (pos < size) {
-        u8 flags = *at++;
-        for (int bit = 7; bit >= 0 && pos < size; bit--) {
-            u32 length = 1, distance = 0;
-            if (flags & (1 << bit)) {
-                u32 ref = (u32)at[0] * 256 + at[1]; at += 2;
-                length = (ref >> 12) + 3; distance = (ref & 4095) + 1;
-                if (distance < 2 || distance > pos || pos + length > size) return 0;
-            }
-            while (length--) {
-                u8 value;
-                if (distance) {
-                    u32 previous = pos - distance;
-                    value = (u8)(out[previous >> 1] >> ((previous & 1) * 8));
-                } else value = *at++;
-                if (pos & 1) out[pos >> 1] = pair | ((u16)value << 8);
-                else pair = value;
-                pos++;
+// Interruptible IWRAM ARM halfword LZ77 decoder for VRAM staging (0x0600EB00).
+// GBA VRAM supports 8-bit LDRB / 16-bit LDRH reads and requires 16-bit STRH
+// writes; distance >= 2 guarantees every backreference reads already-flushed data.
+IWRAM_CODE static int reload_decode_fast(const u8 *at, u8 *dst_start, u32 size) {
+    u8 *dst = dst_start, *end = dst_start + size;
+    u32 pair = 0;
+    while (dst < end) {
+        u32 flags = *at++;
+        if (!flags && !((u32)dst & 1) && (u32)(end - dst) >= 8) {
+            *(vu16 *)(dst + 0) = (u16)(at[0] | ((u32)at[1] << 8));
+            *(vu16 *)(dst + 2) = (u16)(at[2] | ((u32)at[3] << 8));
+            *(vu16 *)(dst + 4) = (u16)(at[4] | ((u32)at[5] << 8));
+            *(vu16 *)(dst + 6) = (u16)(at[6] | ((u32)at[7] << 8));
+            at += 8; dst += 8;
+            continue;
+        }
+        for (int bit = 8; bit > 0 && dst < end; bit--, flags <<= 1) {
+            if (!(flags & 0x80)) {
+                u32 v = *at++;
+                if ((u32)dst & 1) *(vu16 *)(dst - 1) = (u16)(pair | (v << 8));
+                else pair = v;
+                dst++;
+            } else {
+                u32 b0 = at[0], b1 = at[1]; at += 2;
+                u32 len = (b0 >> 4) + 3;
+                u32 dist = (((b0 & 15) << 8) | b1) + 1;
+                if (dist < 2 || (u32)(dst - dst_start) < dist || len > (u32)(end - dst)) return 0;
+                const u8 *src = dst - dist;
+                if (!(((u32)dst | dist) & 1)) {
+                    while (len >= 2) {
+                        *(vu16 *)dst = *(const u16 *)src;
+                        dst += 2; src += 2; len -= 2;
+                    }
+                    if (len) { pair = *src; dst++; }
+                } else {
+                    if ((u32)dst & 1) {
+                        *(vu16 *)(dst - 1) = (u16)(pair | ((u32)(*src++) << 8));
+                        dst++; len--;
+                    }
+                    while (len >= 2) {
+                        u32 lo = src[0], hi = src[1];
+                        *(vu16 *)dst = (u16)(lo | (hi << 8));
+                        dst += 2; src += 2; len -= 2;
+                    }
+                    if (len) { pair = *src; dst++; }
+                }
             }
         }
     }
     return 1;
 }
 
+static int reload_decode(const u8 *source, u32 expected) {
+    u32 size = source[1] | ((u32)source[2] << 8) | ((u32)source[3] << 16);
+    if (source[0] != 0x10 || size != expected || !size || size > VM_MAX_TILES * 32 || (size & 1)) return 0;
+    return reload_decode_fast(source + 4, (u8 *)VM_RELOAD_STAGE, size);
+}
+
 static int vm_frame(int id, int first, int count) {
     if (loaded_weapon < 0 || id == loaded_frame) return 1;
     if (!count) { vm_pending = 0; loaded_frame = id; return 1; }
-    if (id >= VM_RELOAD_FIRST && id < VM_ANIM_FRAMES) {
+    if (id >= 0 && id < VM_ANIM_FRAMES) {
         int index = loaded_weapon * VM_ANIM_FRAMES + id;
         u32 offset = vm_reload_offsets[index];
         if (offset != 0xFFFFFFFFu) {
@@ -430,13 +456,35 @@ void hud_draw(const HudState *h) {
         vm_frame_cells(h, &first, &n, &id);
         if (!vm_frame(id, first, n)) n = 0;
         vm_meter_update(h);
-        if (h->weapon == 1 && (h->fire_frame < 3 || (h->fire_frame >= 7 && h->fire_frame < VM_RELOAD_FIRST))) ar_screen_draw(h);
         const short *c = vm_cells[h->weapon] + first * 6;
         int base_tile = n ? c[4] : 0;
+        // Suppress walk bob on full melee/reload animations and clamp edge-touching
+        // idle/fire poses so no screen-cropped sprite edge ever pulls away from the border.
+        static const u8 obj_w[12] = { 8, 16, 32, 64, 16, 32, 32, 64, 8, 8, 16, 32 };
+        int bx = h->bob_x, by = h->bob_y;
+        int is_anim = (h->fire_frame >= VM_MELEE_FIRST && h->fire_frame < VM_MELEE_FIRST + VM_MELEE_FRAMES)
+                   || (h->fire_frame >= VM_RELOAD_FIRST && h->fire_frame < VM_ANIM_FRAMES);
+        if (is_anim) {
+            bx = 0; by = 0;
+        } else if (n > 0) {
+            int touch_l = 0, touch_r = 0, touch_t = 0;
+            for (int i = 0; i < n; i++) {
+                const short *cell = c + i * 6;
+                int cw = obj_w[(cell[2] & 3) * 4 + (cell[3] & 3)];
+                if (cell[0] <= 0) touch_l = 1;
+                if (cell[0] + cw >= 240) touch_r = 1;
+                if (cell[1] <= 0) touch_t = 1;
+            }
+            if (touch_t && by > 0) by = 0;
+            if (touch_l && bx > 0) bx = 0;
+            if (touch_r && bx < 0) bx = 0;
+        }
+        if (h->weapon == 1 && (h->fire_frame < 3 || (h->fire_frame >= VM_AR_FLASH_FIRST && h->fire_frame < VM_RELOAD_FIRST)))
+            ar_screen_draw(h, bx, by);
         for (int i = 0; i < n; i++) {
             const short *cell = c + i * 6;
             int previous = nobj;
-            obj_add(cell[0] + h->bob_x, cell[1] + h->bob_y, cell[2], cell[3], T_VM + cell[4] - base_tile, 2, 2);
+            obj_add(cell[0] + bx, cell[1] + by, cell[2], cell[3], T_VM + cell[4] - base_tile, 2, 2);
             if (h->vm_alpha && nobj > previous) oam_shadow[(nobj - 1) * 4] |= 0x0400;
         }
     }

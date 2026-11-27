@@ -147,11 +147,19 @@ void motion_sample(void) {
         motion.tilt_x = dbg_motion[1]; motion.tilt_y = dbg_motion[2]; motion.gyro_z = dbg_motion[3];
         return;
     }
+    // Cartridge slot orientation stub (pending physical GBA vs GBA SP EverDrive
+    // hardware calibration): the GBA SP bottom slot mounts the cartridge rotated
+    // 180 degrees relative to the original GBA top slot, inverting the real
+    // sensor axes. Simulated and dbg_motion paths above stay unaffected.
+    int inv = profile.gyro_console == CONSOLE_GBA_SP ? -1 : 1;
     if (motion.has_tilt) {
         s16 x, y;
-        if (tilt_read(&x, &y)) { motion.tilt_x = x - motion.tilt_cx; motion.tilt_y = y - motion.tilt_cy; }
+        if (tilt_read(&x, &y)) {
+            motion.tilt_x = (s16)((x - motion.tilt_cx) * inv);
+            motion.tilt_y = (s16)((y - motion.tilt_cy) * inv);
+        }
     }
-    if (motion.has_gyro) motion.gyro_z = (s16)(gyro_read() - motion.gyro_c);
+    if (motion.has_gyro) motion.gyro_z = (s16)(((int)gyro_read() - motion.gyro_c) * inv);
 }
 
 // The motor bit lives on the gyro's GPIO port; gyro_read() keeps it as set here.

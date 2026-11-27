@@ -28,6 +28,9 @@ __pycache__/
 *.mp3
 *.flac
 *.png
+!docs/controls-gba-sp.png
+!docs/controls-gba-taco.png
+!docs/link-multiplayer.png
 *.jpg
 *.jpeg
 *.gif

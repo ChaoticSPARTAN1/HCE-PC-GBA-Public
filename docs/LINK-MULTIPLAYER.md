@@ -1,5 +1,7 @@
 # Link multiplayer (System Link)
 
+![System Link Multiplayer Guide (2-4 Players)](link-multiplayer.png)
+
 **October 29, 2026. GBA link cable, the four-player
 splitter, and the GBA Wireless Adapter.** The design below is implemented
 (see [Implementation status](#implementation-status)). Lockstep, gap recovery and

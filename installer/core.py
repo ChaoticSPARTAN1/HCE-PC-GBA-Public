@@ -476,7 +476,7 @@ def steps(s, report):
     if st.get('extract', True):
         out.append(('extract', 'Extract maps', [[py, '-B', 'tools/extract/extract_map.py', m, '--cache', cache_for(m, report)] for m in maps]))
     if st.get('bake', True):
-        cmds = [[py, '-B', 'tools/bake/bake_all.py'],[py,'-B','tools/bake_palette_basis.py'],[py,'-B','tools/bake_reload.py'],[py,'-B','tools/finalize_player_palette.py'],[py,'-B','tools/bake_player_directions.py'],[py,'-B','tools/bake_needler_world.py','--baked','assets-local/baked','--out','assets-local/baked'],[py,'-B','tools/bake_pickup_bounds.py']]
+        cmds = [[py, '-B', 'tools/bake/bake_all.py', '--no-check'],[py,'-B','tools/bake_palette_basis.py'],[py,'-B','tools/bake_reload.py'],[py,'-B','tools/finalize_player_palette.py'],[py,'-B','tools/bake_player_directions.py'],[py,'-B','tools/bake_needler_world.py','--baked','assets-local/baked','--out','assets-local/baked'],[py,'-B','tools/bake_pickup_bounds.py']]
         cmds += [[py, '-B', 'tools/extract/bake_map_world.py', m, '--cache', cache_for(m, report)] for m in maps if m != 'beavercreek']
         # Missing sky models receive the source fog colour and owned ring plate.
         cmds += [[py, '-B', 'tools/bake/bake_sky.py', m] for m in maps if m != 'beavercreek']

@@ -8,9 +8,10 @@
 #include "controls.h"
 
 static const char *const row_names[CR_ROWS] = {
-    "BUTTON LAYOUT", "MOTION AIM", "SENSOR", "SENSITIVITY", "INVERT LOOK", "AIM ASSIST", "AIM SLOWDOWN", "AUTO VERTICAL", "RUMBLE",
+    "BUTTON LAYOUT", "MOTION AIM", "SENSOR", "CONSOLE SLOT", "SENSITIVITY", "INVERT LOOK", "AIM ASSIST", "AIM SLOWDOWN", "AUTO VERTICAL", "RUMBLE",
     "CALIBRATE", "BUTTON GUIDE" };
 static const char *const motion_names[MOTION_MODES] = { "OFF", "GYRO TURN", "TILT LOOK", "TILT FULL" };
+static const char *const console_names[CONSOLE_SLOTS] = { "GBA (TOP)", "GBA SP (BTM)" };
 static const char *const assist_names[ASSIST_LEVELS] = { "OFF", "LOW", "NORMAL", "HIGH", "MAX" };
 static const char *const layout_names[LAYOUTS] = { "HALO", "CLASSIC" };
 
@@ -29,6 +30,7 @@ void controls_value(int row, char *out) {
     case CR_LAYOUT: copy(out, layout_names[p->layout]); break;
     case CR_MOTION: copy(out, motion_names[p->motion_mode]); break;
     case CR_SENSOR: copy(out, !p->motion_sim ? "REAL" : p->layout == LAYOUT_HALO ? "SIM A+B+PAD" : "SIM L+DPAD"); break;
+    case CR_CONSOLE: copy(out, console_names[p->gyro_console < CONSOLE_SLOTS ? p->gyro_console : 0]); break;
     case CR_SENS: fmt_int(out, p->motion_sens); break;
     case CR_INVERT: copy(out, p->invert_y ? "ON" : "OFF"); break;
     case CR_ASSIST: copy(out, assist_names[p->aim_assist]); break;
@@ -54,6 +56,7 @@ int controls_change(int row, int d) {
     case CR_LAYOUT: p->layout = (p->layout + LAYOUTS + d) % LAYOUTS; return 1;
     case CR_MOTION: p->motion_mode = (p->motion_mode + MOTION_MODES + d) % MOTION_MODES; break;
     case CR_SENSOR: p->motion_sim ^= 1; break;
+    case CR_CONSOLE: p->gyro_console = (p->gyro_console + CONSOLE_SLOTS + d) % CONSOLE_SLOTS; return 1;
     case CR_SENS: { int v = p->motion_sens + d; if (v < 1 || v > 10) return 0; p->motion_sens = v; break; }
     case CR_INVERT: p->invert_y ^= 1; break;
     case CR_ASSIST: { int v = p->aim_assist + d; if (v < 0 || v >= ASSIST_LEVELS) return 0; p->aim_assist = v; break; }
@@ -67,7 +70,13 @@ int controls_change(int row, int d) {
 }
 
 // Up to three status lines of at most 30 characters (the menu font fits 30
-// across): what was found, or how to enable it.
+// across): what was found, or how to enable it. Also notes the active
+// cartridge slot orientation stub (GBA top vs GBA SP bottom, rotated 180 deg)
+// staged ahead of physical EverDrive hardware tuning.
+static const char *slot_status(void) {
+    return profile.gyro_console == CONSOLE_GBA_SP ? "GBA SP (BTM): 180D AXES STUB" : "GBA (TOP): STD AXES (STUB)";
+}
+
 void controls_status(char l[3][32]) {
     l[0][0] = l[1][0] = l[2][0] = 0;
     if (profile.motion_sim) {
@@ -79,6 +88,7 @@ void controls_status(char l[3][32]) {
     if (!motion.probed) {
         if (motion.gpio_probed && motion.has_rumble) copy(l[0], "RUMBLE FOUND");
         copy(l[motion.has_rumble ? 1 : 0], "MOTION AIM OFF: NOT CHECKED");
+        copy(l[2], slot_status());
         return;
     }
     if (!motion.has_tilt && !motion.has_gyro && !motion.has_rumble) {
@@ -94,6 +104,7 @@ void controls_status(char l[3][32]) {
     int m = profile.motion_mode;
     if ((m == MOTION_GYRO_TURN && !motion.has_gyro) || (m >= MOTION_TILT_LOOK && !motion.has_tilt))
         copy(l[1], m == MOTION_GYRO_TURN ? "NO GYRO: PICK A TILT MODE" : "NO TILT: PICK GYRO TURN");
+    copy(l[l[1][0] ? 2 : 1], slot_status());
 }
 
 // Live readout for the sensors in use, e.g. "TILT +12 -3  GYRO +0".

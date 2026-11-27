@@ -64,7 +64,11 @@ def verify(phase,maps):
             raise ValueError('Stale player armor mask receipt: '+name)
     verify_pickups(BAKED/'sprites')
     palette_sha=hashlib.sha256(json.dumps(mask['colors']).encode()).hexdigest()
-    melee=json.loads((BAKED/'weapons/melee.json').read_text())['weapons']
+    import melee_contract
+    melee=melee_contract.load(BAKED)['weapons']
+    required.append(BAKED/'weapons/melee.json')
+    for row in melee.values():
+        required.extend(BAKED/'weapons'/file for file in row['files'])
     for weapon in ('pistol','assault_rifle','sniper_rifle','rocket_launcher','needler','plasma_rifle','shotgun','plasma_pistol','fuel_rod','flamethrower'):
         path=BAKED/'sprites'/('soldier_'+weapon+'.json');meta=json.loads(path.read_text())
         if meta.get('geometry')!='owned model, full source geometry' or meta.get('cell')!=[96,96]:

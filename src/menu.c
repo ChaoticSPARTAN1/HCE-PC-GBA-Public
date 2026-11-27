@@ -637,30 +637,41 @@ __attribute__((noinline)) static void sandbox_page(void) {
 // Settings -> CONTROLS: live options (applied as they change, saved on B),
 // sensor detection, CALIBRATE (hold START) and the button guide.
 __attribute__((noinline)) static void controls_page(void) {
+    enum { CR_VISIBLE = 10 };
     menu_video(menu_pal);
-    int row = 0, hold = 0, dirty = 0;
+    int row = 0, top = 0, hold = 0, dirty = 0;
     const char *note = 0; u32 note_vb = 0;
     for (;;) {
         if (profile.motion_mode != MOTION_OFF) motion_sample();     // live readout
+        if (row < top) top = row;
+        if (row >= top + CR_VISIBLE) top = row - CR_VISIBLE + 1;
         u16 *pg = menu_page();
         menu_background(pg);
         text_draw(pg, 16, 6, "CONTROLS", C_YELLOW);
         fill_rect(pg, 16, 16, 208, 1, C_CYAN);
-        for (int r = 0; r < CR_ROWS; r++) {
-            int y = 20 + r * 9, sel = r == row;
-            if (sel) fill_rect(pg, 6, y - 1, 228, 9, C_DARK);
-            text_draw(pg, 10, y, controls_label(r), sel ? C_WHITE : C_GREY);
+        for (int i = 0; i < CR_VISIBLE && top + i < CR_ROWS; i++) {
+            int r = top + i, y = 20 + i * 9, sel = r == row;
+            if (sel) fill_rect(pg, 4, y - 1, 228, 9, C_DARK);
+            text_draw(pg, 8, y, controls_label(r), sel ? C_WHITE : C_GREY);
             char v[16], b[20]; controls_value(r, v);
             if (r == CR_GUIDE) { v[0] = 'A'; v[1] = 0; }
+            int len = 0; while (v[len]) len++;
+            int sel_edit = sel && r < CR_CALIBRATE;
+            int pad = len <= 10;
             int n = 0;
-            if (sel && r < CR_CALIBRATE) { b[n++] = '<'; b[n++] = ' '; }
+            if (sel_edit) { b[n++] = '<'; if (pad) b[n++] = ' '; }
             for (const char *t = v; *t; t++) b[n++] = *t;
-            if (sel && r < CR_CALIBRATE) { b[n++] = ' '; b[n++] = '>'; }
+            if (sel_edit) { if (pad) b[n++] = ' '; b[n++] = '>'; }
             b[n] = 0;
-            text_draw(pg, sel && r < CR_CALIBRATE ? 120 : 136, y, b, sel ? C_YELLOW : C_CYAN);
+            int vx = sel_edit ? (pad ? 116 : (len > 11 ? 120 : 124)) : 132;
+            text_draw(pg, vx, y, b, sel ? C_YELLOW : C_CYAN);
         }
+        fill_rect(pg, 235, 20, 2, 89, C_DARK);
+        fill_rect(pg, 235, 20 + top * 89 / CR_ROWS, 2, 89 * CR_VISIBLE / CR_ROWS, C_CYAN);
+        if (top > 0) text_draw(pg, 231, 10, "^", C_CYAN);
+        if (top + CR_VISIBLE < CR_ROWS) text_draw(pg, 231, 109, "v", C_CYAN);
         char st[3][32]; controls_status(st);
-        for (int i = 0; i < 3; i++) if (st[i][0]) text_draw_center(pg, 120 + i * 8, st[i], i ? C_GREY : C_WHITE);
+        for (int i = 0; i < 3; i++) if (st[i][0]) text_draw_center(pg, 118 + i * 8, st[i], i ? C_GREY : C_WHITE);
         char rd[40]; controls_readout(rd);
         if (note && vblank_count - note_vb < 120) text_draw_center(pg, 143, note, C_YELLOW);
         else if (hold && profile.motion_mode) text_draw_center(pg, 143, "CALIBRATING...", C_YELLOW);

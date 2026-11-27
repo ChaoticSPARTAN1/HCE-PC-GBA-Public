@@ -282,7 +282,7 @@ def parking_meshes(meshes,folder):
                 radius=max(math.sqrt(sum((v[k]-pivot[k])**2 for k in range(3))) for v in turret)
                 for axis in (0,2):low[axis]=min(low[axis],pivot[axis]-radius);high[axis]=max(high[axis],pivot[axis]+radius)
             tier_proofs=[]
-            for filename in [folder/(key+'.json')]+sorted((folder/'tiers').glob('*/'+key+'.json')):
+            for filename in [folder/(key+'.json')]+sorted(p for p in (folder/'tiers').glob('*/'+key+'.json') if p.parent.name in ('cinematic','high','medium')):
                 variant=json.loads(filename.read_text());lo,hi=variant['bounds'];vp=variant['pivot'];n=variant['turret_vertices']
                 lo=list(lo);hi=list(hi)
                 if n:

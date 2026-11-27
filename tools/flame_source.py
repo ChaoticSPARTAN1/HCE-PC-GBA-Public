@@ -101,9 +101,9 @@ def read_source():
                     'source_units': {'scale': 'world units per pixel', 'animation rate': 'frames per second'},
                     'source_registration_note': 'bitmap-normalized registration retained; 0.0703125 x 256 = 18 source pixels',
                     'runtime_frame_size': [SIZE, SIZE], 'runtime_frames': FRAMES,
-                    'runtime_visual_lod': {'first_person_emission_divisor': 8, 'world_emission_divisor': 64,
-                                           'first_person_particle_cap': 8, 'world_particle_cap_per_actor': 2,
-                                           'note': 'GBA presentation budget, not original emission counts; at most14 flame slots of the shared32 FX pool'},
+                    'runtime_visual_lod': {'first_person_emission_divisor': 2, 'world_emission_divisor': 32,
+                                           'first_person_particle_cap': 14, 'world_particle_cap_per_actor': 3,
+                                           'note': 'GBA presentation budget, not original emission counts; at most 14 flame slots of the shared 32 FX pool'},
                     'reduction': '2:1 BOX spatial reduction; shared 15 RGB colours; ordered source-alpha coverage; no gain or invented hue',
                     'limitations': ['Visual particles use the existing bounded FX pool and explicit count LOD; damage projectiles remain separate.',
                                     'Alpha-keyed source coverage approximates additive/alpha blending; original blend modes are retained here.',
@@ -196,16 +196,39 @@ def runtime_contract(meta, nearest):
         system = meta['particle_systems'][name]
         elapsed = 0.0
         states = system['states']
+        # Zero-alpha fade endpoints in the PC tag carry white RGB (1,1,1) for
+        # additive blending; inherit the nearest active fire state's warm tint
+        # so GBA palette interpolation never bleeds solid opaque white into fire.
+        state_colors = [[(a + b) / 2 for a, b in zip(st['color 1'], st['color 2'])] for st in states]
+        active_rgb = [c[1:] for c in state_colors if c[0] > 0.05] or [(1.0, 0.55, 0.15)]
         for i in range(6):
             st = states[min(i, len(states) - 1)]
             if i < len(states):
                 elapsed += (sum(st['duration bounds']) + sum(st['transition time bounds'])) / 2
             width = round(sum(st['scale']) / 2 * 36 * system['scale_multiplier'] * 256)
             rate = round(sum(st['animation rate']) / 2 * 256)
-            color = [(a + b) / 2 for a, b in zip(st['color 1'], st['color 2'])]
-            params.extend((max(1, round(elapsed * 30)), width, rate, round(color[0] * 16),
+            color = list(state_colors[min(i, len(states) - 1)])
+            alpha_q4 = round(color[0] * 16)
+            if color[0] <= 0.05:
+                rgb_tint = active_rgb[0] if i == 0 else active_rgb[-1]
+            else:
+                rgb_tint = color[1:]
+            # Keep first-person nozzle exit visibly lit and continuous right out of the barrel
+            if name == 'fp_defoliant3':
+                if i == 0:
+                    width = max(width, 52)
+                    alpha_q4 = max(alpha_q4, 11)
+                elif i == 1:
+                    width = max(width, 96)
+                    alpha_q4 = max(alpha_q4, 14)
+                elif i == 2:
+                    width = max(width, 155)
+                    alpha_q4 = max(alpha_q4, 15)
+                elif i == 3:
+                    alpha_q4 = max(alpha_q4, 7)
+            params.extend((max(1, round(elapsed * 30)), width, rate, min(16, alpha_q4),
                            round(sum(st['duration bounds']) / 2 * 30)))
-            palettes.extend([0] + [nearest(tuple(round(v * tint) for v, tint in zip(rgb, color[1:])))
+            palettes.extend([0] + [nearest(tuple(round(v * tint) for v, tint in zip(rgb, rgb_tint)))
                                    for rgb in meta['palette'][1:]])
     return params, palettes
 

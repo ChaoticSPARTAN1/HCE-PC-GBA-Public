@@ -521,7 +521,7 @@ void veh_physics(Vehicle *v) {
                 v->on_ground = 1;
             } else v->on_ground = 0;
             if (y8 < f + 24) { v->y = (f + 24) << 4; if (v->vy < 0) v->vy = 0; touch = 1; }   // the hull rests on the floor
-            v->ground_t = touch ? (v->ground_t < 255 ? v->ground_t + 1 : 255) : 0;
+            v->ground_t = (driven && touch) ? (v->ground_t < 255 ? v->ground_t + 1 : 255) : 0;
             if (!upending) v->pitch = approach(v->pitch, (s16)fatan2((ff > fb - 512 ? ff : fb) - fb, 223), 300);
         } else {
             s32 rest = driven ? (v->type == VT_WRAITH ? 128 : BANSHEE_HOVER8) : 0; // Wraith powered mass points: 0.5 wu

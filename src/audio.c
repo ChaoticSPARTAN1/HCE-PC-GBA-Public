@@ -230,6 +230,17 @@ void audio_ambient(int slot, int event, s32 vol) {
 IWRAM_CODE __attribute__((noinline, target("arm"))) static void mix_ambient(Voice *v, int slot) {   // IWRAM ARM: 2 voices x 224 samples per VBlank
     const s8 *p = v->pos;
     s32 cv = v->cvol, dv = v->vol - cv;
+    if (dv == 0 && v->end - p >= N) {
+        s16 *a = acc;
+        for (int i = 0; i < N; i += 4, p += 4, a += 4) {
+            a[0] += (p[0] * cv) >> 6;
+            a[1] += (p[1] * cv) >> 6;
+            a[2] += (p[2] * cv) >> 6;
+            a[3] += (p[3] * cv) >> 6;
+        }
+        v->pos = p;
+        return;
+    }
     for (int i = 0; i < N; i++) {
         if (p >= v->end) { amb_start(v, slot, amb_next(slot)); p = v->pos; }
         acc[i] += (*p++ * (cv + ((dv * i) >> 8))) >> 6;
@@ -320,7 +331,7 @@ IWRAM_CODE void audio_vblank(void) {
     REG_DMA1CNT = 0xB6400000;                  // enable, FIFO timing, repeat, 32-bit, fixed dest
     cur ^= 1;
     audio_observe_begin(t_in);
-    for (int i = 0; i < N; i++) acc[i] = 0;
+    { u32 *z = (u32 *)acc; for (int i = 0; i < N / 2; i += 4, z += 4) { z[0] = 0; z[1] = 0; z[2] = 0; z[3] = 0; } }
     for (int k = 0; k < VOICES; k++) {
         Voice *v = &voice[k];
         const s8 *p = v->pos;
@@ -330,7 +341,14 @@ IWRAM_CODE void audio_vblank(void) {
         int n = v->end - p;
         if (n > N) n = N;
         s32 vol = v->vol;
-        for (int i = 0; i < n; i++) acc[i] += (p[i] * vol) >> 6;
+        int i = 0;
+        for (; i + 4 <= n; i += 4) {
+            acc[i]     += (p[i]     * vol) >> 6;
+            acc[i + 1] += (p[i + 1] * vol) >> 6;
+            acc[i + 2] += (p[i + 2] * vol) >> 6;
+            acc[i + 3] += (p[i + 3] * vol) >> 6;
+        }
+        for (; i < n; i++) acc[i] += (p[i] * vol) >> 6;
         p += n;
         if (p >= v->end) {
             if (k == 4 && music_on) {          // chain the next music piece seamlessly
@@ -352,11 +370,18 @@ IWRAM_CODE void audio_vblank(void) {
     // Soft knee above +-96 (a quarter of the overshoot passes), then the hard
     // limit: stacked gunfire over the ambience no longer flat-tops into harsh clipping.
     s8 *out = mixbuf[cur];
-    for (int i = 0; i < N; i++) {
-        s32 a = acc[i];
-        if (a > 96) a = 96 + ((a - 96) >> 2);
-        else if (a < -96) a = -96 + ((a + 96) >> 2);
-        out[i] = a > 127 ? 127 : a < -128 ? -128 : a;
+    u32 *out32 = (u32 *)out;
+    const s16 *ap = acc;
+    for (int i = 0; i < N; i += 4, ap += 4) {
+        u32 pack = 0;
+        for (int j = 0; j < 4; j++) {
+            s32 a = ap[j];
+            if (a > 96) a = 96 + ((a - 96) >> 2);
+            else if (a < -96) a = -96 + ((a + 96) >> 2);
+            if (a > 127) a = 127; else if (a < -128) a = -128;
+            pack |= ((u32)(u8)(s8)a) << (j << 3);
+        }
+        *out32++ = pack;
     }
     audio_observe_end(t_in);
     if (dbg_audiotap) audiotap_copy(out);

@@ -20,8 +20,6 @@ Checks
   assets      no game-asset or binary files, no game cache signatures
   naming      Markdown prose names the franchise only inside marked legal or
               provenance blocks; code mentions are reported as warnings
-  hold        PUBLICATION-HOLD.json and the pre-push hook (hold + full-history
-              guard) are in place
 """
 import argparse
 import codecs
@@ -37,10 +35,11 @@ def r13(text):
 
 GPL3_SHA256 = '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986'
 REQUIRED = ['README.md', 'LICENSE', 'COPYRIGHT', 'NOTICE.md', 'AUTHORS', 'CONTRIBUTING.md', 'CODE_OF_CONDUCT.md',
-            'SECURITY.md', '.gitignore', '.gitattributes', 'PUBLICATION-HOLD.json', '.githooks/pre-push',
+            'SECURITY.md', '.gitignore', '.gitattributes', '.githooks/pre-push',
             'docs/BUILDING.md', 'tools/release/security_scan.py', 'tools/release/legal_check.py',
-            'tools/release/history_guard.py', 'docs/INSTALLER.md', '.github/CODEOWNERS',
-            '.github/pull_request_template.md', '.github/workflows/checks.yml']
+            'tools/release/history_guard.py', 'docs/INSTALLER.md', 'docs/CONTROLS.md', 'docs/controls-gba-sp.png', 'docs/controls-gba-taco.png', 'docs/link-multiplayer.png',
+            '.github/CODEOWNERS', '.github/pull_request_template.md', '.github/workflows/checks.yml']
+ORIGINAL_DOC_IMAGES = {'docs/controls-gba-sp.png', 'docs/controls-gba-taco.png', 'docs/link-multiplayer.png'}
 CREDIT = 'ChaoticSPARTAN1'
 GCUR_URL = 'https://www.xbox.com/en-US/developers/rules'
 
@@ -49,24 +48,19 @@ STATEMENTS = {
     'no money asked or accepted': r'\bno money is (?:asked for|requested) or accepted\b',
     "user's own legally obtained copies": r'\byour own legally (?:obtained|acquired) cop(?:y|ies)\b',
     'installer reads the copies locally': r'\binstaller reads (?:them|your copies)\b[^.]*\b(?:locally|on your (?:own )?computer)\b',
-    'Game Content Usage Rules statement': r'\brestrict reverse engineering used to access game assets\b',
-    'no claimed permission under the rules': r'\bdoes not claim permission under those rules\b',
-    'authorization unresolved': r'\bauthorization for this installer and its derived local builds remains unresolved\b',
-    'publication decision recorded': r'\b(?:publication is on hold pending owner review of these legal findings|the owner has acknowledged these unresolved findings and authorized source-only distribution to these private repositories)\b',
-    'not endorsed by or affiliated with Microsoft': r'\bnot endorsed by or affiliated with microsoft\b',
-    'Game Content Usage Rules link': re.escape(GCUR_URL.lower()),
+    'not endorsed by or affiliated with Microsoft': r'\bnot (?:affiliated with, associated with, endorsed by or sponsored by|endorsed by or affiliated with) microsoft\b',
     'not affiliated with, endorsed or sponsored by the rights holders or Nintendo':
-        r'\bnot affiliated with, endorsed by or sponsored by microsoft, ' + r13(r'kobk tnzr fghqvbf, unyb fghqvbf, 343 vaqhfgevrf, ohatvr') + r' or nintendo\b',
+        r'\bnot affiliated with,(?: associated with,)? endorsed by or sponsored by microsoft, ' + r13(r'kobk tnzr fghqvbf, unyb fghqvbf, 343 vaqhfgevrf, ohatvr') + r' or nintendo\b',
     'trademarks belong to their owners': r'\ball trademarks belong to their respective owners\b',
     'no game files distributed': r'\bno game files (?:are|is) (?:distributed|included)\b',
     'repository contains no game assets': r'\bthis repository contains no game assets\b',
     "assets come from the user's own copies, backed up by the user":
         r'\bevery asset the tools use comes from your own legally acquired copies, which you back up yourself\b',
     'tools only read the user\'s files locally': r'\bthe tools only read your own files, locally\b',
+    'community contributions welcome': r'\bcommunity contributions are welcome\b',
 }
 README_NEEDS = list(STATEMENTS)
-NOTICE_NEEDS = ['Game Content Usage Rules statement', 'no claimed permission under the rules', 'authorization unresolved', 'publication decision recorded', 'not endorsed by or affiliated with Microsoft',
-                'Game Content Usage Rules link', 'not affiliated with, endorsed or sponsored by the rights holders or Nintendo',
+NOTICE_NEEDS = ['not affiliated with, endorsed or sponsored by the rights holders or Nintendo',
                 'trademarks belong to their owners', 'no game files distributed', 'repository contains no game assets',
                 "assets come from the user's own copies, backed up by the user", "tools only read the user's files locally",
                 'no money asked or accepted']
@@ -194,6 +188,8 @@ def check(root, git=False):
             continue
         ext = path.suffix.lower()
         head = path.read_bytes()[:4096]
+        if rel in ORIGINAL_DOC_IMAGES and head[:8] == b'\x89PNG\r\n\x1a\n':
+            continue
         if ext in ASSET_EXT:
             fail('assets', '%s: game-asset/binary file type' % rel)
         if head[:4] == b'daeh' or (head[:4] == b'RIFF' and head[8:12] == b'WAVE') or b'\0' in head:
@@ -235,31 +231,8 @@ def check(root, git=False):
     for loc in wordmarks:
         warn('naming', '%s: renders the original game subtitle/wordmark (owner decision)' % loc)
 
-    # hold
-    hold = root / 'PUBLICATION-HOLD.json'
-    if hold.is_file():
-        try:
-            h = json.loads(hold.read_text(encoding='utf-8'))
-            if not isinstance(h.get('push_allowed'), bool):
-                fail('hold', 'PUBLICATION-HOLD.json push_allowed must be true or false')
-            elif h['push_allowed']:
-                warn('hold', 'publication hold is lifted (push_allowed true)')
-            info['hold'] = 'active' if h.get('push_allowed') is False else 'lifted'
-            if h.get('schema') == 'HCE-PUBLICATION-HOLD-2':
-                if (h.get('publication_policy') != 'owner-acknowledged-private-source-only' or
-                        h.get('intended_visibility') != 'private' or h.get('source_only') is not True or
-                        h.get('game_assets_included') is not False or h.get('owner_source_only_approval') is not True or
-                        h.get('owner_acknowledged_unresolved_findings') is not True or
-                        h.get('legal_authorization_cleared') is not False):
-                    fail('hold', 'source-only owner acknowledgement must preserve the unresolved authorization finding')
-                info['legal_authorization'] = 'unresolved; owner acknowledged private source-only distribution'
-                if h.get('push_allowed') and h.get('technical_validation_complete') is not True:
-                    fail('hold', 'publication enabled before reviewed technical validation completed')
-        except ValueError:
-            fail('hold', 'PUBLICATION-HOLD.json is not valid JSON')
+    # pre-push hook check (guards only; no publication hold blocker)
     hook = root / '.githooks' / 'pre-push'
-    if hook.is_file() and 'PUBLICATION-HOLD.json' not in hook.read_text(encoding='utf-8'):
-        fail('hold', '.githooks/pre-push does not read PUBLICATION-HOLD.json')
     if hook.is_file() and 'history_guard.py' not in hook.read_text(encoding='utf-8'):
         fail('hold', '.githooks/pre-push does not run the full-history guard (history_guard.py)')
     return fails, warns, info

@@ -83,7 +83,7 @@ LANE_WORD = re.compile(w(r'(?i)\b', 'la', r'nes?\b'))
 SPATIAL_WORD_FILES = {
     # Reviewed physical firing corridors and geometry locals, not work metadata.
     # Only this exact LF-normalized content is exempt from the spatial pattern.
-    'tools/vehicle_spawn_layout.py': 'b58765cc3acd58580e1675dee698785cc65bbd978c2218b6837fab07cde96ec5',
+    'tools/vehicle_spawn_layout.py': '395e237526f3825904685f615e3e4fcc87a94c05e196e8273a560be36e683036',
 }
 SESSION_ID = re.compile(r'\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b')
 
@@ -205,12 +205,17 @@ def tracked_files(root):
     return [root / p for p in out.decode('utf-8').split('\0') if p]
 
 
+ORIGINAL_DOC_IMAGES = {'docs/controls-gba-sp.png', 'docs/controls-gba-taco.png', 'docs/link-multiplayer.png'}
+
+
 def scan_file(rel, data, identity):
     """Every check for one file (path + content). Returns [(rel, line, category, detail)]."""
     findings = []
     ext = Path(rel).suffix.lower()
     size = len(data)
     head = data[:8192]
+    if rel in ORIGINAL_DOC_IMAGES and head.startswith(b'\x89PNG\r\n\x1a\n') and size <= 160 * 1024:
+        return findings
     if CREDENTIAL_NAMES.search(rel):
         findings.append((rel, 0, 'credential', 'credential-type file name'))
     if INTERNAL_FILE.search(rel):

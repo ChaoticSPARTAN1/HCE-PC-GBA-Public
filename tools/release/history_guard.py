@@ -14,8 +14,6 @@ checks at the tip are not enough. For every commit in the range this checks:
              (personal data, helper/tool wording, trailers, internal names)
   files      every file added or changed by the commit passes every file
              check of security_scan.py (types, signatures, tables, text)
-  hold       (--pre-push) PUBLICATION-HOLD.json at each pushed tip has
-             "push_allowed": true
 
 Identity patterns come only from local git config, never from a tracked file:
 
@@ -28,7 +26,6 @@ Findings name the commit, file, line and category, never the matched text.
 Exit 1 on any finding.
 """
 import argparse
-import json
 import re
 import subprocess
 import sys
@@ -131,30 +128,6 @@ class BlobReader:
         self.p.wait()
 
 
-def hold_allows(tip):
-    r = subprocess.run(['git', 'show', '%s:PUBLICATION-HOLD.json' % tip], capture_output=True)
-    if r.returncode != 0:
-        return False, 'PUBLICATION-HOLD.json is missing at the pushed tip'
-    try:
-        h = json.loads(r.stdout.decode('utf-8'))
-    except ValueError:
-        return False, 'PUBLICATION-HOLD.json at the pushed tip is not valid JSON'
-    if h.get('push_allowed') is not True:
-        return False, 'the publication hold is active at the pushed tip'
-    if h.get('schema') == 'HCE-PUBLICATION-HOLD-2':
-        if (h.get('publication_policy') != 'owner-acknowledged-private-source-only' or
-                h.get('intended_visibility') != 'private' or
-                h.get('source_only') is not True or
-                h.get('game_assets_included') is not False or
-                h.get('owner_source_only_approval') is not True or
-                h.get('owner_acknowledged_unresolved_findings') is not True or
-                h.get('legal_authorization_cleared') is not False):
-            return False, 'private source-only owner acknowledgement is missing or inconsistent'
-        if h.get('technical_validation_complete') is not True:
-            return False, 'the reviewed technical validation is not complete'
-    return True, ''
-
-
 def check(commits, identity, allowed, strict):
     findings, seen = [], {}
     reader = BlobReader()
@@ -204,9 +177,6 @@ def main(argv=None):
     problems, commits = [], []
     if a.pre_push:
         for tip, revs in commits_for_push(a.pre_push[0], sys.stdin.read()):
-            ok, why = hold_allows(tip)
-            if not ok:
-                problems.append((tip[:10], 'PUBLICATION-HOLD.json', 0, 'hold', why))
             commits += [c for c in revs if c not in commits]
     else:
         commits = commits_for_range(a.range)

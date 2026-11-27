@@ -416,19 +416,26 @@ def main():
         row('weapons/flash_layers.json', not problems, '; '.join(problems[:4]) or '%d layers for %d weapons' % (n, len(d)))
     mj = OUT / 'weapons/melee.json'
     if mj.is_file():
-        d = json.loads(mj.read_text()).get('weapons', {})
+        mroot = json.loads(mj.read_text())
+        d = mroot.get('weapons', {})
+        expected_n = mroot.get('frames_per_weapon', 8)
         problems = []
         for wname, e in d.items():
             union = set()
             if not e.get('armor_mask_exact') or set(e.get('source_armor_masks_sha256',{}))!=set(e.get('files',[])):
                 problems.append(wname+' source melee armor-mask receipt missing')
+            if len(e.get('files', [])) != expected_n:
+                problems.append('%s has %d frames (expected %d)' % (wname, len(e.get('files', [])), expected_n))
             for f in e.get('files', []):
                 fp = OUT / 'weapons' / f
                 if not fp.is_file():
                     problems.append('missing ' + f)
                     continue
                 im, cols, partial = colours(fp)
-                mask=bytes(bool(p[3] and p[:3] in TEAM_KEYS) for p in im.convert('RGBA').getdata())
+                pixels = list(im.convert('RGBA').getdata())
+                if sum(1 for p in pixels if p[3] > 0) < 1200:
+                    problems.append('%s blank/clipped' % f)
+                mask=bytes(bool(p[3] and p[:3] in TEAM_KEYS) for p in pixels)
                 if hashlib.sha256(mask).hexdigest()!=e.get('source_armor_masks_sha256',{}).get(f):
                     problems.append(f+' source armor mask differs')
                 union |= cols
@@ -436,7 +443,7 @@ def main():
                     problems.append('%s size/alpha' % f)
             if len(union) > 15:
                 problems.append('%s %d colours' % (wname, len(union)))
-        row('weapons/melee.json', not problems, '; '.join(problems[:4]) or '%d weapons x 4 frames' % len(d))
+        row('weapons/melee.json', not problems, '; '.join(problems[:4]) or '%d weapons x %d frames' % (len(d), expected_n))
     fj = OUT / 'sprites/flame.json'
     if fj.is_file():
         d = json.loads(fj.read_text())

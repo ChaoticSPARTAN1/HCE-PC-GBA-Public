@@ -162,6 +162,10 @@ EWRAM_BSS static u16 bot_path[MAX_ACTORS][24];   // planned nav nodes (EWRAM: IW
 EWRAM_BSS s8 actor_veh[MAX_ACTORS];
 EWRAM_BSS u8 actor_seat[MAX_ACTORS];
 EWRAM_BSS static s16 veh_wait[MAX_ACTORS];   // ticks before this actor may enter again (bots: before they look for one)
+EWRAM_BSS static s8 bot_veh_want[MAX_ACTORS]; // cached target vehicle index for on-foot bot search
+EWRAM_BSS static u32 bot_plan_tick;           // stagger full pathfinds to at most one bot per tick
+typedef struct { s32 x, y, z, fceil, fy; u8 crouch, ceiling, valid; } ActorColRest;
+EWRAM_BSS static ActorColRest act_col_rest[MAX_ACTORS];
 static void veh_unseat(Actor *a);
 static void veh_hit(Vehicle *v, int attacker, int amount, int smul, int hmul);
 static void veh_proj_tick(Proj *p, const V3 *a, const V3 *b);
@@ -366,7 +370,7 @@ static void melee_visual(const Actor *a) {
     ActorVis *v = &avis[a - act];
     reload_visual_cancel(a);
     int w = a->weapon[a->cur];
-    v->melee = w < NUM_W ? vm_melee_timing[w * 5] : 0;
+    v->melee = w < NUM_W ? vm_melee_timing[w * (VM_MELEE_FRAMES + 1)] : 0;
     v->body_melee = w < NUM_W ? player_anim[(w * 8 + PLAYER_MELEE) * 3 + 2] : 0;
     v->body_fire = 0;
     v->fire = v->flash = 0;
@@ -1125,6 +1129,8 @@ static int do_melee(Actor *a, int force) {
         if (dx * dx + dz * dz < reach * reach && dy < 120 && dy > -120) {
             s16 ang = (s16)(fatan2(dx, dz) - a->yaw);
             if (ang > -5000 && ang < 5000) {
+                V3 mp = { x8(a), y8(a) + 130, z8(a) }, mq = { x8(v), y8(v) + 130, z8(v) };
+                if (!col_los(&mp, &mq)) continue;
                 // from behind is an instant kill, as in Halo
                 s16 back = (s16)(v->yaw - a->yaw);
                 dmg_src(x8(a), y8(a) + 130, z8(a), DK_MELEE);
@@ -1254,7 +1260,7 @@ static void update_projectiles(void) {
                 if (p->bounces && p->target != 255 && act[p->target].alive) {   // stuck to someone: the full blast is theirs (CE: always a kill)
                     Actor *v = &act[p->target];
                     dmg_src(p->x >> 4, p->y >> 4, p->z >> 4, DK_SPLASH); dmg_icon = ICON_KILL_PLASMA_STICK;
-                    damage(v, p->owner, 400, 4, 4, 0);
+                    damage(v, p->owner, 500, 4, 4, 0);
                 }
             }
             next_splash_icon = p->type == P_FRAG ? ICON_KILL_FRAG : p->type == P_PNADE ? (p->target != 255 ? ICON_KILL_PLASMA_STICK : ICON_KILL_EXPLOSION) :
@@ -1366,17 +1372,26 @@ static void update_projectiles(void) {
         if (p->type == P_FRAG) continue;
         if (p->type >= P_VBOLT) { veh_proj_tick(p, &a, &b); continue; }
         if (p->type == P_PNADE) {
+            s32 r2 = (RADIUS8 + 20) * (RADIUS8 + 20);
+            s32 sx = b.x - a.x, sz = b.z - a.z, ss = sx * sx + sz * sz;
             for (int j = 0; j < nact; j++) {
                 Actor *v = &act[j];
                 if (j == p->owner || !v->alive) continue;
-                s32 dx = b.x - x8(v), dz = b.z - z8(v), dy = b.y - y8(v);
-                if (dx * dx + dz * dz < (RADIUS8 + 20) * (RADIUS8 + 20) && dy > -10 && dy < HEIGHT8 + 10) {
+                s32 ax_ = x8(v) - a.x, az_ = z8(v) - a.z;
+                s32 t = ss ? ((ax_ * sx + az_ * sz) << 8) / ss : 256;
+                if (t < 0) t = 0; else if (t > 256) t = 256;
+                s32 hx = a.x + ((sx * t) >> 8), hz = a.z + ((sz * t) >> 8);
+                s32 hy = a.y + (((b.y - a.y) * t) >> 8);
+                s32 dx = hx - x8(v), dz = hz - z8(v), dy = hy - y8(v);
+                if (dx * dx + dz * dz < r2 && dy > -10 && dy < HEIGHT8 + 10) {
                     // stick at the hit point: offset from the victim's feet (Q8), on the body
                     s32 h = dy < 20 ? 20 : dy > HEIGHT8 - 10 ? HEIGHT8 - 10 : dy;
                     s32 l = dx * dx + dz * dz, ox = dx, oz = dz;
                     if (l > RADIUS8 * RADIUS8) { s32 r = (s32)isqrt((u32)l); ox = dx * RADIUS8 / r; oz = dz * RADIUS8 / r; }
                     p->bounces = 1; p->target = j; p->vx = ox; p->vy = h; p->vz = oz;
-                    sfx_event(EV_PLASMA_STICK, player_dist8(b.x, b.y, b.z), 2);
+                    if (p->life > 45) p->life = 45;
+                    else if (p->life < 20) p->life = 20;
+                    sfx_event(EV_PLASMA_STICK, player_dist8(hx, hy, hz), 2);
                     if (j == local_player) { message("STUCK", "!"); stuck_flash = 20; }
                     break;
                 }
@@ -1869,8 +1884,10 @@ static void emit_flame_fx(void) {
         if (col_ray(&eye,&nozzle,&hit,&normal)) continue;
         Fx *f=spawn_fx(nozzle.x,nozzle.y,nozzle.z,system ? FX_FLAME_WORLD : FX_FLAME_FP);
         if (!f) continue;
-        s32 speed=flame_visual_speed[system],horizontal=(speed*cp)>>14;
-        f->vx=(horizontal*sn)>>14;f->vy=(speed*sp)>>14;f->vz=(horizontal*cs)>>14;
+        s32 speed=system ? flame_visual_speed[1] : 560,horizontal=(speed*cp)>>14;
+        s32 jyaw=a->yaw + (s32)((((tick*73 + owner*31) & 31) - 16) * 18);
+        s32 jsn=fsin(jyaw),jcs=fcos(jyaw);
+        f->vx=(horizontal*jsn)>>14;f->vy=((speed*sp)>>14) + (((tick*19) & 15) - 6);f->vz=(horizontal*jcs)>>14;
         f->frame=owner;
     }
 }
@@ -2172,7 +2189,7 @@ static s32 veh_touch(const Vehicle *v, const Actor *t, s32 *nx, s32 *nz) {
     if (!(dbg_veh_touch_off&1)) {
         const s16 *bounds=veh_actor_bound[v->type];
         s32 dx=x8(t)-(v->x>>4),dz=z8(t)-(v->z>>4),y=y8(t)-(v->y>>4),r=bounds[0]+RADIUS8;
-        if (bounds[0] && (dx>r || dx<-r || dz>r || dz<-r || y>bounds[2] || y+HEIGHT8<bounds[1])) {
+        if (bounds[0] && (dx>r || dx<-r || dz>r || dz<-r || y>bounds[2]+48 || y+HEIGHT8<bounds[1])) {
             dbg_veh_touch[1]++;return 0;
         }
     }
@@ -2181,7 +2198,7 @@ static s32 veh_touch(const Vehicle *v, const Actor *t, s32 *nx, s32 *nz) {
         s32 sx, sy, sz;
         veh_sphere_world(v, k, &sx, &sy, &sz);
         s32 r = veh_sph[v->type][k].r;
-        if (y8(t) > sy + r || y8(t) + HEIGHT8 < sy - r) continue;
+        if (y8(t) > sy + r + 48 || y8(t) + HEIGHT8 < sy - r) continue;
         s32 dx = x8(t) - sx, dz = z8(t) - sz, rr = r + RADIUS8;
         if (dx > rr || dx < -rr || dz > rr || dz < -rr) continue;
         u32 squared=(u32)(dx*dx+dz*dz);
@@ -2429,7 +2446,19 @@ static void veh_tick(void) {
                 if (j == local_player || drv == local_player) sfx(SFX_HIT, 0);
                 continue;
             }
-            t->x += (nx * deep) >> 8; t->z += (nz * deep) >> 8;   // actor vs hull: pushed out (Q8 -> Q12)
+            // Clean multi-sphere separation: push out + cancel inward velocity + wall clamp.
+            for (int pass = 0; pass < 2; pass++) {
+                s32 step = deep + 4;
+                t->x += (nx * step) >> 8; t->z += (nz * step) >> 8;
+                s32 vn = (t->vx * nx + t->vz * nz) >> 12;
+                if (vn < 0) { t->vx -= (vn * nx) >> 12; t->vz -= (vn * nz) >> 12; }
+                if (pass == 0) { deep = veh_touch(v, t, &nx, &nz); if (!deep) break; }
+            }
+            {
+                V3 cp = { t->x >> 4, t->y >> 4, t->z >> 4 }; int cg = 0;
+                col_slide(&cp, RADIUS8, t->crouch ? 128 : HEIGHT8, &cg);
+                t->x = (cp.x << 4) | (t->x & 15); t->z = (cp.z << 4) | (t->z & 15);
+            }
         }
         for (int s = 0; s < VEH_SEATS; s++) if (v->seat[s] >= 0) veh_snap(&act[v->seat[s]]);
     }
@@ -2626,8 +2655,9 @@ static void move_actor(Actor *a, const Cmd *c) {
     // Fast moves (knockback, long falls) could carry the body past a thin wall
     // in one tick, beyond what the one-sided sphere push-out can catch: sweep
     // the move with rays at two body heights and stop short of any wall.
-    s32 mx = a->vx < 0 ? -a->vx : a->vx, mz = a->vz < 0 ? -a->vz : a->vz;
-    if (mx + mz > (RADIUS8 / 2) << 4) {
+    // Exact Euclidean speed check (avoid triggering 2 thin-wall ray sweeps on normal 45-deg walking).
+    s32 v2 = ((a->vx * a->vx + a->vz * a->vz) >> 8);
+    if (v2 > (RADIUS8 / 2) * (RADIUS8 / 2)) {
         static const s16 sweep_h[2] = { 90, 128 };          // mid-body; feet + step + radius
         for (int k = 0; k < 2; k++) {
             V3 s0 = { ox >> 4, (oy >> 4) + sweep_h[k], oz >> 4 }, s1 = { a->x >> 4, (a->y >> 4) + sweep_h[k], a->z >> 4 }, h, n;
@@ -2641,14 +2671,28 @@ static void move_actor(Actor *a, const Cmd *c) {
     }
     V3 p = { a->x >> 4, a->y >> 4, a->z >> 4 };
     int g = !a->on_ground && a->vy > 0;                  // only a rising body is pushed down by ceilings
-    col_slide(&p, RADIUS8, a->crouch ? 128 : HEIGHT8, &g);
-    a->x = (p.x << 4) | (a->x & 15); a->z = (p.z << 4) | (a->z & 15);
-    if ((p.y << 4) < (a->y & ~15)) { a->y = p.y << 4; if (a->vy > 0) a->vy = 0; }
-    s32 fy; s16 ny;
+    s32 fceil = ((oy > a->y ? oy : a->y) >> 4) + 64;
+    ActorColRest *acr = &act_col_rest[a - act];
+    s32 fy = 0; s16 ny = 4096;
     int was = a->on_ground;
     a->on_ground = 0;
     s32 fy_dbg = -32768; int found_dbg = 0;
-    if ((found_dbg = col_floor(p.x, ((oy > a->y ? oy : a->y) >> 4) + 64, p.z, &fy, &ny))) {
+    if (acr->valid && acr->x == p.x && acr->y == p.y && acr->z == p.z &&
+        acr->fceil == fceil && acr->crouch == a->crouch && acr->ceiling == (u8)g) {
+        found_dbg = 1; fy = acr->fy;
+    } else {
+        s32 sx0 = p.x, sy0 = p.y, sz0 = p.z;
+        int g0 = g;
+        col_slide(&p, RADIUS8, a->crouch ? 128 : HEIGHT8, &g);
+        a->x = (p.x << 4) | (a->x & 15); a->z = (p.z << 4) | (a->z & 15);
+        if ((p.y << 4) < (a->y & ~15)) { a->y = p.y << 4; if (a->vy > 0) a->vy = 0; }
+        s32 fceil2 = ((oy > a->y ? oy : a->y) >> 4) + 64;
+        found_dbg = col_floor(p.x, fceil2, p.z, &fy, &ny);
+        if (found_dbg && p.x == sx0 && p.y == sy0 && p.z == sz0 && fceil2 == fceil) {
+            *acr = (ActorColRest){ sx0, sy0, sz0, fceil, fy, a->crouch, (u8)g0, 1 };
+        } else acr->valid = 0;
+    }
+    if (found_dbg) {
         fy_dbg = fy;
         s32 feet = a->y >> 4;
         if (a->vy <= 0 && (feet <= fy + 2 || (was && feet - fy < 40))) {
@@ -2777,11 +2821,17 @@ static void actor_tick(Actor *a, const Cmd *c) {
 }
 
 // ---------------------------------------------------------------- bots
-static int nearest_node(s32 x, s32 y, s32 z) {
+__attribute__((target("arm"), noinline)) static int nearest_node(s32 x, s32 y, s32 z) {
     int best = 0; s32 bd = 0x7FFFFFFF;
-    for (int i = 0; i < NAV_NODES; i++) {
-        s32 dx = nav_nodes[i * 3] - x, dy = nav_nodes[i * 3 + 1] - y, dz = nav_nodes[i * 3 + 2] - z;
-        s32 d = (dx < 0 ? -dx : dx) + (dz < 0 ? -dz : dz) + (dy < 0 ? -dy : dy) * 3;
+    const s16 *nn = nav_nodes;
+    for (int i = 0, n = NAV_NODES; i < n; i++, nn += 3) {
+        s32 dx = nn[0] - x; if (dx < 0) dx = -dx;
+        if (dx >= bd) continue;
+        s32 dz = nn[2] - z; if (dz < 0) dz = -dz;
+        s32 d = dx + dz;
+        if (d >= bd) continue;
+        s32 dy = nn[1] - y; if (dy < 0) dy = -dy;
+        d += dy * 3;
         if (d < bd) { bd = d; best = i; }
     }
     return best;
@@ -2790,7 +2840,7 @@ static int nearest_node(s32 x, s32 y, s32 z) {
 // Where a bot starts its route: the nearest node it can actually see (clear
 // mid-body line), so it never heads into the wall between it and a closer
 // node on the far side. Up to 4 candidates, nearest first; else the nearest.
-static int nearest_visible_node(const Actor *a) {
+__attribute__((target("arm"), noinline)) static int nearest_visible_node(const Actor *a) {
     u16 cand[4]; s32 cd[4]; int nc = 0;
     int vi=actor_veh[a-act],driving=vi>=0 && actor_seat[a-act]==SEAT_DRIVER;
     s32 ox=x8(a),oy=y8(a),oz=z8(a),height=90;
@@ -2798,13 +2848,22 @@ static int nearest_visible_node(const Actor *a) {
         ox=veh[vi].x>>4;oy=veh[vi].y>>4;oz=veh[vi].z>>4;
         height=veh_info[veh[vi].type].height8/2;
     }
-    for (int i = 0; i < NAV_NODES; i++) {
-        s32 dx = nav_nodes[i * 3] - ox, dy = nav_nodes[i * 3 + 1] - oy, dz = nav_nodes[i * 3 + 2] - oz;
-        s32 d = (dx < 0 ? -dx : dx) + (dz < 0 ? -dz : dz) + (dy < 0 ? -dy : dy) * 3;
-        int k = nc < 4 ? nc++ : 4;
-        if (k == 4) { if (d >= cd[3]) continue; k = 3; }
+    const s16 *nn = nav_nodes;
+    int n_nodes = NAV_NODES;
+    s32 cd3 = 0x7FFFFFFF;
+    for (int i = 0; i < n_nodes; i++, nn += 3) {
+        s32 dx = nn[0] - ox; if (dx < 0) dx = -dx;
+        if (dx >= cd3) continue;
+        s32 dz = nn[2] - oz; if (dz < 0) dz = -dz;
+        s32 d = dx + dz;
+        if (d >= cd3) continue;
+        s32 dy = nn[1] - oy; if (dy < 0) dy = -dy;
+        d += dy * 3;
+        if (d >= cd3) continue;
+        int k = nc < 4 ? nc++ : 3;
         while (k > 0 && cd[k - 1] > d) { cd[k] = cd[k - 1]; cand[k] = cand[k - 1]; k--; }
         cd[k] = d; cand[k] = i;
+        if (nc == 4) cd3 = cd[3];
     }
     for (int k = 0; k < nc; k++) {
         int i = cand[k];
@@ -2813,6 +2872,7 @@ static int nearest_visible_node(const Actor *a) {
     }
     return nc ? cand[0] : 0;
 }
+EWRAM_BSS volatile s16 dbg_goal[2];       // harness (reachtest): [0] 1 = actor 1 heads for pickup [1] and takes it
 volatile u16 dbg_stuck;           // harness: stuck events seen (debug counter, not sim state)
 
 #define NAV_NONE 0xFFFF
@@ -2824,49 +2884,109 @@ EWRAM_BSS static u32 nav_done[(MAP_MAX_NAV_NODES + 31) / 32];   // bitset (EWRAM
 // Simulation/path search and rendering run sequentially. Keep the shared
 // collision candidates/open list alive only until simulation returns; far
 // clusters are rebuilt and consumed within render_end before the next tick.
-#define NAV_RENDER_SCRATCH_COUNT ((MAP_MAX_NAV_NODES > MAP_MAX_CLUSTERS) ? MAP_MAX_NAV_NODES : MAP_MAX_CLUSTERS)
+#define NAV_RENDER_SCRATCH_RAW ((MAP_MAX_NAV_NODES > MAP_MAX_CLUSTERS) ? MAP_MAX_NAV_NODES : MAP_MAX_CLUSTERS)
+#define NAV_RENDER_SCRATCH_COUNT (NAV_RENDER_SCRATCH_RAW > 576 ? NAV_RENDER_SCRATCH_RAW : 576)
 EWRAM_BSS u16 nav_open[NAV_RENDER_SCRATCH_COUNT] __attribute__((aligned(4)));
 extern u16 far_clus[NAV_RENDER_SCRATCH_COUNT] __attribute__((alias("nav_open")));
 // Edge costs (length >> 4, + 1, at most 255) are cooked per map (tools/pack_maps.py).
 #define nav_ecost (map_cur.nav_ecost)
 static u8 map_style_for = 0xFF;                     // map whose streak colours are loaded
 
-// Dijkstra over the cooked graph with cached edge costs; the frontier is a
-// short open list instead of a scan over every node per step.
-static void plan_path(Actor *a, int goal) {
+// Admissible 3D octile heuristic matching nav_ecost = (length >> 4) + 1.
+static inline u32 nav_heur(const s16 *nn, int v, s32 gx, s32 gy, s32 gz) {
+    s32 dx = nn[v * 3] - gx; if (dx < 0) dx = -dx;
+    s32 dy = nn[v * 3 + 1] - gy; if (dy < 0) dy = -dy;
+    s32 dz = nn[v * 3 + 2] - gz; if (dz < 0) dz = -dz;
+    s32 hi = dx > dz ? dx : dz;
+    if (dy > hi) hi = dy;
+    return (u32)(hi + ((dx + dy + dz - hi) >> 2)) >> 4;
+}
+
+// Binary-heap shortest path in ROM ARM: admissible 3D octile A* on non-teleporter
+// maps, pure Dijkstra (h=0) on teleporter maps where 3D distance is not admissible.
+// On disconnected maps (boardingaction/putput/deathisland roofs), wandering bots
+// walk to the reachable node closest to the goal instead of stalling and thrashing.
+__attribute__((target("arm"), noinline)) static void plan_path(Actor *a, int goal) {
+    bot_plan_tick = tick;
     int start = nearest_visible_node(a);
-    int avoid = tick < a->bad_until;                   // an edge this bot got stuck on recently
-    int riding = actor_veh[a-act];
-    int driving = riding >= 0 && actor_seat[a-act] == SEAT_DRIVER;
-    for (int i = 0; i < NAV_NODES; i++) { nav_cost[i] = 0xFFFF; nav_prev[i] = NAV_NONE; }
-    for (int i = 0; i < (NAV_NODES + 31) / 32; i++) nav_done[i] = 0;
-    u16 *open = nav_open; int nopen = 1;
-    open[0] = start; nav_cost[start] = 0;
+    if (start == goal) { a->path_len = 1; a->path_pos = 0; APATH(a)[0] = (u16)goal; return; }
+    int avoid = tick < a->bad_until;
+    int riding = actor_veh[a - act];
+    int driving = riding >= 0 && actor_seat[a - act] == SEAT_DRIVER;
+    int use_h = (map_cur.n_tp == 0);
+    const s16 *nn = nav_nodes;
+    s32 gx = nn[goal * 3], gy = nn[goal * 3 + 1], gz = nn[goal * 3 + 2];
+    int n_nodes = NAV_NODES;
+    dma3_fill32(nav_cost, 0xFFFFFFFFu, (n_nodes + 1) >> 1);
+    dma3_fill32(nav_prev, 0xFFFFFFFFu, (n_nodes + 1) >> 1);
+    dma3_fill32(nav_done, 0, (n_nodes + 31) >> 5);
+    u16 *heap = nav_open; int nopen = 0;
+    nav_cost[start] = 0;
+    heap[nopen++] = (u16)start;
+    const u16 *nstart = nav_start, *nlist = nav_list;
+    const u8 *necost = nav_ecost, *nkind = map_cur.nav_kind;
+    int best_u = start; u32 best_d = 0xFFFFFFFFu;
     while (nopen) {
-        int bi = 0; u16 bc = nav_cost[open[0]];
-        for (int i = 1; i < nopen; i++) if (nav_cost[open[i]] < bc) { bc = nav_cost[open[i]]; bi = i; }
-        int u = open[bi];
-        open[bi] = open[--nopen];
+        int u = heap[0];
+        int last = heap[--nopen];
+        if (nopen) {
+            u32 lf = (u32)nav_cost[last] + (use_h ? nav_heur(nn, last, gx, gy, gz) : 0u);
+            int i = 0;
+            for (;;) {
+                int l = (i << 1) + 1;
+                if (l >= nopen) break;
+                int best = l;
+                u32 bf = (u32)nav_cost[heap[l]] + (use_h ? nav_heur(nn, heap[l], gx, gy, gz) : 0u);
+                int r = l + 1;
+                if (r < nopen) {
+                    u32 rf = (u32)nav_cost[heap[r]] + (use_h ? nav_heur(nn, heap[r], gx, gy, gz) : 0u);
+                    if (rf < bf) { best = r; bf = rf; }
+                }
+                if (lf <= bf) break;
+                heap[i] = heap[best];
+                i = best;
+            }
+            heap[i] = (u16)last;
+        }
+        if (nav_done[u >> 5] & (1u << (u & 31))) continue;
         if (u == goal) break;
         nav_done[u >> 5] |= 1u << (u & 31);
-        for (int k = nav_start[u]; k < nav_start[u + 1]; k++) {
-            int v = nav_list[k];
-            // The infantry graph also contains jumps, drops, ladders and teleports.
-            // A vehicle cannot execute those links; only ground walk links are routes.
-            if (driving && map_cur.nav_kind[k] != NAVK_WALK) continue;
-            if (nav_done[v >> 5] >> (v & 31) & 1) continue;
+        if (u != start) {
+            u32 h = nav_heur(nn, u, gx, gy, gz);
+            if (h < best_d) { best_d = h; best_u = u; }
+        }
+        u32 bc = nav_cost[u];
+        for (int k = nstart[u], ke = nstart[u + 1]; k < ke; k++) {
+            int v = nlist[k];
+            if (driving && nkind[k] != NAVK_WALK) continue;
+            if (nav_done[v >> 5] & (1u << (v & 31))) continue;
             if (avoid && u == a->bad_u && v == a->bad_v) continue;
-            u32 c = bc + nav_ecost[k];
+            u32 c = bc + necost[k];
             if (c < nav_cost[v]) {
-                if (nav_cost[v] == 0xFFFF) open[nopen++] = v;
-                nav_cost[v] = c; nav_prev[v] = u;
+                nav_cost[v] = (u16)c; nav_prev[v] = (u16)u;
+                if (nopen < NAV_RENDER_SCRATCH_COUNT) {
+                    u32 vf = c + (use_h ? nav_heur(nn, v, gx, gy, gz) : 0u);
+                    int i = nopen++;
+                    while (i > 0) {
+                        int p = (i - 1) >> 1;
+                        u32 pf = (u32)nav_cost[heap[p]] + (use_h ? nav_heur(nn, heap[p], gx, gy, gz) : 0u);
+                        if (pf <= vf) break;
+                        heap[i] = heap[p];
+                        i = p;
+                    }
+                    heap[i] = (u16)v;
+                }
             }
         }
     }
     a->path_len = 0; a->path_pos = 0;
-    if (nav_cost[goal] == 0xFFFF) return;
+    int target = goal;
+    if (nav_cost[goal] == 0xFFFF) {
+        if ((!det && dbg_goal[0]) || best_u == start) return;
+        target = best_u;
+    }
     static EWRAM_BSS u16 rev[64]; int n = 0;
-    for (int v = goal; v != NAV_NONE && n < 64; v = nav_prev[v]) rev[n++] = v;
+    for (int v = target; v != NAV_NONE && n < 64; v = nav_prev[v]) rev[n++] = (u16)v;
     for (int i = n - 1; i >= 0 && a->path_len < 24; i--) APATH(a)[a->path_len++] = rev[i];
 }
 
@@ -2938,7 +3058,98 @@ static void bot_follow(Actor *a, Cmd *c, s16 tr) {
     }
 }
 
-EWRAM_BSS volatile s16 dbg_goal[2];       // harness (reachtest): [0] 1 = actor 1 heads for pickup [1] and takes it
+// ROM-only weapon desirability rank for organic bot pickups (10 bytes ROM, 0 RAM).
+static const u8 bot_wpn_rank[NUM_W] = {
+    1, // W_PISTOL
+    1, // W_AR
+    5, // W_SNIPER
+    6, // W_ROCKET
+    3, // W_NEEDLER
+    3, // W_PLASMA
+    4, // W_SHOTGUN
+    2, // W_PPISTOL
+    5, // W_FUELROD
+    2, // W_FLAME
+};
+
+// Perf-gated firing clearance check: ONLY called when a bot is actually about to
+// pull the trigger (weapon/vehicle cooldown ready and target inside aim cone).
+static int bot_fire_clear(const Actor *a, const Actor *t, int w, int vseat, s32 d) {
+    int ai = a - act, ti = t - act;
+    V3 eye = { x8(a), y8(a) + EYE8, z8(a) };
+    V3 tgt = { x8(t), y8(t) + 130, z8(t) };
+    if (!col_los(&eye, &tgt)) {
+        los_ok[ai][ti] = 0;
+        los_tick[ai][ti] = tick ? tick : 1;
+        return 0;
+    }
+    los_ok[ai][ti] = 1;
+    los_tick[ai][ti] = tick ? tick : 1;
+    s32 clear_d;
+    V3 muz;
+    if (vseat >= 0) {
+        const Vehicle *v = &veh[vseat];
+        s32 my = (v->y >> 4) + (v->type == VT_GHOST ? 48 : veh_info[v->type].height8);
+        muz = (V3){ v->x >> 4, my, v->z >> 4 };
+        clear_d = d < 512 ? d : 512;
+    } else {
+        muz = (V3){ x8(a), y8(a) + EYE8 - 20, z8(a) };
+        clear_d = (w == W_ROCKET || w == W_FUELROD) ? (d < 768 ? d : 768) : (d < 220 ? d : 220);
+    }
+    if (clear_d < 48) return 1;
+    s32 sn = fsin(a->yaw), cs = fcos(a->yaw);
+    s32 dy = (y8(t) + 110) - muz.y;
+    V3 end = {
+        muz.x + ((sn * clear_d) >> 14),
+        muz.y + (d > 0 ? dy * clear_d / d : 0),
+        muz.z + ((cs * clear_d) >> 14)
+    };
+    return col_los(&muz, &end);
+}
+
+// Pure integer squared-distance on-foot vehicle avoidance (zero raycasts, zero RAM).
+static void bot_avoid_vehicles(const Actor *a, Cmd *c, int board_vi, s16 tr) {
+    if (!nveh || actor_veh[a - act] >= 0) return;
+    s32 ax_ = x8(a), ay_ = y8(a), az_ = z8(a);
+    s32 sn = fsin(a->yaw), cs = fcos(a->yaw);
+    s32 mvx = (sn * c->forward + cs * c->strafe) >> 14;
+    s32 mvz = (cs * c->forward - sn * c->strafe) >> 14;
+    for (int i = 0; i < nveh; i++) {
+        const Vehicle *v = &veh[i];
+        if (!v->alive) continue;
+        s32 dy = (v->y >> 4) - ay_;
+        if (dy < -256 || dy > 256) continue;
+        s32 dx = (v->x >> 4) - ax_, dz = (v->z >> 4) - az_;
+        s32 r = veh_bound8[v->type] + RADIUS8 + 80;
+        if (dx > r || dx < -r || dz > r || dz < -r) continue;
+        s32 d2 = dx * dx + dz * dz;
+        if (d2 >= r * r) continue;
+        if (a->target >= 0) c->jump = 0;
+        if (i == board_vi) {
+            s32 ex, ey, ez;
+            veh_local_pos(v, veh_info[v->type].enter8[SEAT_DRIVER], &ex, &ey, &ez);
+            s32 edx = ex - ax_, edz = ez - az_;
+            if (edx * edx + edz * edz < d2) continue;
+        }
+        if (mvx * dx + mvz * dz <= 0) continue;
+        s32 cross = mvx * dz - mvz * dx;
+        s32 tx = cross >= 0 ? dz : -dz, tz = cross >= 0 ? -dx : dx;
+        if (a->target >= 0) {
+            s32 tf = (tx * sn + tz * cs) >> 14;
+            s32 ts = (tx * cs - tz * sn) >> 14;
+            c->forward = tf > 32 ? 1 : tf < -32 ? -1 : 0;
+            c->strafe = ts > 32 ? 1 : ts < -32 ? -1 : 0;
+        } else {
+            u16 want = fatan2(tx, tz);
+            s16 da = (s16)(want - a->yaw);
+            c->turn = da > tr ? tr : da < -tr ? -tr : da;
+            c->forward = 1;
+            c->strafe = 0;
+        }
+        break;
+    }
+}
+
 EWRAM_BSS volatile u16 dbg_passive;         // harness (reachtest, teleporttest): bots ignore enemies
 static void bot_pick_goal(Actor *a) {
     int goal = -1;
@@ -2958,9 +3169,16 @@ static void bot_pick_goal(Actor *a) {
     for (int i = 0; i < npick; i++) {
         Pickup *p = &pick[i];
         if (!p->present) continue;
+        if (p->dynamic && p->timer > 840) continue; // ignore just-dropped weapons
         int want = 0;
-        if (p->kind == W_ROCKET || p->kind == W_SNIPER || p->kind == W_FUELROD || p->kind == W_SHOTGUN)
-            want = a->weapon[0] != p->kind && a->weapon[1] != p->kind;
+        if (p->kind < NUM_W && bot_wpn_rank[p->kind] >= 2) {
+            if (a->weapon[0] != p->kind && a->weapon[1] != p->kind) {
+                int r0 = a->weapon[0] < NUM_W ? bot_wpn_rank[a->weapon[0]] : 0;
+                int r1 = a->weapon[1] < NUM_W ? bot_wpn_rank[a->weapon[1]] : 0;
+                want = bot_wpn_rank[p->kind] > (r0 < r1 ? r0 : r1);
+            }
+        }
+        else if (p->kind == K_PLASMA_NADE || p->kind == K_FRAG) want = (a->frags + a->plasmas) < 2;
         else if (p->kind == K_OVERSHIELD || p->kind == K_CAMO) want = 1;
         else if (p->kind == K_HEALTH) want = a->health < HEALTH_MAX;
         if (!want) continue;
@@ -3112,6 +3330,7 @@ static void bot_think(Actor *a, Cmd *c) {
     if (a->react > 0) a->react--;
     // Swap off an empty weapon.
     int w = a->weapon[a->cur];
+    int board_vi = -1;
     if (w != W_NONE && a->mag[a->cur] == 0 && a->reserve[a->cur] == 0 && a->weapon[a->cur ^ 1] != W_NONE) c->swap = 1;
     if (a->target >= 0 && act[a->target].alive) {
         Actor *t = &act[a->target];
@@ -3130,6 +3349,11 @@ static void bot_think(Actor *a, Cmd *c) {
         }
         int pref = w != W_NONE ? wdefs[w].pref_range * 256 : 2048;
         c->forward = d > pref + 256 ? 1 : d < pref - 512 ? -1 : 0;
+        // Close-quarters aggressiveness: press in for melee when enemy shields are down
+        // or while reloading/overheated at short range (never backpedal out of melee).
+        if (vseat < 0 && actor_veh[a->target] < 0 && d < 384 &&
+            (t->shield <= 0 || a->reload > 0 || a->overheat || w == W_SHOTGUN || w == W_FLAME))
+            c->forward = 1;
         if (--a->strafe_t <= 0) { a->strafe_dir = rng_range(3) - 1; a->strafe_t = 15 + rng_range(30); }
         c->strafe = a->strafe_dir;
         if (vseat >= 0) {                                // driving: no strafing; an unarmed Warthog rams
@@ -3140,23 +3364,54 @@ static void bot_think(Actor *a, Cmd *c) {
         }
         if (a->react == 0) {
             s16 err = (s16)(want - a->yaw - c->turn);
-            // Engagement ranges: short-range weapons hold fire until close; the
-            // fuel rod is not fired point-blank; the plasma pistol is only tapped
-            // (bots skip the overcharge).
-            int ok = w == W_NONE || !wdefs[w].engage || d <= wdefs[w].engage * 256;
-            if (w == W_FUELROD && d < 2 * 256) ok = 0;
-            if (ok && err > -2500 && err < 2500) {
-                c->fire = 1; c->fire_hit = (tick & 3) == 0 || (w != W_NONE && wdefs[w].automatic);
-                if (w == W_PPISTOL) c->fire = c->fire_hit;
-                if (vseat>=0 && actor_seat[idx]==veh_info[veh[vseat].type].gun_seat) {
-                    // Mounted triggers use the vehicle's cadence, independent of
-                    // whichever infantry weapon the rider happens to carry.
-                    c->fire=1;c->fire_hit=(tick&3)==0;
-                    if (veh[vseat].type==VT_SCORPION) c->grenade=1;
-                    else if (veh[vseat].type==VT_BANSHEE && d>4*256) c->grenade=1;
+            // Close-quarters melee: on-foot bot vs on-foot target within lunge reach.
+            s32 dy_m = y8(t) - y8(a);
+            if (vseat < 0 && actor_veh[a->target] < 0 && d < 225 && dy_m > -110 && dy_m < 110 &&
+                err > -4500 && err < 4500 && a->cooldown == 0 && actor_los(a, t, 1)) {
+                c->melee = 1;
+            } else {
+                // Engagement ranges: short-range weapons hold fire until close;
+                // explosive launchers (Rocket & Fuel Rod) do not self-blast point-blank;
+                // plasma pistol is tapped.
+                int ok = w == W_NONE || !wdefs[w].engage || d <= wdefs[w].engage * 256;
+                if ((w == W_FUELROD || w == W_ROCKET) && d < 3 * 256) {
+                    ok = 0;
+                    int ow = a->weapon[a->cur ^ 1];
+                    if (vseat < 0 && ow < NUM_W && ow != W_ROCKET && ow != W_FUELROD &&
+                        (a->mag[a->cur ^ 1] > 0 || a->reserve[a->cur ^ 1] > 0)) c->swap = 1;
+                }
+                // Opportunistically swap to an off-hand power/close weapon suited to range.
+                if (vseat < 0 && !c->swap && a->cooldown == 0) {
+                    int ow = a->weapon[a->cur ^ 1];
+                    if (ow < NUM_W && (a->mag[a->cur ^ 1] > 0 || a->reserve[a->cur ^ 1] > 0)) {
+                        int want_swap = 0;
+                        if ((ow == W_SHOTGUN || ow == W_FLAME) && d < 3 * 256 && w != W_SHOTGUN && w != W_FLAME) want_swap = 1;
+                        else if (w < NUM_W && bot_wpn_rank[ow] > bot_wpn_rank[w] && !(ow == W_ROCKET && d < 3 * 256) && !(ow == W_FUELROD && d < 3 * 256)) want_swap = 1;
+                        if (want_swap) c->swap = 1;
+                    }
+                }
+                if (ok && err > -2500 && err < 2500) {
+                    int ready = (vseat >= 0) ? (veh[vseat].cooldown <= 4) : (a->cooldown <= 1);
+                    int clear = ready ? bot_fire_clear(a, t, w, vseat, d) : los_ok[idx][a->target];
+                    if (clear) {
+                        c->fire = 1; c->fire_hit = (tick & 3) == 0 || (w != W_NONE && wdefs[w].automatic);
+                        if (w == W_PPISTOL) c->fire = c->fire_hit;
+                        if (vseat>=0 && actor_seat[idx]==veh_info[veh[vseat].type].gun_seat) {
+                            // Mounted triggers use the vehicle's cadence, independent of
+                            // whichever infantry weapon the rider happens to carry.
+                            c->fire=1;c->fire_hit=(tick&3)==0;
+                            if (veh[vseat].type==VT_SCORPION) c->grenade=1;
+                            else if (veh[vseat].type==VT_BANSHEE && d>4*256) c->grenade=1;
+                        }
+                    }
+                }
+                if (vseat < 0 && (a->frags || a->plasmas) && d > 768 && d < 3000 &&
+                    los_ok[idx][a->target] && rng_range(180) == 0 && bot_fire_clear(a, t, W_NONE, -1, d)) {
+                    if (a->plasmas && (!a->frags || d < 7 * 256)) a->nade_type = 1;
+                    else a->nade_type = 0;
+                    c->grenade = 1;
                 }
             }
-            if (a->frags && d > 1024 && d < 3000 && rng_range(240) == 0) c->grenade = 1;
         }
         if (rng_range(90) == 0) c->jump = 1;
         a->path_len = 0;
@@ -3165,7 +3420,9 @@ static void bot_think(Actor *a, Cmd *c) {
         // Unreachable or trivial goals used to replan every tick; back off instead.
         if (a->path_pos >= a->path_len || --a->goal_t <= 0) {
             if (a->think > 0) a->think--;
-            else { bot_pick_goal(a); if (a->path_len <= 1) a->think = 10; }
+            else if (bot_plan_tick != tick || (!det && dbg_goal[0])) {
+                bot_pick_goal(a); if (a->path_len <= 1) a->think = 10;
+            }
         }
         if (a->path_pos < a->path_len) {
             if (vseat < 0) bot_follow(a, c, turn_rate[diff]);   // on foot: edge kinds (jump, ladder, teleport)
@@ -3174,16 +3431,39 @@ static void bot_think(Actor *a, Cmd *c) {
         // On foot with nothing to fight: take a ground vehicle's free driver seat
         // within 14 units (walk straight at it; START when in reach).
         if (vseat < 0 && veh_wait[idx] == 0 && !(dbg_passive && !det)) {   // harness-held passive bots stay on foot
-            int best = -1; s32 bd = 14 * 256 * 14 * 256;
-            for (int i = 0; i < nveh; i++) {
-                const Vehicle *v = &veh[i];
-                if (!v->alive || v->seat[SEAT_DRIVER] >= 0 || v->type == VT_BANSHEE || v->type == VT_TURRET || !(veh_info[v->type].anim_seats&1)) continue;
+            int best = bot_veh_want[idx];
+            int need_scan = ((tick + idx) & 7) == 0;
+            if (best >= 0 && best < nveh) {
+                const Vehicle *v = &veh[best];
                 s32 dx = (v->x >> 4) - x8(a), dz = (v->z >> 4) - z8(a), dy = (v->y >> 4) - y8(a);
-                s32 d = dx * dx + dz * dz;
-                V3 from={x8(a),y8(a)+EYE8,z8(a)},to={v->x>>4,(v->y>>4)+128,v->z>>4};
-                if (d < bd && dy > -300 && dy < 300 && col_los(&from,&to)) { bd = d; best = i; }
+                if (!v->alive || v->seat[SEAT_DRIVER] >= 0 || dy <= -300 || dy >= 300 || dx * dx + dz * dz >= 14 * 256 * 14 * 256) {
+                    best = -1; bot_veh_want[idx] = -1; need_scan = 1;
+                }
+            } else best = -1;
+            if (need_scan && nveh) {
+                int cidx[2] = { -1, -1 }; s32 cd[2] = { 14 * 256 * 14 * 256, 14 * 256 * 14 * 256 };
+                s32 ax0 = x8(a), ay0 = y8(a), az0 = z8(a);
+                for (int i = 0; i < nveh; i++) {
+                    const Vehicle *v = &veh[i];
+                    if (!v->alive || v->seat[SEAT_DRIVER] >= 0 || v->type == VT_BANSHEE || v->type == VT_TURRET || !(veh_info[v->type].anim_seats & 1)) continue;
+                    s32 dy = (v->y >> 4) - ay0;
+                    if (dy <= -300 || dy >= 300) continue;
+                    s32 dx = (v->x >> 4) - ax0, dz = (v->z >> 4) - az0;
+                    s32 d = dx * dx + dz * dz;
+                    if (d < cd[0]) { cd[1] = cd[0]; cidx[1] = cidx[0]; cd[0] = d; cidx[0] = i; }
+                    else if (d < cd[1]) { cd[1] = d; cidx[1] = i; }
+                }
+                best = -1;
+                V3 from = { ax0, ay0 + EYE8, az0 };
+                for (int k = 0; k < 2 && cidx[k] >= 0; k++) {
+                    const Vehicle *v = &veh[cidx[k]];
+                    V3 to = { v->x >> 4, (v->y >> 4) + 128, v->z >> 4 };
+                    if (col_los(&from, &to)) { best = cidx[k]; break; }
+                }
+                bot_veh_want[idx] = (s8)best;
             }
             if (best >= 0) {                             // walk to the driver's entry point, stop there, enter
+                board_vi = best;
                 const Vehicle *v = &veh[best];
                 s32 ex, ey, ez;
                 veh_local_pos(v, veh_info[v->type].enter8[SEAT_DRIVER], &ex, &ey, &ez);
@@ -3198,10 +3478,21 @@ static void bot_think(Actor *a, Cmd *c) {
             }
         }
         // Grab a better weapon we're standing on (checked every other tick).
-        int pi = ((tick + idx) & 1) ? -1 : near_weapon_pickup(a);
-        if (pi >= 0 && (pick[pi].kind == W_ROCKET || pick[pi].kind == W_SNIPER || pick[pi].kind == W_NEEDLER ||
-                        pick[pi].kind == W_FUELROD || pick[pi].kind == W_SHOTGUN || (!det && dbg_goal[0] == 1 && idx == 1 && pi == dbg_goal[1]))) c->pickup = 1;
+        int pi = (vseat < 0 && a->cooldown == 0 && ((tick + idx) & 1) == 0) ? near_weapon_pickup(a) : -1;
+        if (pi >= 0) {
+            int pk = pick[pi].kind;
+            int forced = (!det && dbg_goal[0] == 1 && idx == 1 && pi == dbg_goal[1]);
+            int fresh_drop = pick[pi].dynamic && pick[pi].timer > 840;
+            if (forced) c->pickup = 1;
+            else if (!fresh_drop && pk < NUM_W && bot_wpn_rank[pk] >= 2) {
+                int cur_r = a->weapon[a->cur] < NUM_W ? bot_wpn_rank[a->weapon[a->cur]] : 0;
+                int oth_r = a->weapon[a->cur ^ 1] < NUM_W ? bot_wpn_rank[a->weapon[a->cur ^ 1]] : 0;
+                if (a->weapon[1] == W_NONE || bot_wpn_rank[pk] > cur_r) c->pickup = 1;
+                else if (bot_wpn_rank[pk] > oth_r) c->swap = 1; // swap starter into cur slot first
+            }
+        }
     }
+    if (vseat < 0) bot_avoid_vehicles(a, c, board_vi, turn_rate[diff]);
     bot_drive_safely(a,c);
     {   // Teleporter exits: a bot warned by a blocked teleport (its telefrag count rising) moves off
         // the pad at once; one standing on any exit keeps moving.
@@ -3638,7 +3929,7 @@ static u32 sim_hash(void) {
         const ActorX *x = &ax[i];
         MIX((u16)x->telefrag | (x->tp_src << 16) | (x->lift << 24)); MIX(x->gfrac | (x->tuck << 8) | (x->ground_t << 16) | (x->exit_t << 24));
         MIX(a->vx); MIX(a->vy); MIX(a->vz); MIX(a->crouch);
-        MIX(a->spare);                                  // cached vehicle-driver obstacle decision
+        MIX(a->spare | ((u32)(u8)bot_veh_want[i] << 8)); // cached vehicle-driver obstacle & target decisions
     }
     int np = 0;
     for (int i = 0; i < MAX_PROJ; i++) if (proj[i].type != P_NONE) { np++; MIX(proj[i].x); MIX(proj[i].y); MIX(proj[i].z); }
@@ -3696,7 +3987,8 @@ static void match_init(void) {
     veh_actor_bounds_init();
     veh_init(map_id, kill_y, &setup.veh, GT_SLAYER);         // this slice's game type is slayer
     veh_respawn_ticks = vrespawn_secs[setup.veh.vresp < VRESPAWN_OPTS ? setup.veh.vresp : 0] * 30;
-    for (int i = 0; i < MAX_ACTORS; i++) { actor_veh[i] = -1; actor_seat[i] = 0; veh_wait[i] = 0; actor_lastveh[i] = -1; }
+    for (int i = 0; i < MAX_ACTORS; i++) { actor_veh[i] = -1; actor_seat[i] = 0; veh_wait[i] = 0; actor_lastveh[i] = -1; bot_veh_want[i] = -1; act_col_rest[i].valid = 0; }
+    bot_plan_tick = 0xFFFFFFFFu;
     nact = nhumans + setup.bots;
     if (nact > MAX_ACTORS) nact = MAX_ACTORS;
     if (det) rng_seed(seed);
@@ -3957,12 +4249,12 @@ static void draw_flame_fx(const Fx *f) {
     const u16 *next=state<5 ? p+FLAME_STATE_FIELDS : p;
     int start=state ? p[-FLAME_STATE_FIELDS] : 0,transition=p[0]-start-p[4];
     int blend=transition>0 ? ((int)f->timer-start-p[4])*16/transition : 0;
-    if (blend<0) blend=0;
+    if (blend<0 || state>=5) blend=0;
     if (blend>16) blend=16;
     int size=p[1]+((int)next[1]-p[1])*blend/16;
     int alpha=p[3]+((int)next[3]-p[3])*blend/16;
     int rate=p[2]+((int)next[2]-p[2])*blend/16;
-    int frame=((u32)tick*rate/(30*256))%FLAME_FRAME_COUNT;
+    int frame=(((u32)tick*rate/(30*256)) + (u32)(f-fx)*7u)%FLAME_FRAME_COUNT;
     if (!alpha) return;
     Billboard flame={flame_frames+frame*FLAME_FRAME_BYTES,
                      FLAME_FRAME_SIZE,FLAME_FRAME_SIZE,FLAME_FRAME_SIZE,blend,0,
@@ -4227,23 +4519,28 @@ static void draw_world(void) {
         s32 nx = ((camera.x - b.x) * 40) / 256, nz = ((camera.z - b.z) * 40) / 256;   // toward the camera
         s32 nl = (nx < 0 ? -nx : nx) + (nz < 0 ? -nz : nz);
         if (nl > 40) { nx = nx * 40 / nl; nz = nz * 40 / nl; }
+        s32 dcam_x = camera.x - b.x, dcam_z = camera.z - b.z;
+        s32 dcam2 = dcam_x * dcam_x + dcam_z * dcam_z;
         if (a->alive && (avis[i].shell || a->os_charge) && vis >= 128) {
             Billboard o = b;
             o.sheet = spr_powerfx; o.sheet_w = SPR_POWERFX_W; o.frame_y = (tick >> 3) & 1;
             o.fw = 32; o.fh = 48; o.w = 136; o.h = 204;
             o.y = y8(a);
             o.rows = 0;
-            o.x += nx; o.z += nz; o.team = 0; o.bright = 1 | 64; o.refract = 5 + (avis[i].shell > 20 ? 2 : avis[i].shell > 10 ? 1 : 0);
-            if (avis[i].shell) render_billboard(&o);
+            // Use the baked shield shimmer directly (refract=0 prevents double-dither moire)
+            // and skip the coarse 32x48 shell at point-blank (<1.7 wu) so texels never blow up.
+            o.x += nx; o.z += nz; o.team = 0; o.bright = 1 | 64; o.refract = 0;
+            if (avis[i].shell && dcam2 >= 440 * 440) render_billboard(&o);
             if (a->os_charge) {
                 Billboard c = { spr_powerfx + 112 * SPR_POWERFX_W, SPR_POWERFX_W, 16, 16, (frames >> 1) & 3, 0,
-                                b.x + nx * 2, y8(a) + 40, b.z + nz * 2, 170, 170, 0, 1 | 64 };
+                                b.x + nx * 2, y8(a) + 40, b.z + nz * 2, 140, 140, 0, 1 | 64 };
                 render_billboard(&c);
             }
         }
         if (a->alive && avis[i].hit && vis >= 128) {
+            s32 fw_hit = dcam2 < 440 * 440 ? 44 : 62;
             Billboard f = { spr_powerfx + 96 * SPR_POWERFX_W, SPR_POWERFX_W, 16, 16, (avis[i].hit_os ? 4 : 0) + ((8 - avis[i].hit) >> 1), 0,
-                            b.x + nx * 3, y8(a) + 70, b.z + nz * 3, 110, 110, 0, 1 | 64 };
+                            b.x + nx * 3, y8(a) + 70, b.z + nz * 3, fw_hit, fw_hit, 0, 1 | 64 };
             render_billboard(&f);
         }
         if (flash && wpn != W_FLAME && (!seated || (veh_info[veh[actor_veh[i]].type].weapon_seats>>actor_seat[i]&1))) { // infantry gun only; mounted flashes use vehicle markers
@@ -4383,10 +4680,11 @@ static const char *feed_name(int i) { return display_name(i); }
 
 // ---- pause -> CONTROLS (local overlay in the small font; the viewmodel's
 // tiles lend the extra text strips). In a link match the sim keeps running.
-static u8 ctl_row, ctl_guide, ctl_dirty, ctl_hold, ctl_note_t;
+enum { CTL_VISIBLE = 10 };
+static u8 ctl_row, ctl_top, ctl_guide, ctl_dirty, ctl_hold, ctl_note_t;
 static const char *ctl_note;
 
-static void controls_open(void) { paused = 2; ctl_row = 0; ctl_guide = 0; ctl_hold = 0; ctl_note_t = 0; hud_text_wide(1); }
+static void controls_open(void) { paused = 2; ctl_row = 0; ctl_top = 0; ctl_guide = 0; ctl_hold = 0; ctl_note_t = 0; hud_text_wide(1); }
 static void controls_close(void) {
     paused = 1; hud_text_wide(0);
     if (ctl_dirty) { profile_save(); ctl_dirty = 0; }
@@ -4408,6 +4706,8 @@ static void controls_input(void) {
     } else ctl_hold = 0;
     if (key_hit & KEY_UP) { ctl_row = (ctl_row + CR_ROWS - 1) % CR_ROWS; sfx(SFX_MENU_MOVE, 0); }
     if (key_hit & KEY_DOWN) { ctl_row = (ctl_row + 1) % CR_ROWS; sfx(SFX_MENU_MOVE, 0); }
+    if (ctl_row < ctl_top) ctl_top = ctl_row;
+    if (ctl_row >= ctl_top + CTL_VISIBLE) ctl_top = ctl_row - CTL_VISIBLE + 1;
     int d = (key_hit & KEY_RIGHT) ? 1 : (key_hit & (KEY_LEFT)) ? -1 : (key_hit & KEY_A) ? 1 : 0;
     if (ctl_row == CR_GUIDE && (key_hit & KEY_A)) { ctl_guide = 1; sfx(SFX_MENU_OK, 0); return; }
     if (ctl_row == CR_CALIBRATE && (key_hit & KEY_A)) { ctl_note = "HOLD START TO CALIBRATE"; ctl_note_t = 60; return; }
@@ -4440,9 +4740,11 @@ static void draw_controls_overlay(void) {
         obj_text_center(148, "R OR B: BACK", PAL_GREY);
         return;
     }
+    if (ctl_row < ctl_top) ctl_top = ctl_row;
+    if (ctl_row >= ctl_top + CTL_VISIBLE) ctl_top = ctl_row - CTL_VISIBLE + 1;
     obj_text_center(4, "CONTROLS", PAL_YELLOW);
-    for (int r = 0; r < CR_ROWS; r++) {
-        int y = 14 + r * 9, sel = r == ctl_row;
+    for (int i = 0; i < CTL_VISIBLE && ctl_top + i < CR_ROWS; i++) {
+        int r = ctl_top + i, y = 14 + i * 9, sel = r == ctl_row;
         obj_text(36, y, controls_label(r), sel ? PAL_WHITE : PAL_CYAN);
         char v[16]; controls_value(r, v);
         if (!v[0]) continue;
@@ -4454,6 +4756,9 @@ static void draw_controls_overlay(void) {
         b[n] = 0;
         hud_text(132, y, b);
     }
+    if (ctl_top > 0 && ctl_top + CTL_VISIBLE < CR_ROWS) obj_text_center(105, "MORE ABOVE / BELOW", PAL_GREY);
+    else if (ctl_top > 0) obj_text_center(105, "MORE ABOVE", PAL_GREY);
+    else if (ctl_top + CTL_VISIBLE < CR_ROWS) obj_text_center(105, "MORE BELOW", PAL_GREY);
     char st[3][32]; controls_status(st);
     for (int i = 0; i < 3; i++) if (st[i][0]) obj_text_center(116 + i * 9, st[i], i ? PAL_GREY : PAL_WHITE);
     char rd[40]; controls_readout(rd);
@@ -4638,12 +4943,12 @@ static void draw_hud(void) {
     h.on_target = on_target;
     int fired = fire_visual(local_player, w);
     h.fire_frame = w == W_PPISTOL && p->charge >= PP_CHARGE_T ? 2 : (fired || (w == W_FLAME && p->flaming)) ? 1 : 0;
-    if (w == W_AR && fired && avis[local_player].seq % 5) h.fire_frame = 7 + avis[local_player].seq % 4;
+    if (w == W_AR && fired && avis[local_player].seq % 5) h.fire_frame = VM_AR_FLASH_FIRST + avis[local_player].seq % 4;
     if (w < NUM_W && avis[local_player].melee) {
-        const u8 *mt = &vm_melee_timing[w * 5];
+        const u8 *mt = &vm_melee_timing[w * (VM_MELEE_FRAMES + 1)];
         int age = mt[0] - avis[local_player].melee, f = 0;
-        while (f < 3 && age >= mt[f + 2]) f++;
-        h.fire_frame = 3 + f;
+        while (f < VM_MELEE_FRAMES - 1 && age >= mt[f + 2]) f++;
+        h.fire_frame = VM_MELEE_FIRST + f;
     }
     if (w == W_SHOTGUN && avis[local_player].reload_phase && !fired && !avis[local_player].melee) {
         const ActorVis *v = &avis[local_player];
@@ -4656,9 +4961,12 @@ static void draw_hud(void) {
     else if (w<NUM_W && w!=W_SHOTGUN && p->reload>0 && !fired && !avis[local_player].melee)
         h.fire_frame=mag_reload_frame(w,avis[local_player].reload_empty,p->reload);
 #endif
-    s32 bob = p->walk_phase ? fsin((u16)(p->walk_phase * 24)) : 0;
+    int anim_active = avis[local_player].melee ||
+        (w == W_SHOTGUN && avis[local_player].reload_phase) ||
+        (w < NUM_W && w != W_SHOTGUN && p->reload > 0);
+    s32 bob = (!anim_active && p->walk_phase) ? fsin((u16)(p->walk_phase * 24)) : 0;
     h.bob_x = (bob * 3) >> 14;
-    h.bob_y = ((bob < 0 ? -bob : bob) * 3 >> 14) + (fired ? 2 : 0);
+    h.bob_y = (bob < 0 ? -bob : bob) * 3 >> 14;
 #if !defined(VM_MAG_RELOAD_SAMPLES)
     h.bob_y += p->reload && w!=W_SHOTGUN ? 10 : 0; // preserved old-bake comparison path
 #endif
@@ -4924,6 +5232,7 @@ static void pose_bench(void) {
         prof_acc.avg_bb = 0;
         total += best; tris += bt; pix += bp; bbc += bb; xf += bx; n++;
         video_flip();                 // show each pose (not timed): the screen must not look frozen
+        collide_scratch_reset();
         if (best > worst) { worst = best; wi = i; }
     }
     pose_result[0] = total; pose_result[1] = n; pose_result[2] = tris; pose_result[3] = worst; pose_result[4] = wi; pose_result[5] = pix; pose_result[6] = bbc; pose_result[7] = xf;
@@ -5006,6 +5315,7 @@ void match_run(void) {
             for (volatile u32 i = (rep_frame_rng >> 18) * 6; i; i--) ;
         }
         video_flip();
+        collide_scratch_reset();
     }
     REG_BLDCNT = 0;
     loops_off();
