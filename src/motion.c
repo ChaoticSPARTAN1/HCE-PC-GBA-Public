@@ -26,7 +26,7 @@ static int tilt_start(void) {
 }
 static int tilt_read(s16 *x, s16 *y) {
     int n = 0;
-    while (!(SRAMB[0x8300] & 0x80)) if (++n > 2000) return 0;
+    while (!(SRAMB[0x8300] & 0x80)) if (++n > 2000) { tilt_start(); return 0; }
     *x = SRAMB[0x8200] | ((SRAMB[0x8300] & 0x0F) << 8);
     *y = SRAMB[0x8400] | ((SRAMB[0x8500] & 0x0F) << 8);
     tilt_start();                                  // next sample converts while we play
@@ -57,11 +57,15 @@ static u8 gyro_shift;
 static u16 gyro_raw(void) {
     u16 rumble = motion.rumble ? 8 : 0;
     GPIO_DATA = rumble | 1;                       // start a conversion
+    __asm__ volatile("nop\n\tnop" ::: "memory");
     GPIO_DATA = rumble;
+    __asm__ volatile("nop\n\tnop" ::: "memory");
     u16 v = 0;
     for (int i = 0; i < 16; i++) {
         GPIO_DATA = rumble | 2;                   // clock high
+        __asm__ volatile("nop\n\tnop" ::: "memory");
         GPIO_DATA = rumble;                       // falling edge shifts the next bit out
+        __asm__ volatile("nop\n\tnop" ::: "memory");
         v = (v << 1) | ((GPIO_DATA >> 2) & 1);
     }
     motion_gyro_raw = v;

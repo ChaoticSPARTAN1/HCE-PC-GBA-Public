@@ -3646,7 +3646,7 @@ static void lk_neutral(u32 t) { lk_pred_at[t & 63] = lk_pred; }
 static void motion_look(const Actor *a, s32 *turn, s32 *want, int *look) {
     int m = profile.motion_mode, sens = profile.motion_sens, zm = zoom_mult(a);
     if (m == MOTION_GYRO_TURN && motion_gyro_ok()) {
-        s32 g = motion.gyro_z;
+        s32 g = profile.invert_x ? -motion.gyro_z : motion.gyro_z;
         g = g > 6 ? g - 6 : g < -6 ? g + 6 : 0;            // dead zone
         *turn += g * sens * 7 / (5 * zm);                   // 200 counts at sensitivity 5: 1400 per tick
     }
@@ -3656,7 +3656,7 @@ static void motion_look(const Actor *a, s32 *turn, s32 *want, int *look) {
         *want = clamp_pitch(ty * sens * PITCH_MAX / (5 * 256));       // 256 counts at sensitivity 5: full pitch
         *look = 1;
         if (m == MOTION_TILT_FULL) {
-            s32 tx = motion.tilt_x;
+            s32 tx = profile.invert_x ? -motion.tilt_x : motion.tilt_x;
             tx = tx > 40 ? tx - 40 : tx < -40 ? tx + 40 : 0;          // turning starts past a dead zone
             *turn += tx * sens * 7 / (5 * zm);
         }
@@ -5286,6 +5286,7 @@ void match_run(void) {
         u32 t1 = timer_cycles();
         loop_sounds();
         draw_world();
+        collide_scratch_reset();
         draw_hud();
         u32 t2 = timer_cycles();
         prof.sim = t1 - t0;

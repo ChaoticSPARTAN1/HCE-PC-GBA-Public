@@ -10,7 +10,7 @@
 - **Lossless ARM7TDMI performance pass**: verified 1.32x–2.67x native GBA FPS gains across open and indoor maps with zero visual or audio fidelity loss, `0` audio IRQ overruns, and authentic `30 Hz` simulation.
 - **Per-weapon first-person melee animations**: 8 smooth, source-grounded LZ77 frames per weapon (`80` total) with interruptible `IWRAM_CODE` ARM decoding, full source hands and armor color keys, and zero blank or clipped frames.
 - **Gameplay & bot AI polish**: organic bot weapon pickups across map arsenals, close-quarters bot melee, swept-segment direct plasma sticky kills, clean bot-vehicle hull separation, and firing clearance checks.
-- **EverDrive gyro aiming (planned / experimental stub)**: opt-in motion aiming with a `CONSOLE SLOT` setting in Controls (`GBA (TOP)` vs `GBA SP (BTM)`) staged ahead of physical hardware calibration across top-loading GBA and bottom-loading GBA SP consoles.
+- **EverDrive GBA Pro gyro & tilt aiming**: hardware-tested on GBA SP + EverDrive GBA Pro with opt-in `GYRO TURN`, `TILT LOOK`, and `TILT FULL` modes, `CONSOLE SLOT` (`GBA (TOP)` vs `GBA SP (BTM)`), independent `INVERT LOOK` and `INVERT TURN` toggles, and 1-second neutral calibration.
 
 ## Controls, EverDrive Gyro & System Link Guides
 
@@ -20,7 +20,14 @@
 
 ![System Link Multiplayer Guide (2-4 Players)](docs/link-multiplayer.png)
 
-See [docs/CONTROLS.md](docs/CONTROLS.md) and [docs/MOTION-AND-AIM.md](docs/MOTION-AND-AIM.md) for the full `HALO` and `CLASSIC` button layouts, 8-way Quick Radial menu, vehicle controls, and EverDrive gyro tuning notes for GBA ("Taco" top-slot) vs. GBA SP (bottom-slot) cartridge orientations. See [docs/LINK-MULTIPLAYER.md](docs/LINK-MULTIPLAYER.md) for 2–4 player GBA Game Link cable (`AGB-005`), 4-player splitter, and GBA Wireless Adapter (`AGB-015`) setup, Link Protocol v2 framing, and hardware status.
+### EverDrive GBA Pro Gyro & Tilt Setup (GBA / GBA SP)
+
+1. **Update EverDrive GBA Pro firmware:** Copy the latest `.efu` from Krikzz's `everdrive-gba/pro-series/firmware/` (`v26.0512+` includes the GBA SP AGS-101 fix; tested on `edgba-pro-fw-v26.1026.efu`) to your SD root, select it on the console, and choose **Install Firmware**.
+2. **Enable sensors per ROM:** Highlight the built `.gba` ROM, press **A** → **Configure**, and set **Save Type: `SRAM`**, **Gyro sensor: `ON`**, and **Tilt sensor: `ON`**. Leave EverDrive's global **Select → Options → Invert Tilt** at **`OFF`** so our in-game GBA SP setting does not double-invert Tilt.
+3. **Avoid `L + R` menu popups:** Press Left/Right on `<Start Game>` to launch in **`<Start Safe>`** (or rebind **Select → Options → `[In-Game Combo]`**) so EverDrive's default `L + R` hotkey never interrupts firefights.
+4. **Configure inside HCE+PC GBA (`Settings` → `Controls`):** Pick **MOTION AIM** (`GYRO TURN`, `TILT LOOK`, or `TILT FULL`), set **CONSOLE SLOT** (`GBA SP (BTM)` or `GBA (TOP)`), adjust **INVERT LOOK** / **INVERT TURN** to taste, and hold **START** for 1 second on **CALIBRATE**.
+
+See [docs/CONTROLS.md](docs/CONTROLS.md) and [docs/MOTION-AND-AIM.md](docs/MOTION-AND-AIM.md) for the full `HALO` and `CLASSIC` button layouts, 8-way Quick Radial menu, vehicle controls, and full EverDrive GBA Pro calibration details. See [docs/LINK-MULTIPLAYER.md](docs/LINK-MULTIPLAYER.md) for 2–4 player GBA Game Link cable (`AGB-005`), 4-player splitter, and GBA Wireless Adapter (`AGB-015`) setup, Link Protocol v2 framing, and hardware status.
 
 ## What you need
 

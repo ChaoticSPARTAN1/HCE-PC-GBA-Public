@@ -50,9 +50,10 @@ Detection:
 | Setting | Values | Default | Where it acts |
 |---|---|---|---|
 | Motion aim | OFF / GYRO TURN / TILT LOOK (up-down) / TILT FULL (turn + up-down) | OFF | local input shaping |
-| Console slot | GBA (TOP) / GBA SP (BTM) | GBA (TOP) | local hardware sensor axis orientation stub (180° flip for bottom-loading GBA SP) |
+| Console slot | GBA (TOP) / GBA SP (BTM) | GBA (TOP) | local hardware sensor axis orientation (180° flip for bottom-loading GBA SP) |
 | Motion sensitivity | 1–10 | 5 | local |
-| Invert look | ON / OFF | OFF | local |
+| Invert look | ON / OFF | OFF | local (vertical tilt pitch) |
+| Invert turn | ON / OFF | OFF | local (horizontal gyro / tilt-full turn) |
 | Aim assist | OFF / LOW / NORMAL / HIGH / MAX | HIGH | sim (cone, magnetism, homing) + local (slowdown, tracking) |
 | Aim slowdown (sticky reticle) | ON / OFF | ON | local |
 | Auto vertical aim | ON / OFF | ON | sim |
@@ -224,14 +225,35 @@ renderer. `smoke` (manual input, then autoplay) took a canyon-heavy route
 this time (11.5 FPS, 319 tris average): route noise, as before.
 `walltest 60`: 0 wall hits, 0 falls.
 
+## EverDrive GBA Pro Setup Guide (GBA & GBA SP)
+
+Follow these steps to enable real gyro and 2-axis accelerometer aiming on an **EverDrive GBA Pro**:
+
+1. **Install the latest EverDrive GBA Pro firmware:**
+   - Download the latest `.efu` update from `https://krikzz.com/pub/support/everdrive-gba/pro-series/firmware/` (v26.0512+ includes the GBA SP AGS-101 compatibility fix; verified with `edgba-pro-fw-v26.1026.efu`).
+   - Copy the `.efu` file to the root of your SD card, boot your GBA / GBA SP, highlight the `.efu` file, press **A**, and select **Install Firmware**.
+2. **Enable cartridge sensors for the ROM (EverDrive Pro menu):**
+   - Highlight the HCE+PC GBA `.gba` ROM and press **A** → **Configure**.
+   - Set:
+     - **Save Type:** `SRAM`
+     - **Gyro sensor:** `ON`
+     - **Tilt sensor:** `ON` *(required for `TILT LOOK` and `TILT FULL` accelerometer modes)*
+   - Press **B** to return to the ROM menu.
+3. **Avoid double-inversion & button-combo conflicts:**
+   - In the EverDrive Pro main menu (**Select** → **Options**), leave **Invert Tilt** set to **OFF** when using this game's built-in **CONSOLE SLOT** option (`GBA SP (BTM)`) so tilt axes are not inverted twice.
+   - The EverDrive Pro's default in-game menu hotkey is **L + R**, which can conflict with firing (`R`) while throwing grenades (`L`). Either launch the ROM using **`<Start Safe>`** (press Left/Right on `<Start Game>` before pressing A — disables the EverDrive popup menu and gives best compatibility), or rebind **Select** → **Options** → **`[In-Game Combo]`** to a combo you will not hit mid-firefight (such as `L + R + START + SELECT`).
+4. **Enable motion aiming inside HCE+PC GBA (`Settings` → `Controls`):**
+   - Set **MOTION AIM** to **`GYRO TURN`**, **`TILT LOOK`**, or **`TILT FULL`**.
+   - Set **CONSOLE SLOT** to **`GBA SP (BTM)`** for a bottom-loading GBA SP (or **`GBA (TOP)`** for an original top-loading AGB-001).
+   - Toggle **INVERT LOOK** (vertical pitch) and/or **INVERT TURN** (horizontal gyro & tilt-full turn) to match your preferred direction.
+   - Verify the status readout shows **`TILT GYRO RUMBLE FOUND`** with live numbers responding as you tilt or turn the console.
+   - Highlight **CALIBRATE**, hold your console in your normal playing posture, and **hold START for 1 second** until it confirms **`CALIBRATED`**.
+   - Press **B** to save your profile to SRAM.
+
 ## Gaps
 
-- **No hardware test.** EverDrive GBA Pro IMU handler, original tilt/gyro
-  carts: detection, gyro framing, axis signs (including the GBA top-slot vs
-  GBA SP 180° bottom-slot orientation stub) and gains are unverified.
+- Real-hardware EverDrive GBA Pro + GBA SP testing confirmed sensor detection, `TILT FULL` / `GYRO TURN` aiming, and `CONSOLE SLOT = GBA SP (BTM)`; further top-slot AGB-001 calibration and sensitivity fine-tuning remain open.
 - Rumble-only carts are not detected (rumble is tied to the gyro's port).
-- The tilt Y → pitch direction (window metaphor) and the gyro sign are
-  guesses; INVERT LOOK covers pitch, there is no turn invert.
 - Zoomed views: the pitch shear grows with focal (8× sniper at 35°: about
   480 rows); the guard band and sky follow it, but this was only checked at 1×.
 - Aim assist and auto vertical aim cannot change mid-match in link play

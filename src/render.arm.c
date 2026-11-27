@@ -260,7 +260,7 @@ void render_map_load(void) {
 }
 
 static inline __attribute__((always_inline)) u32 recip(s32 z) {
-    return z < 4096 ? recip_tab[z] : recip_tab[z >> 4] >> 4;
+    return z < 4096 ? recip_tab[z < 1 ? 1 : z] : (z < 65536 ? recip_tab[z >> 4] >> 4 : 1u);
 }
 
 void render_begin(const Camera *c, u16 *target) {
@@ -570,13 +570,15 @@ static void walk_span_1w(SpanOut *io, s32 y, s32 yend, s32 ystart, s32 vw, u32 w
     s32 xl = io->xl, xr = io->xr, dl = io->dl, dr = io->dr, npix = io->npix;
     u32 *s = io->s, *se = runs + MAXRUNS;
     s32 w0 = (s32)(w0_claim & 3u);
+    s32 xlo = w0 << 5, xhi = xlo + 32;
+    if (xhi > vw) xhi = vw;
     u32 claim = w0_claim >> 2;
     u32 *cw = &cov[y][w0];
     u32 ri = (u32)(y - ystart) << 16;
     for (; y < yend; y++, xl += dl, xr += dr, cw += 4, ri += 0x10000u) {
         s32 xs = (xl + 0x7FFF) >> 16, xe = (xr + 0x7FFF) >> 16;
-        if (xs < 0) xs = 0;
-        if (xe > vw) xe = vw;
+        if (xs < xlo) xs = xlo;
+        if (xe > xhi) xe = xhi;
         if (xs >= xe || s >= se) continue;
         u32 mk = (~0u << (xs & 31)) & (~0u >> (31 - ((xe - 1) & 31)));
         u32 cv = *cw, un = mk & ~cv;
@@ -2240,6 +2242,7 @@ ROM_THUMB static void draw_billboard_pixels(const Billboard *b, s32 cz) {
     s32 y0 = (sy_feet - hh + 8) >> 4, y1 = (sy_feet + 8) >> 4;
     if (x1 <= 0 || x0 >= VIEW_W || y1 <= 0 || y0 >= VIEW_H || x0 >= x1 || y0 >= y1) return;
     s32 du = (s32)(((long long)(b->fw << 16) * recip(x1 - x0)) >> 24), dv = (s32)(((long long)(b->fh << 16) * recip(y1 - y0)) >> 24);
+    if (!du) return;
     s32 u0 = 0, v0 = 0;
     if (x0 < 0) { u0 = -x0 * du; x0 = 0; }
     if (y0 < 0) { v0 = -y0 * dv; y0 = 0; }
@@ -2538,8 +2541,14 @@ ROM_ARM static void clear_sky_pano(void) {
             const u16 *src = &world_sky[(world_sky_rows ? world_sky_rows[r] : r) * WORLD_SKY_W];
             u16 *d = fb + y * FB_STRIDE;
             if ((cw[0] | cw[1] | cw[2] | (nwords == 4 ? (cw[3] & last_mask) : 0)) == 0) {
-                REG_DMA3SAD = (u32)(src + col); REG_DMA3DAD = (u32)d; REG_DMA3CNT = DMA_ENABLE | n1;
-                if (n1 < vw) { REG_DMA3SAD = (u32)src; REG_DMA3DAD = (u32)(d + n1); REG_DMA3CNT = DMA_ENABLE | (vw - n1); }
+                if (n1 > 0) {
+                    REG_DMA3SAD = (u32)(src + col); REG_DMA3DAD = (u32)d; REG_DMA3CNT = DMA_ENABLE | (u32)n1;
+                    __asm__ volatile("nop\n\tnop\n\tnop" ::: "memory");
+                }
+                if (n1 < vw) {
+                    REG_DMA3SAD = (u32)src; REG_DMA3DAD = (u32)(d + n1); REG_DMA3CNT = DMA_ENABLE | (u32)(vw - n1);
+                    __asm__ volatile("nop\n\tnop\n\tnop" ::: "memory");
+                }
             } else sky_span_lut_masked(d, src, sky_col, vw, cw);
         }
         return;
@@ -2559,7 +2568,8 @@ ROM_ARM static void clear_sky_pano(void) {
         int empty = (cw[0] | cw[1] | cw[2] | (nwords == 4 ? (cw[3] & last_mask) : 0)) == 0;
         if (empty) {
             if (r == prev_r && prev_d) {
-                REG_DMA3SAD = (u32)prev_d; REG_DMA3DAD = (u32)d; REG_DMA3CNT = DMA_ENABLE | DMA_32 | (vw / 2);
+                REG_DMA3SAD = (u32)prev_d; REG_DMA3DAD = (u32)d; REG_DMA3CNT = DMA_ENABLE | DMA_32 | (u32)(vw / 2);
+                __asm__ volatile("nop\n\tnop\n\tnop" ::: "memory");
                 continue;
             }
             prev_r = r; prev_d = d;
@@ -3045,7 +3055,8 @@ __attribute__((noinline,noclone)) static void glow_pass(void) {
 static void draw_dyn_tri(int i);
 IWRAM_CODE __attribute__((noclone, noinline)) static void draw_buckets(int b0, int b1) {
     for (int bk = b0; bk < b1; bk++) {                 // front to back (see cov)
-        for (s16 it = bucket_head[bk]; it >= 0; it = item_next[it]) {
+        int guard = MAXITEMS;
+        for (s16 it = bucket_head[bk]; it >= 0 && guard-- > 0; it = item_next[it]) {
             u16 ref = item_ref[it];
             if ((ref & 0xC000) == 0xC000) draw_dyn_tri(ref & 0x3FFF);
             else if (ref & 0x8000) {

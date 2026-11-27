@@ -151,6 +151,7 @@ typedef struct {
     u8 sandbox_radial;                  // solo-only testing: radial pause wedge cycles weapon with source starting ammo
     u8 effects_quality, decal_quality;  // PRESENT_*; decorative render submission only, not simulation
     u8 gyro_console;                    // CONSOLE_GBA (top slot) / CONSOLE_GBA_SP (bottom slot, 180 deg)
+    u8 invert_x;                        // invert horizontal motion turn (GYRO TURN / TILT FULL)
 } PlayerProfile;
 enum { LADDERS_LIFT, LADDERS_CLASSIC };
 enum { LAYOUT_HALO, LAYOUT_CLASSIC, LAYOUTS };

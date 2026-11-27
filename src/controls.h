@@ -1,6 +1,6 @@
 #pragma once
 // CONTROLS options page model (controls.c), shared by the front end and the pause menu.
-enum { CR_LAYOUT, CR_MOTION, CR_SENSOR, CR_CONSOLE, CR_SENS, CR_INVERT, CR_ASSIST, CR_SLOWDOWN, CR_AUTOPITCH, CR_RUMBLE, CR_CALIBRATE, CR_GUIDE, CR_ROWS };
+enum { CR_LAYOUT, CR_MOTION, CR_SENSOR, CR_CONSOLE, CR_SENS, CR_INVERT, CR_INVERT_X, CR_ASSIST, CR_SLOWDOWN, CR_AUTOPITCH, CR_RUMBLE, CR_CALIBRATE, CR_GUIDE, CR_ROWS };
 #define CONTROLS_GUIDE_LINES 12
 const char *controls_label(int row);
 void controls_value(int row, char *out);        // value text of a row (at most 12 chars)

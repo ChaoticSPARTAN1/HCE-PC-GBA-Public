@@ -44,18 +44,21 @@ int main(void) {
   CHECK(profile_test_sram[P2+29]==e[0]+1 && profile_test_sram[P2+31]==e[1]+1);
   CHECK(profile_test_sram[P2+33]=='Q' && profile_test_sram[P2+34]==1);
   CHECK(profile_test_sram[P2+37]==1);
+  CHECK(profile_test_sram[P2+38]==1);
   for(int i=0;i<P2;i++) CHECK(profile_test_sram[i]==0xa5);
-  for(int i=P2+38;i<(int)sizeof(profile_test_sram);i++) CHECK(profile_test_sram[i]==0xa5);
+  for(int i=P2+39;i<(int)sizeof(profile_test_sram);i++) CHECK(profile_test_sram[i]==0xa5);
   profile=defaults;profile_load();CHECK(!memcmp(&saved,&profile,sizeof(profile)));
  }
- profile=defaults;profile.gyro_console=CONSOLE_GBA_SP;profile_save();
+ profile=defaults;profile.gyro_console=CONSOLE_GBA_SP;profile.invert_x=1;profile_save();
  CHECK(profile_test_sram[P2+37]==2);
- profile=defaults;profile_load();CHECK(profile.gyro_console==CONSOLE_GBA_SP);
+ CHECK(profile_test_sram[P2+38]==2);
+ profile=defaults;profile_load();CHECK(profile.gyro_console==CONSOLE_GBA_SP && profile.invert_x==1);
  for(int legacy=0;legacy<2;legacy++) {
-  profile=defaults;profile.gyro_console=CONSOLE_GBA_SP;profile_save();
+  profile=defaults;profile.gyro_console=CONSOLE_GBA_SP;profile.invert_x=1;profile_save();
   profile_test_sram[P2+37]=legacy ? 255:0;
-  profile=defaults;profile.gyro_console=CONSOLE_GBA_SP;profile_load();
-  CHECK(profile.gyro_console==CONSOLE_GBA);
+  profile_test_sram[P2+38]=legacy ? 255:0;
+  profile=defaults;profile.gyro_console=CONSOLE_GBA_SP;profile.invert_x=1;profile_load();
+  CHECK(profile.gyro_console==CONSOLE_GBA && profile.invert_x==0);
  }
  for(int v=0;v<5;v++) for(int r=0;r<3;r++) for(int g=0;g<2;g++) for(int f=0;f<3;f++) for(int d=0;d<3;d++) {
   fields(v,r,g,f,d);PlayerProfile before=profile;int want=QUALITY_CUSTOM;

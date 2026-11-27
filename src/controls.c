@@ -8,7 +8,7 @@
 #include "controls.h"
 
 static const char *const row_names[CR_ROWS] = {
-    "BUTTON LAYOUT", "MOTION AIM", "SENSOR", "CONSOLE SLOT", "SENSITIVITY", "INVERT LOOK", "AIM ASSIST", "AIM SLOWDOWN", "AUTO VERTICAL", "RUMBLE",
+    "BUTTON LAYOUT", "MOTION AIM", "SENSOR", "CONSOLE SLOT", "SENSITIVITY", "INVERT LOOK", "INVERT TURN", "AIM ASSIST", "AIM SLOWDOWN", "AUTO VERTICAL", "RUMBLE",
     "CALIBRATE", "BUTTON GUIDE" };
 static const char *const motion_names[MOTION_MODES] = { "OFF", "GYRO TURN", "TILT LOOK", "TILT FULL" };
 static const char *const console_names[CONSOLE_SLOTS] = { "GBA (TOP)", "GBA SP (BTM)" };
@@ -33,6 +33,7 @@ void controls_value(int row, char *out) {
     case CR_CONSOLE: copy(out, console_names[p->gyro_console < CONSOLE_SLOTS ? p->gyro_console : 0]); break;
     case CR_SENS: fmt_int(out, p->motion_sens); break;
     case CR_INVERT: copy(out, p->invert_y ? "ON" : "OFF"); break;
+    case CR_INVERT_X: copy(out, p->invert_x ? "ON" : "OFF"); break;
     case CR_ASSIST: copy(out, assist_names[p->aim_assist]); break;
     case CR_SLOWDOWN: copy(out, p->aim_slowdown ? "ON" : "OFF"); break;
     case CR_AUTOPITCH: copy(out, p->auto_pitch ? "ON" : "OFF"); break;
@@ -59,6 +60,7 @@ int controls_change(int row, int d) {
     case CR_CONSOLE: p->gyro_console = (p->gyro_console + CONSOLE_SLOTS + d) % CONSOLE_SLOTS; return 1;
     case CR_SENS: { int v = p->motion_sens + d; if (v < 1 || v > 10) return 0; p->motion_sens = v; break; }
     case CR_INVERT: p->invert_y ^= 1; break;
+    case CR_INVERT_X: p->invert_x ^= 1; return 1;
     case CR_ASSIST: { int v = p->aim_assist + d; if (v < 0 || v >= ASSIST_LEVELS) return 0; p->aim_assist = v; break; }
     case CR_SLOWDOWN: p->aim_slowdown ^= 1; break;
     case CR_AUTOPITCH: p->auto_pitch ^= 1; break;

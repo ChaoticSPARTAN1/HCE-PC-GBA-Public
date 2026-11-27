@@ -93,11 +93,17 @@ typedef volatile u16 vu16; typedef volatile u32 vu32;
 #define OAM      ((vu16 *)0x07000000)
 
 static inline void dma3_copy32(void *dst, const void *src, u32 words) {
-    REG_DMA3SAD = (u32)src; REG_DMA3DAD = (u32)dst; REG_DMA3CNT = DMA_ENABLE | DMA_32 | words;
+    if (!words) return;
+    REG_DMA3SAD = (u32)src; REG_DMA3DAD = (u32)dst;
+    REG_DMA3CNT = DMA_ENABLE | DMA_32 | words;
+    __asm__ volatile("nop\n\tnop\n\tnop" ::: "memory");
 }
 static inline void dma3_fill32(void *dst, u32 value, u32 words) {
-    static volatile u32 v; v = value;
-    REG_DMA3SAD = (u32)&v; REG_DMA3DAD = (u32)dst; REG_DMA3CNT = DMA_ENABLE | DMA_32 | DMA_SRC_FIXED | words;
+    if (!words) return;
+    volatile u32 v = value;
+    REG_DMA3SAD = (u32)&v; REG_DMA3DAD = (u32)dst;
+    REG_DMA3CNT = DMA_ENABLE | DMA_32 | DMA_SRC_FIXED | words;
+    __asm__ volatile("nop\n\tnop\n\tnop" ::: "memory");
 }
 
 // mGBA debug log (no effect on hardware).

@@ -77,9 +77,11 @@ EWRAM_BSS static struct {
 } queued;
 
 static void obj_copy(void *dst, const void *src, u32 words) {
+    if (!words) return;
     REG32(0x040000C8) = (u32)src;
     REG32(0x040000CC) = (u32)dst;
     REG32(0x040000D0) = DMA_ENABLE | DMA_32 | words;
+    __asm__ volatile("nop\n\tnop\n\tnop" ::: "memory");
 }
 
 void hud_init(void) {

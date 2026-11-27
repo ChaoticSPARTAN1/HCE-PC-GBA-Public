@@ -76,6 +76,7 @@ __attribute__((used)) static void IWRAM_CODE isr_body(void) {
             if (oam_pend_ready) {            // DMA0: main code owns DMA3
                 oam_commit();
                 REG_DMA0SAD = (u32)oam_pend; REG_DMA0DAD = (u32)OAM; REG_DMA0CNT = DMA_ENABLE | DMA_32 | 256;
+                __asm__ volatile("nop\n\tnop\n\tnop" ::: "memory");
                 oam_pend_ready = 0;
             }
             buf_disp = b; buf_pend = -1;
